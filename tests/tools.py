@@ -1,0 +1,104 @@
+"""Checks of adbg's command-line tools (weaken, --hb, build options) on the fixtures in tests/tools/.
+
+Each case returns (ok, detail). Run through tests/run.py.
+"""
+import pathlib, re, shutil, subprocess, sys, tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+ADBG = ROOT / "adbg"
+FIX = ROOT / "tests" / "tools"
+
+
+def adbg(*args, cwd=None):
+    r = subprocess.run([sys.executable, str(ADBG), *map(str, args)], capture_output=True, text=True, cwd=cwd, timeout=600)
+    return r.returncode, r.stdout + r.stderr
+
+
+def mark(path, name):
+    """Line number of the `// @name` marker in path."""
+    for i, l in enumerate(path.read_text().splitlines(), 1):
+        if f"@{name}" in l: return i
+    raise KeyError(name)
+
+
+def weakened(out):
+    m = re.search(r"(\d+) of \d+ executed orders can be weakened", out)
+    return int(m[1]) if m else None
+
+
+def hb_suffix():
+    # after() at b.h:6 runs after the release, so it does not happen before B; ab.h:6 must not match.
+    f = FIX / "hb" / "hb.cpp"
+    rc, out = adbg("check", f, "--test", "suffix", "--hb", "b.h:6", mark(f, "hb_b"))
+    return rc == 1 and "FAIL" in out, out
+
+
+def hb_irreflexive():
+    # A single event does not happen before itself.
+    f = FIX / "hb" / "hb.cpp"
+    line = mark(f, "hb_once")
+    rc, out = adbg("check", f, "--test", "once", "--hb", line, line)
+    return rc == 1 and "FAIL" in out, out
+
+
+def weaken_include_path():
+    d = FIX / "weaken_include"
+    rc, out = adbg("weaken", d / "test.cpp", "--target", d / "lib" / "mp.h", "-I", d)
+    return rc == 0 and weakened(out) == 0, out
+
+
+def weaken_shared_line():
+    # fb's store and load share lines with fa's but never run: they must not be weakened.
+    d = FIX / "weaken_line"
+    rc, out = adbg("weaken", d / "test.cpp", "--target", d / "mp.h")
+    return rc == 0 and weakened(out) == 0 and out.count("not executed") == 2, out
+
+
+def weaken_non_exhaustive():
+    d = FIX / "weaken_line"
+    rc, out = adbg("weaken", d / "test.cpp", "--target", d / "mp.h", "--max-execs", 1)
+    return weakened(out) in (0, None), out
+
+
+def weaken_crlf_utf8():
+    # A header with CRLF line endings and non-ASCII text keeps both, and gets valid orders.
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="adbg-test-"))
+    try:
+        hdr = ("// Café: message passing\n#pragma once\n#include <atomic>\n"
+               "struct Chan {\n  std::atomic<int> f{0};\n  int data = 0;\n"
+               "  void send(int v) { data = v; f.store(1, std::memory_order_seq_cst); }\n"
+               "  bool ready() { return f.load(std::memory_order_seq_cst); }\n};\n").replace("\n", "\r\n")
+        (tmp / "mp.h").write_bytes(hdr.encode())
+        (tmp / "test.cpp").write_text('#include "mp.h"\n#include <atomicdbg.h>\n#include <thread>\n'
+                                      "ADBG_TEST(mp) {\n  Chan c;\n  std::thread t([&] { c.send(42); });\n"
+                                      '  if (c.ready()) ADBG_ASSERT(c.data == 42, "stale");\n  t.join();\n}\n')
+        rc, out = adbg("weaken", tmp / "test.cpp", "--target", tmp / "mp.h", "--write")
+        text = (tmp / "mp.h").read_bytes().decode()
+        orders = re.findall(r"[\w:]*memory_order\w*", text)
+        good = (rc == 0 and weakened(out) == 2 and "Café" in text and text.count("\r\n") == hdr.count("\r\n")
+                and orders == ["std::memory_order_release", "std::memory_order_acquire"])
+        return good, out + "\n" + text
+    finally:
+        shutil.rmtree(tmp)
+
+
+def uninstrumented_warning():
+    # The relaxed publish runs in code built without the pass: adbg must say so.
+    d = FIX / "extlib"
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="adbg-test-"))
+    try:
+        obj = tmp / "lib.o"
+        subprocess.run(["clang++", "-std=c++20", "-c", str(d / "lib.cpp"), "-o", str(obj)], check=True)
+        rc, out = adbg("check", d / "test.cpp", obj)
+        return "uninstrumented" in out.lower(), out
+    finally:
+        shutil.rmtree(tmp)
+
+
+def opt_flag():
+    rc, out = adbg("check", ROOT / "tests" / "litmus" / "mp.cpp", "--test", "mp_release_acquire", "--opt", "-O1", "--quiet")
+    return rc == 0 and "PASS" in out, out
+
+
+CASES = [hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
+         weaken_crlf_utf8, uninstrumented_warning, opt_flag]

@@ -1,0 +1,295 @@
+# atomicdbg
+
+Tools for debugging and validating C++ atomics and memory orders.
+
+- **`adbg check`** runs small concurrent tests under a model of the C++ memory
+  model. It explores thread interleavings and, for every atomic load, every
+  value the standard allows it to return (stale values included). It reports
+  assertion failures, data races, deadlocks and livelocks with the failing
+  execution, and answers "does A always happen before B?".
+- **`adbg reorder`** is a static per-function view of which memory operations
+  the compiler or CPU may reorder, with the rule that keeps each ordered pair
+  in place.
+- **`adbg weaken`** finds the weakest memory orders for which the tests still
+  pass. It flags orders on operations that the tests never execute, rather
+  than weakening them.
+
+The core prints text and writes JSON. `ui/render.py` turns that JSON into an
+HTML graph; nothing in the core depends on it.
+
+## Requirements and build
+
+clang and LLVM 21 (`llvm-21-dev`, `libclang-21-dev`), CMake, Python 3. `adbg`
+builds the tool on first use, or explicitly:
+
+```sh
+./adbg build
+```
+
+## Writing a test
+
+```cpp
+#include <atomicdbg.h>   // in include/; harmless in production builds
+#include <atomic>
+#include <thread>
+
+ADBG_TEST(message_passing) {
+  std::atomic<int> flag{0};
+  int data = 0;
+  std::thread t([&] { data = 42; flag.store(1, std::memory_order_release); });
+  if (flag.load(std::memory_order_acquire))
+    ADBG_ASSERT(data == 42, "saw the flag but not the data");
+  t.join();
+}
+```
+
+- `ADBG_TEST(name)` defines a test. It is run many times, so it must be
+  deterministic apart from thread scheduling.
+- `ADBG_ASSERT(cond, msg)` fails the execution.
+- `ADBG_REACHABLE(cond, name)` fails the run if `cond` is never true. Use it
+  to confirm that a weak outcome can actually happen.
+- `ADBG_RACY_SCOPE()` marks deliberate races, such as a seqlock payload copy.
+  Plain accesses inside the scope are modelled as relaxed atomics of
+  `--granule` bytes, so torn and stale copies are explored instead of being
+  reported as data races.
+
+Keep tests small: 2–3 threads and a few operations each. Bugs in memory
+ordering almost always show up at that size.
+
+## Commands
+
+```sh
+./adbg check examples/fastqueue_test.cpp
+./adbg check examples/fastqueue_test.cpp --test fastqueue_fixed --hb fastqueue.h:27 fastqueue.h:57
+./adbg reorder examples/fastqueue_test.cpp --func write --query 27,35
+./adbg weaken examples/spsc_test.cpp --target examples/spsc_ring.h
+./adbg check tests/litmus/mp.cpp --json out.json && ui/render.py out.json   # -> out.html
+tests/run.py                                                               # litmus, examples, reorder
+```
+
+`check` options:
+- `--model rc11|c++`: the memory model, default `rc11`. `c++` follows the
+  C++ standard, which also allows load buffering: a load may read a write
+  that runs later in the same thread interleaving (see Load buffering below).
+- `--bound N`: preemption bound, default 2; -1 means unbounded.
+- `--time SEC`: iterative deepening. Searches with preemption bound 0, 1,
+  2, ... until the search is exhaustive or the time runs out. Overrides
+  `--bound`.
+- `--random N`: sample N random executions instead of searching exhaustively.
+- `--max-steps`, `--max-execs`, `--timeout`: limits on executions.
+- `--stale-repeat N`: how many stale reads of one location a thread may make
+  in a row, default 2.
+- `--spurious N`: how many times in a row a `compare_exchange_weak` may fail
+  spuriously, or a condition variable wait may wake spuriously, default 1.
+- `--granule`: unit size for racy scopes.
+- `--hb A B`: every execution of B must have an execution of A that happens
+  before it. Each of A and B is written as `file:line`, or just `line`.
+  B matches by line and by trailing path components (`b.h` matches
+  `dir/b.h`, not `ab.h`).
+- `-I`, `-D`, `--std`, `--opt`, `--cxxflags ...`: passed to the compiler.
+  Inputs that are not C or C++ sources (objects, libraries) are linked
+  uninstrumented, with a warning.
+
+Each test prints one line:
+- `PASS ... (exhaustive)`: every execution was explored.
+- `PASS ... (exhaustive up to ...)`: every execution within the listed
+  limits was explored; the limits name the options that raise them.
+- `PASS ... (not exhaustive)` or `(stopped at ...)`: part of the search was
+  cut off, for example by `--max-steps` (counted as pruned).
+- `INCOMPLETE`: every execution was cut off, so nothing was checked.
+- `FAIL`: a bug, with the execution that shows it.
+
+Exit status is 0 if every test passes and 1 otherwise.
+
+`weaken` accepts a result only when the search is exhaustive (within the
+preemption bound); a search cut off by `--max-execs` or `--max-steps`
+weakens nothing.
+
+## Example: the "When Nanoseconds Matter" queue
+
+`examples/fastqueue.h` is a broadcast queue in the style of David Gross's
+CppCon 2024 talk. The writer marks the slot it is about to overwrite with a
+*release* store of `mWriteCounter`, then copies the payload. The reader copies
+the payload, then checks `mWriteCounter` with an *acquire* load.
+
+```
+FAIL  fastqueue_talk  (assertion, execution 23)
+  assertion failed: reader accepted a torn or overwritten message
+  ...
+     25  T1   store release  mWriteCounter = 48                         fastqueue.h:30
+     29  T1   store relaxed  mBuffer = 3  [racy]                        fastqueue.h:35
+     ...
+     35  T0   load  relaxed  mBuffer -> 3  [racy]  (from #29)           fastqueue.h:52
+     39  T0   load  acquire  mWriteCounter -> 32  (from #15) STALE      fastqueue.h:59
+```
+
+A release store only keeps *earlier* operations before it. An acquire load
+only keeps *later* operations after it. So the reader can see the new payload
+and still see the old counter. `adbg reorder` reports the same thing
+statically:
+
+```
+FastQueue<Msg, 2>::write  (fastqueue.h:24-39)
+    1    30  store release  mWriteCounter                         v2
+    2    35  store relaxed (memcpy, racy scope)  *dst             ^1
+  note: line 35 (store *dst) can become visible before the release store on line 30 ...
+        use a release fence before line 35 if readers must see line 30 first.
+```
+
+The fix is the seqlock pattern from Boehm's paper "Can seqlocks get along with
+programming language memory models?":
+- writer: relaxed store, `atomic_thread_fence(release)`, then the copy
+- reader: the copy, `atomic_thread_fence(acquire)`, then a relaxed load
+
+`fastqueue_fixed` passes.
+
+## How it works
+
+- **Instrumentation** (`pass/`). An LLVM pass, loaded with
+  `-fpass-plugin`, replaces each of the following with a call into the
+  runtime:
+  - atomic loads, stores, RMWs and CAS operations, including libatomic's
+    calls for atomics larger than 8 bytes
+  - fences, including `_mm_mfence` and inline assembly with `mfence` or a
+    `lock` prefix (taken as seq_cst fences)
+  - memcpy and memset, and the reads of strlen, strcmp, memcmp, memchr and
+    similar functions
+  - plain loads and stores that might reach shared memory, including
+    `thread_local` variables whose address escapes
+
+  Stack slots whose address never escapes are skipped. Helper functions from
+  `<atomic>` are inlined first, so every event points at the user's source
+  line.
+- **Runtime** (`runtime/`). Threads run one at a time. Before each visible
+  operation, the scheduler chooses which thread runs next.
+  - **Loads:** each load may read any write that coherence and
+    happens-before allow. The runtime tracks this with vector clocks, release
+    sequences and fences. An RMW reads a write no other RMW has read and is
+    placed right after it in modification order.
+  - **Load buffering** (`--model c++`): a relaxed or acquire load may also
+    read a promised value: one that a write executed later must provide.
+    The values offered are those written to the location in earlier
+    executions; the search repeats while it finds new ones (up to 8 rounds,
+    16 values per location), so a value never appears out of thin air. A
+    promise is kept by the first later write of the value that is newer in
+    modification order than what the load had to see, by a thread the load
+    does not happen before, and that releases nothing to a load that would
+    acquire it. Executions with a promise that is never kept are dropped. A
+    failure found while a promise is open is reported only once it is kept.
+  - **seq_cst:** executions are built without a total order S. After each
+    operation, the C++20 constraints on S (strongly happens-before,
+    coherence, fences) are checked for a cycle, and an execution that no S
+    explains is dropped.
+  - **Blocking:** pthread mutexes (also recursive and timed), rwlocks,
+    spinlocks, `pthread_once`, function-local statics, condition variables,
+    `sem_t`, and futex calls (`std::atomic::wait/notify`, `std::latch`,
+    `std::barrier`, `std::counting_semaphore`) block the thread in the
+    scheduler, so lost wakeups show up as deadlocks. Condition variable
+    waits may wake spuriously.
+  - **Time:** during a test, clocks show the time the run started plus a
+    virtual offset, the same in every execution. A wait with a deadline may
+    time out: for free when no other thread can run, otherwise at the cost
+    of a preemption. A timeout advances the clock to the deadline; reading a
+    clock twice with nothing in between advances it by 1 ms.
+  - **Spinning:** a thread that reads the newest value at the same place
+    again, with no atomic write of its own in between that changed a value,
+    is spinning and yields. If its stack is unchanged too, running it again
+    would only repeat itself, so it waits until another thread makes
+    progress; when no thread can, the execution is a livelock. Otherwise it
+    may continue at the cost of a preemption, which pays for up to 64 more
+    spin reads while the other threads stall (with `--bound -1`, at most 8
+    times in a row).
+  - **Search:** every scheduling and read-value choice is a branch in a
+    depth-first search. Each execution runs in a forked child process.
+  - **Pruning:** interleavings that reach an execution graph already
+    explored, with at least as many preemptions left, are skipped.
+  - **Mixed sizes:** a load that overlaps atomic locations of other sizes
+    (as `std::shared_ptr` reads both counts at once) reads the newest value
+    of each. Atomic locations never written are dropped when a differently
+    sized access covers them.
+  - **Race detection:** plain accesses go through FastTrack-style race
+    detection.
+- **Static analysis** (`reorder/`). A clang tool builds a flow graph of each
+  function's memory operations from its clang CFG, with the bodies of called
+  functions inlined. It applies the one-directional barrier rules of
+  acquire, release, seq_cst and fences, and same-location ordering
+  (except a store followed by a load of the same location, which store
+  forwarding can satisfy early), through a data flow over the graph: a pair
+  is ordered only if it is ordered on every path. Loops pair operations
+  across iterations, an operation with itself included; operations in
+  different branches are not compared.
+
+## Limitations
+
+- **Bounded search:** the search is exhaustive only up to the preemption
+  bound (`--time` raises it as far as time allows). A thread makes at most
+  `--stale-repeat` stale reads of one location in a row, and a weak CAS
+  fails spuriously at most `--spurious` times in a row. These caps apply
+  only when the cut-off option would differ from the last one; the output
+  lists those that did. A pass means "no bug within these bounds". Each
+  pruned branch still costs a fork, so the search grows quickly with the
+  number of concurrent threads.
+- **Load buffering:** with the default `--model rc11`, loads only read
+  writes that have already executed, so the load-buffering outcome
+  (`r1 = r2 = 1` in LB) is never produced, although the C++ standard allows
+  it. With `--model c++`:
+  - seq_cst loads, RMWs, CAS and loads over 8 bytes never read later writes;
+  - an access to the location that the promising load happens before
+    (another load by the same thread, say) drops the execution, even where
+    it could read the same later write;
+  - a promise is kept by the first write that can keep it, not a later one;
+  - a value written only in an execution that reads it from itself (a
+    self-justifying cycle) is never offered, as the standard recommends for
+    out-of-thin-air values.
+- **Futexes:** only futex calls made through `syscall()` (as libstdc++
+  does) are intercepted; inline `syscall` instructions are not. Wait and
+  wake each act as a seq_cst fence, like the kernel's full barriers, and
+  wait reads the futex word as a relaxed load.
+- **libstdc++ wait/notify:** notify skips the futex wake when its seq_cst
+  load of the waiter count reads 0. Unless the notifying thread's write was
+  seq_cst, C++ allows that load to be stale while the waiter still reads the
+  old value (store buffering), so `std::atomic::wait` with a release store,
+  `std::latch` and `std::barrier` report deadlocks. These are lost wakeups
+  in libstdc++ under the C++ model; x86 allows the release-store case, and
+  ARM and POWER forbid all of them.
+- **Threads:** at most 32 threads, created with `std::thread` or
+  `pthread_create`.
+- **Optimization level:** tests are built at `-O0` by default, so the
+  compiler does not reorder anything and all reordering comes from the
+  memory model. Spin detection hashes the stack of the instrumented code,
+  which assumes locals live in memory as they do at `-O0`; at higher `--opt`
+  levels a loop that keeps its state in registers can be taken for a pure
+  spinner.
+- **Racy scopes:** a racy write that covers only part of a unit is placed
+  last in modification order, after all other writes to the unit.
+- **Large atomics:** atomics of more than 8 bytes support load, store,
+  exchange and compare-exchange, as libatomic does; up to 256 bytes.
+- **Uninstrumented code:** object files and libraries linked into a test are
+  invisible to the checker, as are atomics in system libraries other than
+  those listed under Blocking.
+- **`adbg reorder`:**
+  - identifies locations by declaration (variable and member path, with
+    `p->f` and `(*p).f` the same) and assumes different pointers do not
+    alias. A location expression whose value can change between operations
+    (a reassigned pointer, a changed index) gets a unique location, so it is
+    ordered only by barriers
+  - does not order operations through dependencies: C++ only keeps them for
+    `memory_order_consume`
+  - takes memory orders that are not constants as relaxed, so that no
+    ordering is claimed from them; constant expressions, template arguments
+    and parameters of inlined calls are evaluated
+  - inlines calls up to 4 deep (`--no-inline` turns this off), when the
+    body is in the translation unit and not in a system header. Virtual
+    calls are not inlined, and a racy scope around a call covers the
+    callee. A function whose atomics all come from callees is listed only
+    when `--func` names it
+  - treats a local as shared when a lambda captures it by reference or its
+    address is taken; a local passed by reference to a function that is not
+    inlined is not seen as shared
+  - treats racy-scope accesses as relaxed atomics, as the runtime does
+
+The JSON formats are described in [docs/json-format.md](docs/json-format.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

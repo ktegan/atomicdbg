@@ -1,0 +1,45 @@
+// Atomic types beyond 1-8 byte lock-free scalars, and library types that use them.
+#include <atomic>
+#include <memory>
+#include <thread>
+#include "atomicdbg.h"
+using namespace std;
+
+ADBG_TEST(shared_ptr_ok) {
+  auto p = make_shared<int>(42);
+  thread t([q = p] { ADBG_ASSERT(*q == 42, "value"); });
+  p.reset();
+  t.join();
+}
+
+struct P16 { long a, b; };
+struct P24 { long a, b, c; };
+
+ADBG_TEST(atomic_struct16_ok) {
+  atomic<P16> s{P16{0, 0}};
+  int data = 0;
+  thread t([&] { data = 1; s.store(P16{1, 1}, memory_order_release); });
+  P16 v = s.load(memory_order_acquire);
+  if (v.a) ADBG_ASSERT(data == 1 && v.b == 1, "stale");
+  t.join();
+}
+
+// A relaxed store publishes nothing, whatever the size of the atomic.
+// expect atomic_struct24_mp: data_race
+ADBG_TEST(atomic_struct24_mp) {
+  atomic<P24> s{P24{0, 0, 0}};
+  int data = 0;
+  thread t([&] { data = 1; s.store(P24{1, 1, 1}, memory_order_relaxed); });
+  if (s.load(memory_order_acquire).a) ADBG_ASSERT(data == 1, "stale");
+  t.join();
+}
+
+ADBG_TEST(atomic_struct24_stale) {
+  atomic<P24> s{P24{0, 0, 0}};
+  atomic<int> y{0};
+  int r = -1;
+  thread t([&] { s.store(P24{1, 1, 1}, memory_order_relaxed); y.store(1, memory_order_relaxed); });
+  if (y.load(memory_order_relaxed)) r = s.load(memory_order_relaxed).a;
+  t.join();
+  ADBG_REACHABLE(r == 0, "stale after seeing y");
+}

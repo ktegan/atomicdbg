@@ -1,0 +1,85 @@
+// Soundness of the search itself: legal schedules and read values must not
+// be skipped, and a PASS must only claim what was explored.
+#include <atomic>
+#include <thread>
+#include "atomicdbg.h"
+using namespace std;
+#define RLX memory_order_relaxed
+
+// T1 polls a few times and gives up. Nothing stops it from running before T2.
+// expect bounded_poll_gives_up: assertion
+ADBG_TEST(bounded_poll_gives_up) {
+  atomic<int> flag{0};
+  bool gave_up = false;
+  thread t2([&] { flag.store(1); });
+  thread t1([&] {
+    for (int i = 0; i < 5; ++i)
+      if (flag.load()) return;
+    gave_up = true;
+  });
+  t1.join();
+  t2.join();
+  ADBG_ASSERT(!gave_up, "T1 gave up before T2 set the flag");
+}
+
+// Notify before the store: atomic::wait (spin, then futex wait) can miss it.
+// expect spin_then_park_lost_wakeup: deadlock
+ADBG_TEST(spin_then_park_lost_wakeup) {
+  atomic<int> x{0};
+  thread a([&] { x.notify_one(); x.store(1); });
+  x.wait(0);
+  a.join();
+}
+
+// A loop that rereads an unchanging value but ends is not a livelock.
+ADBG_TEST(loop_100_reads) {
+  atomic<int> x{0};
+  int sum = 0;
+  thread t([&] { for (int i = 0; i < 100; ++i) sum += x.load(RLX); });
+  t.join();
+  ADBG_ASSERT(sum == 0, "sum");
+}
+
+// T2 reads x before T1 runs (not stale), then two stale reads after seeing
+// y == 1: within --stale-repeat 2.
+ADBG_TEST(prune_keeps_stale_budget) {
+  atomic<int> x{0}, y{0};
+  int a = -1, b = -1, c = -1, d = -1;
+  thread t1([&] { x.store(1, RLX); y.store(1, RLX); });
+  thread t2([&] { a = x.load(RLX); b = y.load(RLX); c = x.load(RLX); d = x.load(RLX); });
+  t1.join();
+  t2.join();
+  ADBG_REACHABLE(a == 0 && b == 1 && c == 0 && d == 0, "0100");
+}
+
+// Three stale reads in a row are allowed but beyond --stale-repeat 2, so the
+// search is not exhaustive even without a preemption bound.
+// args three_stale_reads: --bound -1
+// expect three_stale_reads: bounded
+ADBG_TEST(three_stale_reads) {
+  atomic<int> x{0}, y{0};
+  int a = -1, b = -1, c = -1;
+  thread t([&] { x.store(1, RLX); y.store(1, RLX); });
+  if (y.load(RLX)) { a = x.load(RLX); b = x.load(RLX); c = x.load(RLX); }
+  t.join();
+  ADBG_ASSERT(!(a == 0 && b == 0 && c == 0), "three stale reads");
+}
+
+// Two spurious failures in a row are beyond --spurious 1.
+// args weak_cas_two_tries: --bound -1
+// expect weak_cas_two_tries: bounded
+ADBG_TEST(weak_cas_two_tries) {
+  atomic<int> x{0};
+  bool ok = false;
+  for (int i = 0; i < 2 && !ok; ++i) { int e = 0; ok = x.compare_exchange_weak(e, 1, RLX); }
+  ADBG_ASSERT(ok, "weak CAS failed twice");
+}
+
+// Every execution exceeds --max-steps: nothing was checked.
+// args all_pruned: --max-steps 50
+// expect all_pruned: incomplete
+ADBG_TEST(all_pruned) {
+  atomic<int> c{0};
+  for (int i = 0; i < 100; ++i) c.fetch_add(1, RLX);
+  ADBG_ASSERT(false, "bug at the end of a long execution");
+}

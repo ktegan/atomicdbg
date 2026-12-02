@@ -1,0 +1,2382 @@
+// atomicdbg runtime: explores executions of an instrumented test under a
+// view-based model of the C++ memory model: RC11, or with --model c++ the
+// C++ standard's model, which also allows load buffering.
+//
+// Each execution runs in a forked child. Threads are real pthreads but only
+// one runs at a time; the runtime picks which thread performs the next atomic
+// operation and which write each atomic load reads from. Every choice is
+// recorded so the parent can enumerate alternatives depth-first.
+//
+// Model summary:
+//  * Each location has a modification order (mo) of writes. A load may read
+//    any write not older than what the thread must already see (coherence
+//    and happens-before). A store may be placed anywhere in mo after what the
+//    thread has seen. An RMW is placed directly after the write it reads.
+//  * Happens-before is tracked with vector clocks. Release writes carry the
+//    writer's clock; acquire reads join it. Release/acquire fences use the
+//    usual fence rules.
+//  * seq_cst: executions are generated without the single total order S and
+//    discarded as soon as the constraints C++20 puts on S form a cycle.
+//  * --model c++: a relaxed or acquire load may also read a value that a
+//    write executed later will provide (a promise, see "load buffering").
+//  * Plain accesses are not scheduling points. They are checked for data
+//    races (FastTrack-style shadow state) and read real memory.
+
+#include "rt.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <climits>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <dlfcn.h>
+#include <elf.h>
+#include <fcntl.h>
+#include <link.h>
+#include <linux/futex.h>
+#include <malloc.h>
+#include <map>
+#include <pthread.h>
+#include <random>
+#include <semaphore.h>
+#include <signal.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+using namespace adbg;
+
+namespace {
+
+Shared *S;
+Options O;
+bool g_active; // inside a child execution, test running
+
+// ---------------------------------------------------------------- clocks
+
+struct VC {
+  uint32_t c[kMaxThreads] = {};
+  void join(const VC &o) {
+    for (int i = 0; i < kMaxThreads; ++i) c[i] = std::max(c[i], o.c[i]);
+  }
+};
+
+// ---------------------------------------------------------------- model state
+
+struct WriteRec {
+  int tid = -1;       // -1: initial value
+  uint32_t clk = 0;   // writer's clock at the write
+  uint64_t val = 0;
+  VC msg;             // clock released to acquiring readers
+  int relEv = -1;     // event providing the release (for sw edges)
+  bool rmwTaken = false;
+  int ev = -1;
+  bool init = false;
+};
+
+struct ReadRec {
+  int tid;
+  uint32_t clk;
+  int w;
+};
+
+struct Loc {
+  int id;                     // index in LocById
+  int uid;                    // index in AllLocs, for events
+  uintptr_t addr;
+  int size;
+  bool racy;
+  std::vector<int> mo;        // write ids, oldest first
+  std::vector<ReadRec> reads;
+  std::vector<int> ops;       // indices into Ops
+};
+
+// An atomic operation or fence, as needed for the seq_cst check.
+struct AOp {
+  int ev, tid;
+  bool sc, fence;
+  Loc *L;
+  int rw = -1, ww = -1; // write read, write made
+  VC pre, post;         // thread clock before and after the operation
+};
+std::vector<AOp> Ops;
+bool anySc, anyScFence;
+
+enum TState { Runnable, Blocked, Finished };
+enum WaitKind { WNone, WJoin, WAll, WMutex, WCond, WFutex, WParked };
+
+struct Thread {
+  int id;
+  TState st = Runnable;
+  VC vc;
+  VC pendAcq;          // clocks from relaxed reads, joined by an acquire fence
+  int pendRelEv = -1;
+  VC fenceRel;         // clock at the last release fence
+  bool hasFenceRel = false;
+  int fenceRelEv = -1;
+  // The thread's last read of a location, to detect spin loops. stk and nw:
+  // the thread's stack hash and write count at that read.
+  struct LastRead { uint64_t val; const char *src; int stale; int w; uint64_t stk, nw; }; // stale: in a row
+  std::unordered_map<uintptr_t, LastRead> lastRead; // by location address
+  struct Spurious { int n; uint64_t stk, nw; };
+  std::unordered_map<const char *, Spurious> spurious; // weak CAS site -> spurious failures in a row
+  int spinning = 0;    // SpinYield or SpinPure after rereading a value
+  int spins = 0;       // times in a row a spinning thread was continued
+  int freeSpins = 0;   // spin reads left before it yields again
+  uint64_t nwrites = 0, curStk = 0;
+  char *frame = nullptr, *stackTop = nullptr; // instrumented code's stack: [frame, stackTop)
+  int racy = 0;
+  WaitKind wait = WNone;
+  const void *waitObj = nullptr;
+  bool timed = false, timedOut = false; // blocked with a deadline; woke by timing out
+  int timeouts = 0;                     // timeouts in a row
+  clockid_t dlClock;
+  int64_t deadline;                     // ns on dlClock
+  int waitTid = -1;
+  pthread_t handle{};
+  void *(*fn)(void *) = nullptr;
+  void *arg = nullptr;
+  int spawnEv = -1, endEv = -1;
+  const char *lastSrc = nullptr;
+  uint64_t h = 0;      // hash of this thread's events so far
+  uint32_t nev = 0;    // events so far
+};
+
+std::vector<WriteRec> W;
+
+// --model c++: a load that read the value of a write not executed yet. The
+// execution counts only if such a write provides it before the end.
+struct Promise {
+  int tid;
+  uint32_t clk;  // loading thread's clock at the load
+  Loc *L;
+  uint64_t val;
+  int ev, op;    // load event and its Ops index
+  int low;       // oldest write the load could have read then
+  bool noSync;   // the load must not synchronize with the write (it acquires)
+};
+std::vector<Promise> Promises; // open ones
+// A failure found while promises are open, reported once they are kept.
+struct Deferred {
+  int st = -1;
+  const char *src;
+  std::string msg, raceWhat;
+  int failEvent, raceTid;
+  const char *raceSrc;
+} deferred;
+std::map<uintptr_t, Loc *> Locs; // live locations by address
+std::vector<Loc *> LocById;      // live locations
+std::vector<Loc *> AllLocs;      // including freed ones
+Thread *T[kMaxThreads];
+int nthreads;
+thread_local Thread *self;
+std::atomic<int> g_turn;
+int preemptions;
+int idleRounds;              // scheduling rounds in which every thread was spinning
+constexpr int kSpinLimit = 2;
+constexpr int kSpinCap = 8;  // with --bound -1, continued spins in a row
+constexpr int kSpinRun = 64; // spin reads one continue pays for
+// A spinning thread reread the newest value at the same place with no write
+// in between. Pure: its stack is unchanged too, so another iteration does
+// nothing new. Yield: the stack changed (a loop counter, say).
+enum { SpinNone, SpinYield, SpinPure };
+std::mt19937_64 rng;
+
+// Per-byte race detection state: the last plain write, and the last plain
+// read, atomic write and atomic read of each thread that accessed the byte.
+enum AccKind : uint8_t { AccRead, AccAtomicWrite, AccAtomicRead };
+struct Shadow {
+  int8_t wtid = -1;
+  uint32_t tmask = 0;
+  uint32_t wclk = 0;
+  const char *wsrc = nullptr;
+  struct Acc { uint8_t tid, kind; uint32_t clk; const char *src; };
+  std::vector<Acc> acc;
+};
+std::unordered_map<uintptr_t, Shadow> Sh;
+
+struct MutexState {
+  int owner = -1, count = 0; // count: recursive locks held
+  VC rel;
+  int relEv = -1;
+};
+std::unordered_map<const void *, MutexState> Mx;
+
+// ---------------------------------------------------------------- real pthreads
+
+using create_t = int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+using join_t = int (*)(pthread_t, void **);
+using mfn_t = int (*)(pthread_mutex_t *);
+using cwait_t = int (*)(pthread_cond_t *, pthread_mutex_t *);
+using ctwait_t = int (*)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
+using csig_t = int (*)(pthread_cond_t *);
+create_t real_create;
+join_t real_join;
+mfn_t real_lock, real_unlock, real_trylock;
+cwait_t real_cwait;
+ctwait_t real_ctwait;
+csig_t real_csignal, real_cbroadcast;
+long (*real_syscall)(long, ...);
+using clock_t_ = int (*)(clockid_t, struct timespec *);
+clock_t_ real_clock_gettime;
+
+void *sym(const char *name, const char *ver = nullptr) {
+  void *p = ver ? dlvsym(RTLD_NEXT, name, ver) : nullptr;
+  return p ? p : dlsym(RTLD_NEXT, name);
+}
+
+void initReal() {
+  real_create = (create_t)sym("pthread_create");
+  real_join = (join_t)sym("pthread_join");
+  real_lock = (mfn_t)sym("pthread_mutex_lock");
+  real_unlock = (mfn_t)sym("pthread_mutex_unlock");
+  real_trylock = (mfn_t)sym("pthread_mutex_trylock");
+  real_cwait = (cwait_t)sym("pthread_cond_wait", "GLIBC_2.3.2");
+  real_ctwait = (ctwait_t)sym("pthread_cond_timedwait", "GLIBC_2.3.2");
+  real_csignal = (csig_t)sym("pthread_cond_signal", "GLIBC_2.3.2");
+  real_cbroadcast = (csig_t)sym("pthread_cond_broadcast", "GLIBC_2.3.2");
+  real_syscall = (long (*)(long, ...))sym("syscall");
+  real_clock_gettime = (clock_t_)sym("clock_gettime");
+}
+
+// ---------------------------------------------------------------- symbols
+
+struct Sym { uintptr_t addr; size_t size; std::string name; };
+std::vector<Sym> Syms;
+
+// Reads object symbols from the executable's .symtab to name globals.
+void loadSymbols() {
+  int fd = open("/proc/self/exe", O_RDONLY);
+  if (fd < 0) return;
+  off_t len = lseek(fd, 0, SEEK_END);
+  auto *base = (const uint8_t *)mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (base == MAP_FAILED) return;
+  uintptr_t bias = 0;
+  dl_iterate_phdr([](dl_phdr_info *i, size_t, void *b) { *(uintptr_t *)b = i->dlpi_addr; return 1; }, &bias);
+  auto *eh = (const Elf64_Ehdr *)base;
+  auto *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
+  for (int i = 0; i < eh->e_shnum; ++i) {
+    if (sh[i].sh_type != SHT_SYMTAB) continue;
+    auto *syms = (const Elf64_Sym *)(base + sh[i].sh_offset);
+    const char *str = (const char *)(base + sh[sh[i].sh_link].sh_offset);
+    for (size_t k = 0; k < sh[i].sh_size / sizeof(Elf64_Sym); ++k)
+      if (ELF64_ST_TYPE(syms[k].st_info) == STT_OBJECT && syms[k].st_size)
+        Syms.push_back({bias + syms[k].st_value, syms[k].st_size, str + syms[k].st_name});
+  }
+  std::sort(Syms.begin(), Syms.end(), [](auto &a, auto &b) { return a.addr < b.addr; });
+  munmap((void *)base, len);
+}
+
+std::string demangle(const std::string &n);
+
+// Named stack variables and struct fields, registered by instrumented code.
+struct Obj { uintptr_t addr; uint64_t size; const char *name; };
+std::vector<Obj> Objs;
+std::unordered_map<uintptr_t, uint32_t> ObjAt; // addr * 31 + size -> index
+
+void nameObject(uintptr_t a, uint64_t n, const char *name) {
+  auto [it, fresh] = ObjAt.try_emplace(a * 31 + n, Objs.size());
+  if (fresh) Objs.push_back({a, n, name});
+  else Objs[it->second].name = name;
+}
+
+std::string symbolize(uintptr_t a) {
+  const Obj *best = nullptr;
+  for (const Obj &o : Objs)
+    if (a >= o.addr && a < o.addr + o.size && (!best || o.size < best->size)) best = &o;
+  if (best) return a == best->addr ? best->name : best->name + std::string("+") + std::to_string(a - best->addr);
+  auto it = std::upper_bound(Syms.begin(), Syms.end(), a, [](uintptr_t x, const Sym &s) { return x < s.addr; });
+  if (it != Syms.begin()) {
+    --it;
+    if (a < it->addr + it->size) {
+      std::string n = demangle(it->name);
+      return a == it->addr ? n : n + "+" + std::to_string(a - it->addr);
+    }
+  }
+  char buf[32];
+  snprintf(buf, sizeof buf, "0x%lx", (unsigned long)a);
+  return buf;
+}
+
+} // namespace
+
+extern "C" char *__cxa_demangle(const char *, char *, size_t *, int *);
+
+namespace {
+
+std::string demangle(const std::string &n) {
+  int st = 0;
+  char *d = __cxa_demangle(n.c_str(), nullptr, nullptr, &st);
+  if (!d) return n;
+  std::string r = d;
+  free(d);
+  return r;
+}
+
+// "dir/file.cpp:12:5" -> "file.cpp:12"
+std::string shortSrc(const char *src) {
+  if (!src) return "?";
+  std::string s = src;
+  auto c = s.rfind(':');
+  if (c != std::string::npos && s.rfind(':', c - 1) != std::string::npos) s.resize(c);
+  auto sl = s.rfind('/');
+  return sl == std::string::npos ? s : s.substr(sl + 1);
+}
+
+// ---------------------------------------------------------------- execution end
+
+void finalize() {
+  for (Loc *L : AllLocs) {
+    int prev = -1;
+    for (int w : L->mo) {
+      int ev = W[w].ev;
+      if (ev < 0) continue;
+      if (prev >= 0) S->events[prev].moNext = ev;
+      prev = ev;
+    }
+  }
+  S->nlocs = std::min<uint32_t>(AllLocs.size(), kMaxLocs);
+  for (uint32_t i = 0; i < S->nlocs; ++i) {
+    LocInfo &li = S->locs[i];
+    li.addr = AllLocs[i]->addr;
+    li.size = AllLocs[i]->size;
+    li.racy = AllLocs[i]->racy;
+    snprintf(li.name, sizeof li.name, "%s", symbolize(AllLocs[i]->addr).c_str());
+  }
+  // Plain accesses, mutexes and condition variables get entries too, so the
+  // parent can name them.
+  std::unordered_map<uintptr_t, int> plain;
+  for (uint32_t i = 0; i < S->nevents; ++i) {
+    Event &e = S->events[i];
+    if (e.loc >= 0 || !e.addr || S->nlocs >= kMaxLocs) continue;
+    auto [it, fresh] = plain.try_emplace(e.addr, S->nlocs);
+    if (fresh) {
+      LocInfo &li = S->locs[S->nlocs++];
+      li = {};
+      li.addr = e.addr;
+      li.size = e.size;
+      snprintf(li.name, sizeof li.name, "%s", symbolize(e.addr).c_str());
+    }
+    e.loc = it->second;
+  }
+}
+
+void pickNext(bool countSteps);
+
+// Stops the current thread at a failure until the open promises are kept.
+[[noreturn]] void defer(int st, const char *src, const char *msg) {
+  if (deferred.st < 0) deferred = {st, src, msg, S->raceWhat, S->failEvent, S->raceTid, S->raceSrc};
+  self->st = Blocked;
+  self->wait = WParked;
+  for (;;) pickNext(false);
+}
+
+[[noreturn]] void finish(int st, const char *src, const char *fmt, ...) {
+  char msg[sizeof S->msg];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof msg, fmt, ap);
+  va_end(ap);
+  if (!Promises.empty()) {
+    // The execution is only valid if the promised writes happen.
+    if (self && (st == StAssert || st == StRace || st == StHb || st == StDeadlock)) defer(st, src, msg);
+    if (st == StOk) {
+      st = StRedundant;
+      snprintf(msg, sizeof msg, "a promised value was never written");
+    }
+  }
+  S->status = st;
+  S->failSrc = src;
+  memcpy(S->msg, msg, sizeof msg);
+  finalize();
+  fflush(stdout);
+  fflush(stderr);
+  _exit(st == StOk ? 0 : 1);
+}
+
+// ---------------------------------------------------------------- scheduling
+
+void futexWait(int v) {
+  real_syscall(SYS_futex, (int *)&g_turn, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+}
+
+void giveTurn(int id) {
+  g_turn.store(id, std::memory_order_release);
+  real_syscall(SYS_futex, (int *)&g_turn, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
+
+void waitTurn(int id) {
+  for (int v; (v = g_turn.load(std::memory_order_acquire)) != id;) futexWait(v);
+}
+
+uint32_t choose(uint32_t n, uint8_t kind) {
+  if (n <= 1) return 0;
+  uint32_t i = S->nchoices;
+  if (i >= kMaxChoices) finish(StBound, nullptr, "too many choices in one execution");
+  uint32_t idx;
+  if (i < S->prefixLen) {
+    idx = S->choices[i].idx;
+    if (S->choices[i].count != n || S->choices[i].kind != kind) {
+      S->nondeterministic = true;
+      if (idx >= n) idx = 0;
+    }
+  } else {
+    idx = S->random ? rng() % n : 0;
+  }
+  S->choices[i] = {idx, n, kind};
+  S->nchoices = i + 1;
+  return idx;
+}
+
+const char *waitDesc(Thread *t) {
+  static char buf[128];
+  switch (t->wait) {
+  case WJoin: snprintf(buf, sizeof buf, "joining T%d", t->waitTid); break;
+  case WAll: snprintf(buf, sizeof buf, "waiting for all threads to finish"); break;
+  case WMutex: snprintf(buf, sizeof buf, "waiting for mutex %s", symbolize((uintptr_t)t->waitObj).c_str()); break;
+  case WCond: snprintf(buf, sizeof buf, "waiting on condition variable %s", symbolize((uintptr_t)t->waitObj).c_str()); break;
+  case WFutex: snprintf(buf, sizeof buf, "waiting for a notify on %s", symbolize((uintptr_t)t->waitObj).c_str()); break;
+  case WParked: snprintf(buf, sizeof buf, "stopped at a failure"); break;
+  default: snprintf(buf, sizeof buf, "?");
+  }
+  return buf;
+}
+
+[[noreturn]] void stuck() {
+  if (!Promises.empty()) finish(StRedundant, nullptr, "a promised value was never written");
+  std::string m;
+  bool spin = false;
+  for (int i = 0; i < nthreads; ++i) {
+    Thread *t = T[i];
+    if (t->st == Finished) continue;
+    if (t->st == Runnable) { spin = true; m += "T" + std::to_string(i) + " spinning; "; }
+    else m += "T" + std::to_string(i) + " " + waitDesc(t) + "; ";
+  }
+  if (spin)
+    finish(StLivelock, self->lastSrc, "no thread can make progress: %s(spinning threads keep reading values no other thread will change)", m.c_str());
+  finish(StDeadlock, self->lastSrc, "deadlock: %s", m.c_str());
+}
+
+// ---------------------------------------------------------------- state caching
+//
+// The future of an execution depends only on its execution graph so far:
+// each thread's events (with the writes they read from) and the modification
+// order of each location. Interleavings that reach a graph already explored,
+// with no fewer preemptions left, are pruned.
+
+struct Visited { uint64_t key; uint32_t gen; int32_t preempt; };
+constexpr size_t kVisited = 1 << 22;
+Visited *V;        // shared with the parent
+uint32_t vGen;     // current search
+std::vector<std::pair<int, uint32_t>> evId; // event -> (thread, index in thread)
+uint32_t folded;   // events already folded into thread hashes
+
+uint64_t mix(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ull;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+uint64_t mix(uint64_t a, uint64_t b) { return mix(a ^ mix(b)); }
+
+uint64_t ident(int ev) { return ev < 0 ? (uint64_t)(ev + 3) : mix(evId[ev].first + 16, evId[ev].second); }
+
+void foldEvents() {
+  for (; folded < S->nevents; ++folded) {
+    const Event &e = S->events[folded];
+    uint64_t k = mix(e.kind | e.order << 8 | e.racy << 16 | (uint64_t)(e.other + 1) << 24, e.addr);
+    k = mix(k, e.size ^ mix(e.value, e.old));
+    k = mix(k, ident(e.rf) ^ mix(ident(e.sync)));
+    T[e.tid]->h = mix(T[e.tid]->h, k);
+  }
+}
+
+uint64_t stateHash() {
+  foldEvents();
+  uint64_t h = mix(self->id + 1000 * idleRounds);
+  for (int i = 0; i < nthreads; ++i) {
+    Thread &t = *T[i];
+    uint64_t th = mix(t.h, i | t.st << 4 | t.spinning << 6 | t.wait << 8 | (uint64_t)t.spins << 16 | (uint64_t)t.freeSpins << 32);
+    for (auto &[a, r] : t.lastRead)
+      if (r.stale) th += mix(a, r.stale); // budgets left for stale reads
+    h += mix(th);
+  }
+  for (const Promise &p : Promises) h += mix(ident(p.ev), p.val ^ p.noSync);
+  if (deferred.st >= 0) h = mix(h, deferred.st);
+  for (Loc *L : LocById) {
+    uint64_t m = L->addr;
+    for (int w : L->mo) m = mix(m, W[w].ev >= 0 ? ident(W[w].ev) : mix(W[w].tid + 7, W[w].val));
+    h += m;
+  }
+  return h;
+}
+
+// Records the current state; true if it was explored before with at most
+// as many preemptions used.
+bool seenState() {
+  uint64_t h = stateHash();
+  int pre = O.bound < 0 ? 0 : preemptions;
+  for (size_t i = h % kVisited, probe = 0; probe < 64; ++probe, i = (i + 1) % kVisited) {
+    Visited &v = V[i];
+    if (v.gen != vGen) { v = {h, vGen, pre}; return false; }
+    if (v.key != h) continue;
+    if (v.preempt <= pre) return true;
+    v.preempt = pre;
+    return false;
+  }
+  return false;
+}
+
+void timeOut(Thread *t);
+
+// Picks the thread that performs the next operation and hands it the turn.
+// Called by the current thread before each visible operation.
+void pickNext(bool countSteps) {
+  Thread *t = self;
+  if (countSteps && ++S->steps > O.maxSteps)
+    finish(StBound, nullptr, "execution exceeded %lu steps", (unsigned long)O.maxSteps);
+  // The state is checked once per new event: without one it is the state
+  // already recorded at the previous scheduling point of this execution.
+  static uint32_t checkedAt = ~0u;
+  if (!S->random && S->nchoices >= S->prefixLen && S->nevents != checkedAt) {
+    checkedAt = S->nevents;
+    if (seenState()) finish(StRedundant, nullptr, "reached an already explored state");
+  }
+  // Spinning threads yield. A yield spinner may also continue, at the cost of
+  // a preemption; a pure spinner would only repeat itself.
+  // A blocked thread with a deadline may time out: for free when no other
+  // thread can run, otherwise at the cost of a preemption.
+  int alts[kMaxThreads], n = 0, spin[kMaxThreads], ns = 0, tmo[kMaxThreads], nt = 0;
+  bool cur = t->st == Runnable && !t->spinning;
+  if (cur) alts[n++] = t->id;
+  bool canPreempt = !cur || O.bound < 0 || preemptions < O.bound;
+  for (int i = 0; i < nthreads; ++i) {
+    Thread &u = *T[i];
+    if (u.st == Blocked && u.timed) { tmo[nt++] = i; continue; }
+    if (u.st != Runnable) continue;
+    if (!u.spinning) {
+      if (i == t->id) continue;
+      if (canPreempt) alts[n++] = i;
+      else S->boundHit = true;
+    } else if (u.spinning == SpinYield) {
+      if (O.bound < 0 ? u.spins < kSpinCap : preemptions < O.bound) spin[ns++] = i;
+      else if (O.bound < 0) S->capped |= CapSpin;
+      else S->boundHit = true;
+    }
+  }
+  bool freeTimeouts = n == 0 && ns == 0;
+  if (freeTimeouts)
+    for (int k = 0; k < nt; ++k) alts[n++] = tmo[k];
+  if (n == 0) {
+    // Only spinning threads remain. Let them run again; report a livelock if
+    // pure spinners keep spinning with no other progress.
+    bool anySpin = false, pure = true;
+    for (int i = 0; i < nthreads; ++i)
+      if (T[i]->st == Runnable && T[i]->spinning) {
+        anySpin = true;
+        pure &= T[i]->spinning == SpinPure;
+        T[i]->spinning = SpinNone;
+      }
+    if (!anySpin || (pure && ++idleRounds > kSpinLimit)) stuck();
+    return pickNext(false);
+  }
+  for (int k = 0; k < ns; ++k) alts[n + k] = spin[k];
+  int nc = 0; // charged timeouts
+  for (int k = 0; k < nt && !freeTimeouts; ++k) {
+    if (O.bound < 0 ? T[tmo[k]]->timeouts < kSpinCap : preemptions < O.bound) alts[n + ns + nc++] = tmo[k];
+    else if (O.bound < 0) S->capped |= CapSpin;
+    else S->boundHit = true;
+  }
+  int pick = choose(n + ns + nc, ChSched), next = alts[pick];
+  if (pick >= n + ns) ++preemptions;
+  else if (pick >= n) {
+    // Others stall while it runs: one preemption covers a run of spin reads.
+    ++preemptions;
+    ++T[next]->spins;
+    T[next]->spinning = SpinNone;
+    T[next]->freeSpins = kSpinRun;
+  } else if (cur && next != t->id) ++preemptions;
+  if (next != t->id) t->freeSpins = 0;
+  if (T[next]->st == Blocked) timeOut(T[next]);
+  if (next == t->id) return;
+  giveTurn(next);
+  if (t->st != Finished) waitTurn(t->id);
+}
+
+// Inlined into the entry points: the instrumented caller's frame starts above
+// the entry point's return address.
+[[gnu::always_inline]] inline void sched() {
+  if (self) self->frame = (char *)__builtin_frame_address(0) + 2 * sizeof(void *);
+  pickNext(true);
+}
+
+void block(WaitKind k, const void *obj, int tid) {
+  self->st = Blocked;
+  self->wait = k;
+  self->waitObj = obj;
+  self->waitTid = tid;
+  pickNext(false);
+}
+
+void wake(Thread *t) {
+  t->st = Runnable;
+  t->wait = WNone;
+  t->waitObj = nullptr;
+  t->timed = t->timedOut = false;
+  t->timeouts = 0;
+}
+
+// During a test, clocks show the time the run started plus vclock, the same in
+// every execution. Timeouts advance vclock to their deadline, and so does
+// reading a clock again with no event in between (by 1 ms), so that loops
+// polling a clock end.
+constexpr int kClocks = 12;
+int64_t clockBase[kClocks];
+int64_t vclock;
+int64_t ns(const timespec &ts) { return ts.tv_sec * 1000000000ll + ts.tv_nsec; }
+int64_t clockNow(clockid_t c) { return (c >= 0 && c < kClocks ? clockBase[c] : 0) + vclock; }
+
+void initClocks() {
+  for (int c = 0; c < kClocks; ++c) {
+    timespec ts{};
+    if (real_clock_gettime(c, &ts) == 0) clockBase[c] = ns(ts);
+  }
+}
+
+void timeOut(Thread *t) {
+  int64_t now = clockNow(t->dlClock);
+  if (t->deadline > now) vclock += t->deadline - now;
+  int n = t->timeouts + 1;
+  wake(t);
+  t->timedOut = true;
+  t->timeouts = n;
+}
+
+// Blocks until woken or, if abs is set, until the deadline; true on timeout.
+bool blockUntil(WaitKind k, const void *obj, const timespec *abs, clockid_t clk) {
+  if (abs) {
+    self->timed = true;
+    self->dlClock = clk;
+    self->deadline = ns(*abs);
+  }
+  block(k, obj, -1);
+  return self->timedOut;
+}
+
+// Something changed that spinning threads may be waiting for.
+void progress() {
+  idleRounds = 0;
+  for (int i = 0; i < nthreads; ++i) T[i]->spinning = SpinNone, T[i]->spins = 0, T[i]->freeSpins = 0;
+}
+
+// ---------------------------------------------------------------- events
+
+int logEv(EvKind k, int order, Loc *L, uintptr_t addr, uint64_t size, uint64_t val, const char *src) {
+  if (S->nevents >= kMaxEvents) finish(StBound, src, "event log full");
+  int id = S->nevents++;
+  Event &e = S->events[id];
+  e = {};
+  e.tid = self->id;
+  e.kind = k;
+  e.order = order;
+  e.loc = L ? L->uid : -1;
+  if (k <= EvFence && src) // record coverage
+    for (size_t h = (uintptr_t)src >> 3, n = 0; n < kMaxLocs; ++h, ++n) {
+      const char *&c = S->covered[h % kMaxLocs];
+      if (c == src) break;
+      if (!c) { c = src; break; }
+    }
+  e.addr = addr;
+  e.size = size;
+  e.value = val;
+  e.rf = -2;
+  e.sync = -1;
+  e.moNext = -1;
+  e.other = -1;
+  e.src = src;
+  if (src) self->lastSrc = src;
+  evId.push_back({self->id, self->nev++});
+  if (k <= EvFence) {
+    Ops.push_back({id, self->id, order == SeqCst, k == EvFence, L, -1, -1, self->vc, {}});
+    if (L) L->ops.push_back(Ops.size() - 1);
+  }
+  return id;
+}
+
+// ---------------------------------------------------------------- happens-before query
+
+struct HbSpec { std::string file; int line = -1; };
+HbSpec hbA, hbB;
+std::unordered_map<const char *, uint8_t> hbRole;
+std::vector<std::pair<int, uint32_t>> hbAs; // (tid, clock) of A events this execution
+
+HbSpec parseSpec(const std::string &s) {
+  HbSpec h;
+  auto c = s.rfind(':');
+  if (c == std::string::npos) { h.line = atoi(s.c_str()); return h; }
+  h.file = s.substr(0, c);
+  h.line = atoi(s.c_str() + c + 1);
+  return h;
+}
+
+bool matches(const HbSpec &h, const char *src) {
+  if (h.line < 0 || !src) return false;
+  std::string s = src;
+  auto c2 = s.rfind(':');
+  if (c2 == std::string::npos) return false;
+  auto c1 = s.rfind(':', c2 - 1);
+  if (c1 == std::string::npos) return false;
+  if (atoi(s.c_str() + c1 + 1) != h.line) return false;
+  std::string f = s.substr(0, c1);
+  // The spec names whole trailing path components: b.h matches dir/b.h, not ab.h.
+  size_t n = h.file.size();
+  return h.file.empty() || f == h.file ||
+         (f.size() > n && f.compare(f.size() - n, n, h.file) == 0 && f[f.size() - n - 1] == '/');
+}
+
+uint8_t role(const char *src) {
+  if (hbA.line < 0) return 0;
+  auto it = hbRole.find(src);
+  if (it != hbRole.end()) return it->second;
+  uint8_t r = (matches(hbA, src) ? 1 : 0) | (matches(hbB, src) ? 2 : 0);
+  hbRole[src] = r;
+  return r;
+}
+
+void hbPre(const char *src) {
+  if (role(src) & 1) hbAs.push_back({self->id, self->vc.c[self->id]});
+}
+
+void hbPost(const char *src) {
+  if (!(role(src) & 2)) return;
+  __atomic_fetch_add(&S->hbChecks, 1, __ATOMIC_RELAXED);
+  size_t n = hbAs.size() - (role(src) & 1); // an event does not happen before itself
+  for (size_t i = 0; i < n; ++i)
+    if (self->vc.c[hbAs[i].first] >= hbAs[i].second) return;
+  finish(StHb, src, "%s ran without any %s happening before it", shortSrc(src).c_str(), O.hbA.c_str());
+}
+
+// ---------------------------------------------------------------- race detection
+
+
+// Checks [a, a+n) for conflicting accesses not ordered by happens-before.
+// `atomicKind` covers atomics and racy-scope accesses: these never race with
+// each other, only with plain accesses. Returns true if another thread has
+// touched these bytes before.
+bool access(uintptr_t a, uint64_t n, bool write, bool atomicKind, const char *src) {
+  Thread &t = *self;
+  uint32_t ep = t.vc.c[t.id];
+  bool shared = false;
+  auto race = [&](int u, const char *osrc, const char *what) {
+    S->raceTid = u;
+    S->raceSrc = osrc;
+    snprintf(S->raceWhat, sizeof S->raceWhat, "%s", what);
+    S->failEvent = logEv(write ? EvWrite : EvRead, Relaxed, nullptr, a, n, 0, src);
+    finish(StRace, src, "data race on %s: T%d %s %s at %s conflicts with %s by T%d at %s; neither happens before the other",
+           symbolize(a).c_str(), t.id, atomicKind ? "atomic" : "plain", write ? "write" : "read",
+           shortSrc(src).c_str(), what, u, shortSrc(osrc).c_str());
+  };
+  static const char *what[] = {"a plain read", "an atomic write", "an atomic read"};
+  for (uintptr_t b = a; b < a + n; ++b) {
+    Shadow &s = Sh[b];
+    s.tmask |= 1u << t.id;
+    if (s.tmask & ~(1u << t.id)) shared = true;
+    if (s.wtid >= 0 && s.wtid != t.id && t.vc.c[s.wtid] < s.wclk) race(s.wtid, s.wsrc, "a plain write");
+    for (const Shadow::Acc &x : s.acc) {
+      bool conflict = x.kind == AccRead ? write : x.kind == AccAtomicWrite ? !atomicKind : !atomicKind && write;
+      if (x.tid != t.id && conflict && x.clk > t.vc.c[x.tid]) race(x.tid, x.src, what[x.kind]);
+    }
+    if (write && !atomicKind) { s.wtid = t.id; s.wclk = ep; s.wsrc = src; continue; }
+    uint8_t kind = !atomicKind ? AccRead : write ? AccAtomicWrite : AccAtomicRead;
+    auto it = std::find_if(s.acc.begin(), s.acc.end(), [&](auto &x) { return x.tid == t.id && x.kind == kind; });
+    if (it == s.acc.end()) s.acc.push_back({(uint8_t)t.id, kind, ep, src});
+    else { it->clk = ep; it->src = src; }
+  }
+  return shared;
+}
+
+// ---------------------------------------------------------------- locations
+
+uint64_t mask(uint64_t v, int n) { return n >= 8 ? v : v & ((1ull << (8 * n)) - 1); }
+
+// Values of up to 8 bytes are held as integers. Larger ones are held as a
+// hash of their bytes (the same in every execution) and kept in Blobs.
+constexpr uint64_t kMaxAtomic = 256;
+std::unordered_map<uint64_t, std::string> Blobs;
+
+uint64_t toVal(const void *p, uint64_t n) {
+  uint64_t v = 0;
+  if (n <= 8) { memcpy(&v, p, n); return v; }
+  std::string b((const char *)p, n);
+  v = std::hash<std::string>()(b) | 1;
+  auto [it, fresh] = Blobs.try_emplace(v, b);
+  if (!fresh && it->second != b) finish(StError, nullptr, "hash collision between %lu-byte atomic values", (unsigned long)n);
+  return v;
+}
+
+void fromVal(void *out, uint64_t v, uint64_t n) { memcpy(out, n <= 8 ? (const void *)&v : Blobs.at(v).data(), n); }
+
+// First Locs key that can overlap address a.
+uintptr_t overlapFrom(uintptr_t a) { return a >= kMaxAtomic ? a - (kMaxAtomic - 1) : 0; }
+
+void eraseLocs(uintptr_t a, uint64_t n);
+
+Loc *findOverlap(uintptr_t a, uint64_t n) {
+  auto it = Locs.lower_bound(overlapFrom(a));
+  for (; it != Locs.end() && it->first < a + n; ++it)
+    if (it->first + it->second->size > a) return it->second;
+  return nullptr;
+}
+
+Loc &newLoc(uintptr_t a, int n, bool racy) {
+  Loc &L = *(Locs[a] = new Loc);
+  L.uid = AllLocs.size();
+  AllLocs.push_back(&L);
+  L.id = LocById.size();
+  L.addr = a;
+  L.size = n;
+  L.racy = racy;
+  LocById.push_back(&L);
+  WriteRec w;
+  w.init = true;
+  w.val = toVal((void *)a, n);
+  W.push_back(w);
+  L.mo.push_back(W.size() - 1);
+  return L;
+}
+
+// Drops overlapping atomic locations that still hold only their initial
+// value: nothing has synchronized through them.
+void dropUnwritten(uintptr_t a, uint64_t n) {
+  for (Loc *o; (o = findOverlap(a, n)) && !o->racy && o->mo.size() == 1;) eraseLocs(o->addr, o->size);
+}
+
+Loc &atomicLoc(uintptr_t a, uint64_t n, const char *src) {
+  if (n > kMaxAtomic) finish(StError, src, "%lu-byte atomics are not supported", (unsigned long)n);
+  auto it = Locs.find(a);
+  if (it != Locs.end() && it->second->size == (int)n && !it->second->racy) return *it->second;
+  dropUnwritten(a, n);
+  if (Loc *o = findOverlap(a, n))
+    finish(StError, src, "atomic access to %s (%lu bytes) overlaps %s location %s (%d bytes); mixed-size access is not supported",
+           symbolize(a).c_str(), (unsigned long)n, o->racy ? "racy-scope" : "atomic", symbolize(o->addr).c_str(), o->size);
+  return newLoc(a, n, false);
+}
+
+// Racy-scope bytes are grouped into units of up to O.racyGranule bytes that
+// never overlap an atomic location. Each unit tears independently.
+Loc &racyUnit(uintptr_t b, const char *src) {
+  uintptr_t G = O.racyGranule;
+  uintptr_t lo = b & ~(G - 1), hi = lo + G;
+  auto it = Locs.lower_bound(overlapFrom(lo));
+  for (; it != Locs.end() && it->first < hi; ++it) {
+    Loc &L = *it->second;
+    uintptr_t s = L.addr, e = L.addr + L.size;
+    if (e <= lo) continue;
+    if (L.racy && b >= s && b < e) return L;
+    if (L.racy) { if (e <= b) lo = std::max(lo, e); else hi = std::min(hi, s); continue; }
+    if (b >= s && b < e) finish(StError, src, "racy-scope access to %s overlaps atomic %s", symbolize(b).c_str(), symbolize(s).c_str());
+    if (e <= b) lo = std::max(lo, e); else hi = std::min(hi, s);
+  }
+  return newLoc(lo, hi - lo, true);
+}
+
+int pos(const Loc &L, int w) {
+  for (size_t i = 0; i < L.mo.size(); ++i)
+    if (L.mo[i] == w) return i;
+  return 0;
+}
+
+bool hbW(const WriteRec &w, const Thread &t) { return w.init || t.vc.c[w.tid] >= w.clk; }
+
+// Oldest mo position thread t may still read (or must write after).
+int lowBound(const Loc &L, const Thread &t) {
+  int lo = 0;
+  for (int i = L.mo.size() - 1; i > 0; --i)
+    if (hbW(W[L.mo[i]], t)) { lo = i; break; }
+  for (const ReadRec &r : L.reads)
+    if (t.vc.c[r.tid] >= r.clk) lo = std::max(lo, pos(L, r.w));
+  return lo;
+}
+
+// Hash of the instrumented code's stack (its locals, at -O0), nearest 64 KB.
+uint64_t stackHash() {
+  Thread &t = *self;
+  if (!t.frame || t.frame >= t.stackTop) return 0;
+  uint64_t h = 0, v;
+  for (char *p = t.frame; p + 8 <= t.stackTop && p < t.frame + 65536; p += 8) {
+    memcpy(&v, p, 8);
+    h = mix(h, v);
+  }
+  return h;
+}
+
+// Writes a load at src may read, newest first. `keep(w)` filters stale candidates.
+template <class F>
+std::vector<int> candidates(const Loc &L, const char *src, F keep) {
+  Thread &t = *self;
+  t.curStk = stackHash();
+  std::vector<int> c;
+  int lo = lowBound(L, t);
+  for (int i = L.mo.size() - 1; i >= lo; --i)
+    if (i == (int)L.mo.size() - 1 || keep(L.mo[i])) c.push_back(L.mo[i]);
+  // Bound how often a thread reads stale values of L in a row, so spin loops
+  // eventually observe newer writes.
+  // Rereading the last write read is no loss if nothing else changed.
+  auto lr = t.lastRead.find(L.addr);
+  if (lr != t.lastRead.end() && lr->second.stale >= O.staleRepeat && c.size() > 1) {
+    const auto &r = lr->second;
+    bool repeat = r.src == src && r.stk == t.curStk && r.nw == t.nwrites;
+    for (size_t i = 1; i < c.size(); ++i)
+      if (!repeat || c[i] != r.w) S->capped |= CapStale;
+    c.resize(1);
+  }
+  return c;
+}
+
+void applyRead(Loc &L, int w, int order, int ev, const char *src) {
+  Thread &t = *self;
+  const WriteRec &wr = W[w];
+  Event &e = S->events[ev];
+  Ops.back().rw = w;
+  e.rf = wr.ev;
+  e.stale = w != L.mo.back();
+  if (isAcq(order)) {
+    t.vc.join(wr.msg);
+    e.sync = wr.relEv;
+  } else {
+    t.pendAcq.join(wr.msg);
+    if (wr.relEv >= 0) t.pendRelEv = wr.relEv;
+  }
+  uint32_t clk = t.vc.c[t.id];
+  if (!L.reads.empty() && L.reads.back().tid == t.id && L.reads.back().clk == clk) L.reads.back().w = w;
+  else L.reads.push_back({t.id, clk, w});
+  auto &lr = t.lastRead[L.addr];
+  // Rereading the newest value at the same place with no write in between
+  // means the thread waits for another thread; let others run first.
+  if (lr.src == src && lr.val == wr.val && lr.nw == t.nwrites && !e.stale) {
+    if (lr.stk == t.curStk) t.spinning = SpinPure;
+    else if (t.freeSpins > 0) --t.freeSpins;
+    else t.spinning = SpinYield;
+  }
+  lr = {wr.val, src, e.stale ? lr.stale + 1 : 0, w, t.curStk, t.nwrites};
+}
+
+// ---------------------------------------------------------------- load buffering
+//
+// --model c++ drops RC11's requirement that sb and rf be acyclic. A relaxed
+// or acquire load may read a value from a promise: a write that has not
+// executed yet. Offered values are those written to the location in earlier
+// executions (S->futures); the search repeats while it finds new ones, so a
+// value is only read if some execution writes it. An execution counts only if
+// a later write provides each promised value. That write
+//  * is by a thread the load does not happen before: any access to the
+//    location that the load happens before, made while the promise is open,
+//    discards the execution (it would have to see the write);
+//  * is newer in modification order than what the load had to see;
+//  * releases nothing if the load must not synchronize with it (an acquire
+//    load, or an acquire fence after a relaxed load).
+
+void opDone();
+
+FutureSet *findSet(FutureSet *tab, uint64_t a, uint32_t n, bool create) {
+  for (size_t i = mix(a, n) % kMaxFutureSets, k = 0; k < kMaxFutureSets; ++k, i = (i + 1) % kMaxFutureSets) {
+    FutureSet &f = tab[i];
+    if (f.addr == a && f.size == n) return &f;
+    if (!f.addr) {
+      if (!create) return nullptr;
+      f.addr = a, f.size = n, f.n = 0;
+      return &f;
+    }
+  }
+  return nullptr;
+}
+
+bool hasValue(FutureSet *tab, uint64_t a, uint32_t n, uint64_t v) {
+  FutureSet *f = findSet(tab, a, n, false);
+  return f && std::find(f->vals, f->vals + f->n, v) != f->vals + f->n;
+}
+
+// Adds v; false if it was there or does not fit.
+bool addValue(FutureSet *tab, uint64_t a, uint32_t n, uint64_t v) {
+  if (hasValue(tab, a, n, v)) return false;
+  FutureSet *f = findSet(tab, a, n, true);
+  if (!f || f->n == kMaxFutureVals) { S->capped |= CapFuture; return false; }
+  f->vals[f->n++] = v;
+  return true;
+}
+
+// Values written while promises are open count once they are kept.
+std::vector<std::pair<Loc *, uint64_t>> heldVals;
+
+void noteValue(Loc &L, uint64_t v) {
+  if (!O.cxx || L.racy || L.size > 8) return;
+  if (!Promises.empty()) heldVals.push_back({&L, v});
+  else if (!hasValue(S->futures, L.addr, L.size, v)) addValue(S->newFutures, L.addr, L.size, v);
+}
+
+// Values a load may read from promises: offered ones no candidate has.
+std::vector<uint64_t> futureVals(const Loc &L, int order, const std::vector<int> &c) {
+  std::vector<uint64_t> r;
+  if (!O.cxx || order == SeqCst || L.racy || L.size > 8) return r;
+  FutureSet *f = findSet(S->futures, L.addr, L.size, false);
+  for (uint32_t i = 0; f && i < f->n; ++i)
+    if (std::none_of(c.begin(), c.end(), [&](int w) { return W[w].val == f->vals[i]; })) r.push_back(f->vals[i]);
+  return r;
+}
+
+void promiseRead(Loc &L, int order, uint64_t v, const char *src) {
+  Thread &t = *self;
+  int ev = logEv(EvLoad, order, &L, L.addr, L.size, v, src);
+  Promises.push_back({t.id, t.vc.c[t.id], &L, v, ev, (int)Ops.size() - 1, L.mo[lowBound(L, t)], isAcq(order)});
+  opDone();
+}
+
+void checkPromises(const Loc &L) {
+  for (const Promise &p : Promises)
+    if (p.L == &L && self->vc.c[p.tid] >= p.clk)
+      finish(StRedundant, nullptr, "the location was accessed after a promised load, before the promised write");
+}
+
+void promisesKept() {
+  for (auto &[L, v] : heldVals) noteValue(*L, v);
+  heldVals.clear();
+  if (deferred.st < 0) return;
+  S->failEvent = deferred.failEvent;
+  S->raceTid = deferred.raceTid;
+  S->raceSrc = deferred.raceSrc;
+  snprintf(S->raceWhat, sizeof S->raceWhat, "%s", deferred.raceWhat.c_str());
+  finish(deferred.st, deferred.src, "%s", deferred.msg.c_str());
+}
+
+// Write id provides the value of each open promise on L that it can.
+void fulfill(Loc &L, int id) {
+  const WriteRec &w = W[id];
+  for (size_t i = 0; i < Promises.size();) {
+    Promise &p = Promises[i];
+    if (p.L != &L || p.val != w.val || pos(L, id) <= pos(L, p.low) || (p.noSync && w.relEv >= 0)) { ++i; continue; }
+    S->events[p.ev].rf = w.ev;
+    Ops[p.op].rw = id;
+    L.reads.push_back({p.tid, p.clk, id});
+    if (w.relEv >= 0) { // for a later acquire fence
+      T[p.tid]->pendAcq.join(w.msg);
+      T[p.tid]->pendRelEv = w.relEv;
+    }
+    Promises.erase(Promises.begin() + i);
+    if (Promises.empty()) promisesKept();
+  }
+}
+
+// Adds a write to L's modification order; returns the write id.
+// atEnd: place it last in modification order.
+int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = false) {
+  Thread &t = *self;
+  WriteRec w;
+  w.tid = t.id;
+  w.clk = t.vc.c[t.id];
+  w.val = mask(v, L.size);
+  w.ev = ev;
+  if (isRel(order)) { w.msg = t.vc; w.relEv = ev; }
+  else if (t.hasFenceRel) { w.msg = t.fenceRel; w.relEv = t.fenceRelEv; }
+  if (rmwOf >= 0) {
+    // Release sequence: an RMW passes on what the write it read released.
+    w.msg.join(W[rmwOf].msg);
+    if (w.relEv < 0) w.relEv = W[rmwOf].relEv;
+    W[rmwOf].rmwTaken = true;
+  }
+  uint64_t prevNewest = W[L.mo.back()].val;
+  // Writes that change the newest value end a spin. Plain writes count only
+  // through a later atomic write or unlock, which others must see first.
+  if (w.val != prevNewest) ++t.nwrites;
+  W.push_back(w);
+  int id = W.size() - 1;
+  int n = L.mo.size(), p = rmwOf >= 0 ? pos(L, rmwOf) + 1 : n;
+  if (rmwOf < 0 && !atEnd) {
+    std::vector<int> ps;
+    int lo = lowBound(L, t);
+    for (int q = n; q > lo; --q)
+      if (q == n || !W[L.mo[q - 1]].rmwTaken) ps.push_back(q);
+    p = ps[choose(ps.size(), ChMo)];
+  }
+  L.mo.insert(L.mo.begin() + p, id);
+  Ops.back().ww = id;
+  noteValue(L, W[id].val);
+  if (!Promises.empty()) fulfill(L, id);
+  if (p == n) {
+    fromVal((void *)L.addr, W[id].val, L.size);
+    if (W[id].val != prevNewest) progress();
+  }
+  if (isRel(order)) t.vc.c[t.id]++;
+  return id;
+}
+
+// ---------------------------------------------------------------- seq_cst
+//
+// C++20 [atomics.order] requires a single total order S over seq_cst
+// operations and fences that is consistent with
+//  * "strongly happens before" between seq_cst operations, and
+//  * coherence order between operations A, B on one object, where a seq_cst
+//    fence X that happens before A stands in for A and a seq_cst fence Y
+//    that B happens before stands in for B.
+// Such an S exists iff these constraints are acyclic. The graph below has
+// a node per operation (only seq_cst ones get real edges), plus helper
+// nodes that keep it linear in size:
+//  * Src(A) -> V(k) -> V(k+1) -> ... -> Dst(B): per object, coherence is a
+//    strict weak order by mo position, so V nodes chain its levels.
+//  * a seq_cst fence X with X hb A feeds Src(A); Dst(B) feeds a fence Y with
+//    B hb Y. Only the nearest fence per thread is linked; sb covers the rest.
+
+// a happens before b
+bool hbOp(const AOp &a, const AOp &b) {
+  return a.tid == b.tid ? a.ev < b.ev : b.post.c[a.tid] >= a.pre.c[a.tid];
+}
+
+bool scCyclic() {
+  int n = Ops.size();
+  std::vector<std::vector<int>> adj(3 * n);
+  auto src = [&](int i) { return n + i; };
+  auto dst = [&](int i) { return 2 * n + i; };
+  std::vector<int> sc[kMaxThreads], fences[kMaxThreads];
+  for (int i = 0; i < n; ++i)
+    if (Ops[i].sc) (Ops[i].fence ? fences : sc)[Ops[i].tid].push_back(i);
+  for (int t = 0; t < nthreads; ++t) { // fences take part in sb and shb too
+    sc[t].insert(sc[t].end(), fences[t].begin(), fences[t].end());
+    std::sort(sc[t].begin(), sc[t].end());
+  }
+  // Strongly happens before: A sb D, or A sb B hb C sb D. The latest A of
+  // each other thread suffices.
+  for (int t = 0; t < nthreads; ++t)
+    for (size_t k = 0; k < sc[t].size(); ++k) {
+      const AOp &d = Ops[sc[t][k]];
+      if (k) adj[sc[t][k - 1]].push_back(sc[t][k]);
+      for (int u = 0; u < nthreads; ++u) {
+        if (u == t) continue;
+        auto it = std::partition_point(sc[u].begin(), sc[u].end(), [&](int a) { return Ops[a].post.c[u] <= d.pre.c[u]; });
+        if (it != sc[u].begin()) adj[*(it - 1)].push_back(sc[t][k]);
+      }
+    }
+  // Coherence order: a write (or RMW) at mo position p has key 2p, a read of
+  // it 2p+1, and A is coherence-ordered before B iff key(A) < key(B).
+  for (Loc *L : AllLocs) {
+    std::vector<int> ops; // without loads of open promises
+    for (int i : L->ops)
+      if (Ops[i].rw >= 0 || Ops[i].ww >= 0) ops.push_back(i);
+    if (ops.empty()) continue;
+    std::unordered_map<int, int> mpos;
+    for (size_t i = 0; i < L->mo.size(); ++i) mpos[L->mo[i]] = i;
+    std::vector<int> key, levels;
+    for (int i : ops) {
+      const AOp &o = Ops[i];
+      key.push_back(o.ww >= 0 ? 2 * mpos[o.ww] : 2 * mpos[o.rw] + 1);
+      levels.push_back(key.back());
+    }
+    std::sort(levels.begin(), levels.end());
+    levels.erase(std::unique(levels.begin(), levels.end()), levels.end());
+    int v0 = adj.size();
+    adj.resize(v0 + levels.size());
+    for (size_t g = 0; g + 1 < levels.size(); ++g) adj[v0 + g].push_back(v0 + g + 1);
+    for (size_t k = 0; k < ops.size(); ++k) {
+      size_t g = std::lower_bound(levels.begin(), levels.end(), key[k]) - levels.begin();
+      adj[v0 + g].push_back(dst(ops[k]));
+      if (g + 1 < levels.size()) adj[src(ops[k])].push_back(v0 + g + 1);
+    }
+  }
+  for (int i = 0; i < n; ++i) {
+    const AOp &o = Ops[i];
+    if (o.fence) continue;
+    if (o.sc) { adj[i].push_back(src(i)); adj[dst(i)].push_back(i); }
+    for (int u = 0; u < nthreads; ++u) {
+      auto &f = fences[u];
+      auto x = std::partition_point(f.begin(), f.end(), [&](int j) { return hbOp(Ops[j], o); });
+      if (x != f.begin()) adj[*(x - 1)].push_back(src(i));
+      auto y = std::partition_point(f.begin(), f.end(), [&](int j) { return !hbOp(o, Ops[j]); });
+      if (y != f.end()) adj[dst(i)].push_back(*y);
+    }
+  }
+  // Cycle check: iterative DFS.
+  std::vector<uint8_t> color(adj.size());
+  std::vector<std::pair<int, size_t>> stack;
+  for (size_t r = 0; r < adj.size(); ++r) {
+    if (color[r]) continue;
+    stack.push_back({r, 0});
+    color[r] = 1;
+    while (!stack.empty()) {
+      auto &[v, k] = stack.back();
+      if (k == adj[v].size()) { color[v] = 2; stack.pop_back(); continue; }
+      int w = adj[v][k++];
+      if (color[w] == 1) return true;
+      if (!color[w]) { color[w] = 1; stack.push_back({w, 0}); }
+    }
+  }
+  return false;
+}
+
+// Ends the current operation; discards the execution if no seq_cst order fits.
+void opDone() {
+  AOp &o = Ops.back();
+  o.post = self->vc;
+  anySc |= o.sc;
+  anyScFence |= o.sc && o.fence;
+  if (anySc && (o.sc || anyScFence) && scCyclic())
+    finish(StRedundant, nullptr, "no seq_cst total order is consistent with this execution");
+}
+
+// Plain writes to bytes of a modelled location become non-atomic writes in its history.
+void plainWriteLocs(uintptr_t a, uint64_t n, int ev) {
+  if (Locs.empty()) return;
+  auto it = Locs.lower_bound(overlapFrom(a));
+  for (; it != Locs.end() && it->first < a + n; ++it) {
+    Loc &L = *it->second;
+    if (L.addr + L.size <= a) continue;
+    uint64_t v = 0;
+    memcpy(&v, (void *)L.addr, L.size); // real memory already holds the new bytes
+    WriteRec w;
+    w.tid = self->id;
+    w.clk = self->vc.c[self->id];
+    w.val = v;
+    w.ev = ev;
+    W.push_back(w);
+    L.mo.push_back(W.size() - 1);
+    progress();
+  }
+}
+
+void eraseLocs(uintptr_t a, uint64_t n) {
+  auto it = Locs.lower_bound(a);
+  while (it != Locs.end() && it->first < a + n) {
+    LocById[it->second->id] = nullptr;
+    it = Locs.erase(it);
+  }
+  LocById.erase(std::remove(LocById.begin(), LocById.end(), nullptr), LocById.end());
+  for (size_t i = 0; i < LocById.size(); ++i) LocById[i]->id = i;
+}
+
+void eraseRange(uintptr_t a, uint64_t n) {
+  for (uintptr_t b = a; b < a + n; ++b) Sh.erase(b);
+  eraseLocs(a, n);
+}
+
+// A load overlapping atomic locations of other sizes (std::shared_ptr reads
+// both counts at once) reads the newest value of each, so that all bytes are
+// from one instant, and memory elsewhere. False if there is no such overlap.
+bool mixedLoad(uintptr_t a, uint64_t n, int order, void *out, const char *src) {
+  auto it = Locs.find(a);
+  if (n > 8 || (it != Locs.end() && it->second->size == (int)n && !it->second->racy)) return false;
+  dropUnwritten(a, n);
+  Loc *o = findOverlap(a, n);
+  if (!o || o->racy) return false;
+  access(a, n, false, true, src);
+  self->curStk = stackHash();
+  for (it = Locs.lower_bound(overlapFrom(a)); it != Locs.end() && it->first < a + n; ++it) {
+    Loc &L = *it->second;
+    if (L.addr + L.size <= a || L.racy) continue;
+    int w = L.mo.back();
+    int ev = logEv(EvLoad, order, &L, L.addr, L.size, W[w].val, src);
+    applyRead(L, w, order, ev, src);
+    opDone();
+  }
+  memcpy(out, (void *)a, n); // memory holds the newest values
+  return true;
+}
+
+// ---------------------------------------------------------------- racy scopes
+
+void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
+  for (uintptr_t b = a; b < a + n;) {
+    sched();
+    Loc &L = racyUnit(b, src);
+    access(b, std::min<uint64_t>(L.addr + L.size, a + n) - b, false, true, src);
+    auto c = candidates(L, src, [](int) { return true; });
+    int w = c[choose(c.size(), ChRead)];
+    int ev = logEv(EvLoad, Relaxed, &L, L.addr, L.size, W[w].val, src);
+    S->events[ev].racy = 1;
+    applyRead(L, w, Relaxed, ev, src);
+    opDone();
+    uint64_t v = W[w].val;
+    for (; b < a + n && b < L.addr + L.size; ++b) out[b - a] = (uint8_t)(v >> (8 * (b - L.addr)));
+  }
+}
+
+void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src) {
+  for (uintptr_t b = a; b < a + n;) {
+    sched();
+    Loc &L = racyUnit(b, src);
+    uintptr_t e = std::min<uint64_t>(L.addr + L.size, a + n);
+    access(b, e - b, true, true, src);
+    // The other bytes of a partly written unit keep their newest values,
+    // so the write goes last in modification order.
+    bool partial = b != L.addr || e != L.addr + L.size;
+    uint64_t v = W[L.mo.back()].val;
+    for (; b < e; ++b) {
+      int sh = 8 * (b - L.addr);
+      v = (v & ~(0xffull << sh)) | ((uint64_t)in[b - a] << sh);
+    }
+    int ev = logEv(EvStore, Relaxed, &L, L.addr, L.size, v, src);
+    S->events[ev].racy = 1;
+    insertWrite(L, v, Relaxed, ev, -1, partial);
+    opDone();
+  }
+}
+
+bool active() { return g_active && self; }
+
+void plainRead(uintptr_t a, uint64_t n, void *out, const char *src) {
+  hbPre(src);
+  bool shared = access(a, n, false, false, src);
+  memmove(out, (void *)a, n);
+  if (shared || role(src)) {
+    uint64_t v = 0;
+    memcpy(&v, out, std::min<uint64_t>(n, 8));
+    logEv(EvRead, Relaxed, nullptr, a, n, v, src);
+  }
+  hbPost(src);
+}
+
+void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src) {
+  hbPre(src);
+  bool shared = access(a, n, true, false, src);
+  memmove((void *)a, in, n);
+  int ev = -1;
+  if (shared || role(src)) {
+    uint64_t v = 0;
+    memcpy(&v, in, std::min<uint64_t>(n, 8));
+    ev = logEv(EvWrite, Relaxed, nullptr, a, n, v, src);
+  }
+  plainWriteLocs(a, n, ev);
+  hbPost(src);
+}
+
+// ---------------------------------------------------------------- threads
+
+void threadExit() {
+  Thread *t = self;
+  t->st = Finished;
+  t->endEv = logEv(EvEnd, Relaxed, nullptr, 0, 0, 0, nullptr);
+  bool allDone = true;
+  for (int i = 1; i < nthreads; ++i) allDone &= T[i]->st == Finished;
+  for (int i = 0; i < nthreads; ++i) {
+    Thread *u = T[i];
+    if (u->st != Blocked) continue;
+    if ((u->wait == WJoin && u->waitTid == t->id) || (u->wait == WAll && allDone)) wake(u);
+  }
+  progress();
+  pickNext(false);
+}
+
+void *trampoline(void *p) {
+  Thread *t = (Thread *)p;
+  self = t;
+  t->stackTop = (char *)__builtin_frame_address(0);
+  waitTurn(t->id);
+  int ev = logEv(EvStart, Relaxed, nullptr, 0, 0, 0, nullptr);
+  S->events[ev].sync = t->spawnEv;
+  void *r = t->fn(t->arg);
+  threadExit();
+  return r;
+}
+
+// Newest first: handles of joined threads are reused.
+Thread *byHandle(pthread_t h) {
+  for (int i = nthreads - 1; i > 0; --i)
+    if (pthread_equal(T[i]->handle, h)) return T[i];
+  return nullptr;
+}
+
+bool isRecursive(const pthread_mutex_t *m) { return (m->__data.__kind & 3) == PTHREAD_MUTEX_RECURSIVE_NP; }
+
+// Locks a mutex-like object; returns 0, EBUSY (tryOnly) or ETIMEDOUT (abs).
+int mutexLock(const void *m, const char *src, bool recursive = false, bool tryOnly = false,
+              const timespec *abs = nullptr, clockid_t clk = CLOCK_REALTIME) {
+  MutexState &M = Mx[m];
+  if (M.owner == self->id && recursive) { ++M.count; return 0; }
+  while (M.owner != -1) {
+    if (tryOnly) return EBUSY;
+    if (M.owner == self->id) finish(StDeadlock, src, "T%d locks mutex %s it already holds", self->id, symbolize((uintptr_t)m).c_str());
+    if (blockUntil(WMutex, m, abs, clk)) return ETIMEDOUT;
+  }
+  M.owner = self->id;
+  M.count = 1;
+  self->vc.join(M.rel);
+  int ev = logEv(EvLock, Acquire, nullptr, (uintptr_t)m, sizeof(pthread_mutex_t), 0, src);
+  S->events[ev].sync = M.relEv;
+  return 0;
+}
+
+void mutexUnlock(const void *m, const char *src) {
+  MutexState &M = Mx[m];
+  if (M.owner == self->id && --M.count > 0) return;
+  M.relEv = logEv(EvUnlock, Release, nullptr, (uintptr_t)m, sizeof(pthread_mutex_t), 0, src);
+  M.rel = self->vc;
+  self->vc.c[self->id]++;
+  M.owner = -1;
+  for (int i = 0; i < nthreads; ++i)
+    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == m) wake(T[i]);
+  progress();
+}
+
+struct Test { const char *name; void (*fn)(); };
+std::vector<Test> &tests() { static std::vector<Test> t; return t; }
+
+void onSignal(int sig) {
+  if (self && sig != SIGALRM && !Promises.empty()) defer(StSignal, self->lastSrc, strsignal(sig));
+  S->status = sig == SIGALRM ? StHang : StSignal;
+  snprintf(S->msg, sizeof S->msg, sig == SIGALRM ? "execution did not finish within the timeout (a thread may spin on a plain, non-atomic variable)" : "%s", strsignal(sig));
+  S->failSrc = self ? self->lastSrc : nullptr;
+  _exit(1);
+}
+
+[[noreturn]] void runChild(const Test &t, int outFd) {
+  dup2(outFd, 1);
+  dup2(outFd, 2);
+  for (int s : {SIGSEGV, SIGBUS, SIGFPE, SIGABRT, SIGILL, SIGALRM}) signal(s, onSignal);
+  alarm(O.timeoutSec);
+  rng.seed(S->seed);
+  hbA = parseSpec(O.hbA);
+  hbB = parseSpec(O.hbB);
+  Thread *t0 = new Thread;
+  t0->id = 0;
+  t0->vc.c[0] = 1;
+  T[nthreads++] = t0;
+  self = t0;
+  t0->stackTop = (char *)__builtin_frame_address(0);
+  g_turn = 0;
+  g_active = true;
+  logEv(EvStart, Relaxed, nullptr, 0, 0, 0, nullptr);
+  t.fn();
+  bool allDone;
+  while (true) {
+    allDone = true;
+    for (int i = 1; i < nthreads; ++i) allDone &= T[i]->st == Finished;
+    if (allDone) break;
+    block(WAll, nullptr, -1);
+  }
+  for (int i = 1; i < nthreads; ++i) t0->vc.join(T[i]->vc);
+  finish(StOk, nullptr, "ok");
+}
+
+// ---------------------------------------------------------------- explorer
+
+uint64_t parseNum(const char *s) { return strtoull(s, nullptr, 10); }
+
+void usage() {
+  fprintf(stderr,
+          "usage: %s [options]\n"
+          "  --test NAME         run only this test\n"
+          "  --model M           rc11 (default) or c++ (also allows load buffering)\n"
+          "  --bound N           preemption bound (default 2, -1 = unbounded)\n"
+          "  --random N          sample N random executions instead of systematic search\n"
+          "  --seed N            random seed\n"
+          "  --max-execs N       stop after N executions (default 1000000)\n"
+          "  --max-steps N       prune executions longer than N operations (default 20000)\n"
+          "  --stale-repeat N    a thread may read stale values of one location N times in a row (default 2)\n"
+          "  --spurious N        a compare_exchange_weak may fail spuriously N times in a row (default 1)\n"
+          "  --time SEC          raise the preemption bound from 0 until SEC seconds are spent\n"
+          "  --granule N         bytes per tearing unit in racy scopes: 1,2,4,8 (default 8)\n"
+          "  --timeout SEC       per-execution timeout (default 10)\n"
+          "  --hb A B            check that every B is preceded (happens-before) by some A;\n"
+          "                      A and B are file:line or line\n"
+          "  --json FILE         write a machine-readable report\n"
+          "  --quiet             only print the result line\n",
+          "adbg-test");
+}
+
+bool parseArgs(int argc, char **argv) {
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    auto next = [&]() -> const char * {
+      if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(2); }
+      return argv[++i];
+    };
+    if (a == "--test") O.test = next();
+    else if (a == "--model") {
+      std::string m = next();
+      if (m != "rc11" && m != "c++") { fprintf(stderr, "--model must be rc11 or c++\n"); return false; }
+      O.cxx = m == "c++";
+    }
+    else if (a == "--bound") O.bound = atoi(next());
+    else if (a == "--random") O.randomRuns = parseNum(next());
+    else if (a == "--seed") O.seed = parseNum(next());
+    else if (a == "--max-execs") O.maxExecs = parseNum(next());
+    else if (a == "--max-steps") O.maxSteps = parseNum(next());
+    else if (a == "--stale-repeat") O.staleRepeat = atoi(next());
+    else if (a == "--spurious") O.spurious = atoi(next());
+    else if (a == "--time") O.timeSec = atoi(next());
+    else if (a == "--granule") O.racyGranule = atoi(next());
+    else if (a == "--timeout") O.timeoutSec = atoi(next());
+    else if (a == "--hb") { O.hbA = next(); O.hbB = next(); }
+    else if (a == "--json") O.json = next();
+    else if (a == "--coverage") O.coverage = next();
+    else if (a == "--quiet") O.quiet = true;
+    else { usage(); return false; }
+  }
+  if (O.racyGranule != 1 && O.racyGranule != 2 && O.racyGranule != 4 && O.racyGranule != 8) {
+    fprintf(stderr, "--granule must be 1, 2, 4 or 8\n");
+    return false;
+  }
+  return true;
+}
+
+std::string readFd(int fd) {
+  std::string s;
+  char buf[4096];
+  for (off_t off = 0;;) {
+    ssize_t n = pread(fd, buf, sizeof buf, off);
+    if (n <= 0) break;
+    s.append(buf, n);
+    off += n;
+  }
+  return s;
+}
+
+void writeCoverage() {
+  if (O.coverage.empty()) return;
+  FILE *f = fopen(O.coverage.c_str(), "a");
+  if (!f) return;
+  for (const char *c : S->covered)
+    if (c) fprintf(f, "%s\n", c);
+  fclose(f);
+}
+
+double now() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+// --model c++: merges the values found in this round into those offered;
+// true if any are new.
+bool mergeFutures() {
+  bool grew = false;
+  for (const FutureSet &f : S->newFutures)
+    for (uint32_t i = 0; f.addr && i < f.n; ++i) grew |= addValue(S->futures, f.addr, f.size, f.vals[i]);
+  memset(S->newFutures, 0, sizeof S->newFutures);
+  return grew;
+}
+
+constexpr int kMaxRounds = 8;
+
+struct Search {
+  uint64_t execs = 0, pruned = 0, redundant = 0;
+  int rounds = 0;
+  bool complete = false, failed = false;
+};
+
+// Depth-first search over all choices with the current preemption bound,
+// until a failure, the end of the search, --max-execs or `deadline`.
+void search(const Test &t, int outFd, Search &r, double deadline) {
+  ++vGen;
+  S->prefixLen = 0;
+  S->boundHit = false;
+  r.rounds = 0;
+  r.complete = false;
+  for (;;) {
+    S->nchoices = 0;
+    S->status = StError;
+    S->msg[0] = 0;
+    S->failSrc = nullptr;
+    S->failEvent = -1;
+    S->raceTid = -1;
+    S->raceSrc = nullptr;
+    S->nevents = S->nlocs = 0;
+    S->steps = 0;
+    S->random = O.randomRuns > 0;
+    S->seed = O.seed * 1000003 + r.execs;
+    ftruncate(outFd, 0);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) runChild(t, outFd);
+    int ws = 0;
+    waitpid(pid, &ws, 0);
+    if (S->status == StError && S->msg[0] == 0)
+      snprintf(S->msg, sizeof S->msg, "execution ended unexpectedly (%s)",
+               WIFSIGNALED(ws) ? strsignal(WTERMSIG(ws)) : "exit without finishing the test");
+    if (S->status == StRedundant) ++r.redundant; // explored before, or no valid seq_cst order
+    else ++r.execs;
+    if (S->status == StBound) ++r.pruned;
+    else if (S->status != StOk && S->status != StRedundant) { r.failed = true; return; }
+    if (S->random) {
+      if (O.cxx) mergeFutures();
+      if (r.execs >= O.randomRuns) return;
+      continue;
+    }
+    int i = (int)S->nchoices - 1;
+    while (i >= 0 && S->choices[i].idx + 1 >= S->choices[i].count) --i;
+    if (i < 0 && O.cxx && mergeFutures()) {
+      // Search again, offering the new values.
+      if (++r.rounds < kMaxRounds) { ++vGen; S->prefixLen = 0; continue; }
+      S->capped |= CapFuture;
+    }
+    if (i < 0) { r.complete = true; return; }
+    S->choices[i].idx++;
+    S->prefixLen = i + 1;
+    if (r.execs + r.redundant >= O.maxExecs || (deadline && now() > deadline)) return;
+  }
+}
+
+// Returns true if the test passed.
+bool explore(const Test &t, int outFd) {
+  memset(S->covered, 0, sizeof S->covered);
+  S->nreach = 0;
+  S->hbChecks = 0;
+  S->nondeterministic = false;
+  S->capped = 0;
+  memset(S->futures, 0, sizeof S->futures);
+  memset(S->newFutures, 0, sizeof S->newFutures);
+  // With --time, search with bound 0, 1, 2, ... until the budget is spent.
+  double deadline = O.timeSec > 0 ? now() + O.timeSec : 0;
+  if (deadline) O.bound = 0;
+  Search r;
+  int done = -2;     // largest bound searched completely
+  bool hit = true;   // that search was cut off by its bound
+  for (;;) {
+    search(t, outFd, r, deadline);
+    if (r.failed) {
+      std::string out = readFd(outFd);
+      printReport(*S, O, t.name, r.execs, out);
+      writeJson(*S, O, t.name, r.execs, r.pruned, false, out);
+      writeCoverage();
+      return false;
+    }
+    if (!r.complete || S->random) break;
+    done = O.bound;
+    hit = S->boundHit && done >= 0;
+    if (!hit || !deadline) break;
+    ++O.bound;
+  }
+  bool complete = done != -2, exhaustive = complete && !hit && !S->capped && !r.pruned;
+  if (done >= 0) O.bound = done;
+  S->boundHit = !exhaustive;
+  if (!S->random && r.pruned == r.execs) {
+    printf("INCOMPLETE  %s  all %lu executions were cut off (%s); nothing was checked\n", t.name,
+           (unsigned long)r.execs, S->msg);
+    S->status = StBound;
+    writeJson(*S, O, t.name, r.execs, r.pruned, complete, "");
+    return false;
+  }
+  for (int i = 0; i < S->nreach; ++i)
+    if (!S->reach[i].hit) {
+      S->status = StAssert;
+      S->failSrc = S->reach[i].src;
+      S->nevents = 0;
+      snprintf(S->msg, sizeof S->msg, "ADBG_REACHABLE(\"%s\") was never true in %lu executions%s", S->reach[i].name,
+               (unsigned long)r.execs, exhaustive ? "" : " (the search was not exhaustive)");
+      printReport(*S, O, t.name, r.execs, "");
+      writeJson(*S, O, t.name, r.execs, r.pruned, done != -2, "");
+      return false;
+    }
+  S->status = StOk;
+  S->nevents = 0;
+  std::string lim;
+  auto add = [&](bool on, std::string s) { if (on) lim += (lim.empty() ? "" : ", ") + s; };
+  add(hit, std::to_string(done) + " preemptions");
+  add(S->capped & CapStale, std::to_string(O.staleRepeat) + " stale reads in a row (--stale-repeat)");
+  add(S->capped & CapSpurious, std::to_string(O.spurious) + " spurious CAS failures or wakeups in a row (--spurious)");
+  add(S->capped & CapSpin, std::to_string(kSpinCap) + " continued spin loop iterations");
+  add(S->capped & CapFuture, std::to_string(kMaxFutureVals) + " values per location and " + std::to_string(kMaxRounds) +
+                                 " rounds for later writes (--model c++)");
+  std::string how = S->random ? "random sample"
+                    : exhaustive ? "exhaustive"
+                    : complete && !lim.empty() ? "exhaustive up to " + lim
+                    : complete ? "not exhaustive"
+                    : deadline ? "--time ran out, not exhaustive"
+                    : "stopped at --max-execs, not exhaustive";
+  if (deadline && done >= 0 && !exhaustive) how += "; --time ran out at " + std::to_string(done + 1);
+  printf("PASS  %s  %lu executions (%s)", t.name, (unsigned long)r.execs, how.c_str());
+  if (r.pruned) printf(", %lu pruned by --max-steps", (unsigned long)r.pruned);
+  printf("\n");
+  if (!O.hbA.empty())
+    printf("      happens-before %s -> %s held in every execution (%lu checks)%s\n", O.hbA.c_str(), O.hbB.c_str(),
+           (unsigned long)S->hbChecks, S->hbChecks ? "" : "  WARNING: B never executed");
+  if (S->nondeterministic)
+    printf("      WARNING: the test is not deterministic for a fixed schedule; results may be incomplete\n");
+  writeJson(*S, O, t.name, r.execs, r.pruned, complete, "");
+  writeCoverage();
+  return true;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- instrumentation entry points
+
+extern "C" {
+
+void __adbg_register_test(const char *name, void (*fn)()) { tests().push_back({name, fn}); }
+
+void __adbg_assert_fail(const char *msg, const char *src) {
+  if (!active()) { fprintf(stderr, "assertion failed: %s at %s\n", msg, src); abort(); }
+  S->failEvent = logEv(EvAssert, Relaxed, nullptr, 0, 0, 0, src);
+  finish(StAssert, src, "assertion failed: %s", msg);
+}
+
+void __adbg_reachable(const char *name, int hit, const char *src) {
+  if (!S) return;
+  for (int i = 0; i < S->nreach; ++i)
+    if (S->reach[i].name == name) { S->reach[i].hit |= hit; return; }
+  if (S->nreach < kMaxReach) S->reach[S->nreach++] = {name, src, hit != 0};
+}
+
+void __adbg_racy(int enter) {
+  if (self) self->racy += enter ? 1 : -1;
+}
+
+void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
+  if (!active()) { memcpy(out, p, n); return; }
+  sched();
+  hbPre(src);
+  if (mixedLoad((uintptr_t)p, n, order, out, src)) return hbPost(src);
+  Loc &L = atomicLoc((uintptr_t)p, n, src);
+  checkPromises(L);
+  access((uintptr_t)p, n, false, true, src);
+  auto c = candidates(L, src, [](int) { return true; });
+  auto fut = futureVals(L, order, c);
+  uint32_t k = choose(c.size() + fut.size(), ChRead);
+  if (k >= c.size()) {
+    promiseRead(L, order, fut[k - c.size()], src);
+    fromVal(out, fut[k - c.size()], n);
+    return hbPost(src);
+  }
+  int w = c[k];
+  int ev = logEv(EvLoad, order, &L, (uintptr_t)p, n, W[w].val, src);
+  applyRead(L, w, order, ev, src);
+  opDone();
+  fromVal(out, W[w].val, n);
+  hbPost(src);
+}
+
+void __adbg_store(void *p, uint64_t n, int order, void *in, const char *src) {
+  if (!active()) { memcpy(p, in, n); return; }
+  sched();
+  hbPre(src);
+  Loc &L = atomicLoc((uintptr_t)p, n, src);
+  checkPromises(L);
+  access((uintptr_t)p, n, true, true, src);
+  uint64_t v = toVal(in, n);
+  int ev = logEv(EvStore, order, &L, (uintptr_t)p, n, v, src);
+  insertWrite(L, v, order, ev, -1);
+  opDone();
+  hbPost(src);
+}
+
+static uint64_t rmwApply(int op, uint64_t old, uint64_t v, int n) {
+  auto sx = [n](uint64_t x) { int s = 64 - 8 * n; return (int64_t)(x << s) >> s; };
+  auto fp = [&](auto f) -> uint64_t {
+    if (n == 4) { float a, b; uint32_t o = old, w = v; memcpy(&a, &o, 4); memcpy(&b, &w, 4); float r = f(a, b); uint32_t x; memcpy(&x, &r, 4); return x; }
+    double a, b, r; memcpy(&a, &old, 8); memcpy(&b, &v, 8); r = f(a, b); uint64_t x; memcpy(&x, &r, 8); return x;
+  };
+  switch (op) { // llvm::AtomicRMWInst::BinOp
+  case 0: return v;
+  case 1: return old + v;
+  case 2: return old - v;
+  case 3: return old & v;
+  case 4: return ~(old & v);
+  case 5: return old | v;
+  case 6: return old ^ v;
+  case 7: return sx(old) > sx(v) ? old : v;
+  case 8: return sx(old) < sx(v) ? old : v;
+  case 9: return mask(old, n) > mask(v, n) ? old : v;
+  case 10: return mask(old, n) < mask(v, n) ? old : v;
+  case 11: return fp([](auto a, auto b) { return a + b; });
+  case 12: return fp([](auto a, auto b) { return a - b; });
+  case 13: return fp([](auto a, auto b) { return a > b ? a : b; });
+  case 14: return fp([](auto a, auto b) { return a < b ? a : b; });
+  }
+  finish(StError, nullptr, "unsupported atomic read-modify-write operation %d", op);
+}
+
+void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, const char *src) {
+  if (n > 8 && op != 0) finish(StError, src, "unsupported %lu-byte atomic read-modify-write", (unsigned long)n);
+  if (!active()) {
+    if (n > 8) { memcpy(out, p, n); memcpy(p, in, n); return; }
+    uint64_t v = 0, old = 0;
+    memcpy(&v, in, n);
+    memcpy(&old, p, n);
+    uint64_t nv = rmwApply(op, old, v, n);
+    memcpy(p, &nv, n);
+    memcpy(out, &old, n);
+    return;
+  }
+  uint64_t v = toVal(in, n), old;
+  sched();
+  hbPre(src);
+  Loc &L = atomicLoc((uintptr_t)p, n, src);
+  checkPromises(L);
+  access((uintptr_t)p, n, true, true, src);
+  // An RMW reads any write no other RMW has read, and is placed after it.
+  auto c = candidates(L, src, [](int w) { return !W[w].rmwTaken; });
+  int r = c[choose(c.size(), ChRead)];
+  old = W[r].val;
+  uint64_t nv = mask(rmwApply(op, old, v, n), n);
+  int ev = logEv(EvRmw, order, &L, (uintptr_t)p, n, nv, src);
+  S->events[ev].old = old;
+  applyRead(L, r, order, ev, src);
+  insertWrite(L, nv, order, ev, r);
+  opDone();
+  fromVal(out, old, n);
+  hbPost(src);
+}
+
+int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, void *desp, void *out, const char *src) {
+  if (!active()) {
+    bool ok = !memcmp(p, expp, n);
+    memmove(out, p, n);
+    if (ok) memcpy(p, desp, n);
+    return ok;
+  }
+  uint64_t e = toVal(expp, n), d = toVal(desp, n);
+  sched();
+  hbPre(src);
+  Loc &L = atomicLoc((uintptr_t)p, n, src);
+  checkPromises(L);
+  // A matching write no other RMW has read: success, or for a weak CAS a
+  // spurious failure (bounded per site). Any other write: failure.
+  std::vector<std::pair<int, bool>> opts; // (write, success)
+  auto c = candidates(L, src, [](int) { return true; });
+  auto &sp = self->spurious[src];
+  bool repeat = sp.n && sp.stk == self->curStk && sp.nw == self->nwrites; // retry with nothing changed
+  for (int w : c) {
+    bool match = W[w].val == e;
+    if (match && !W[w].rmwTaken) opts.push_back({w, true});
+    if (!match || (weak && sp.n < O.spurious)) opts.push_back({w, false});
+    else if (weak && !repeat) S->capped |= CapSpurious;
+  }
+  auto [w, ok] = opts[choose(opts.size(), ChRead)];
+  sp = {ok || W[w].val != e ? 0 : sp.n + 1, self->curStk, self->nwrites};
+  access((uintptr_t)p, n, ok, true, src);
+  int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : W[w].val, src);
+  S->events[ev].old = W[w].val;
+  applyRead(L, w, ok ? succ : fail, ev, src);
+  if (ok) insertWrite(L, d, succ, ev, w);
+  opDone();
+  fromVal(out, W[w].val, n);
+  hbPost(src);
+  return ok;
+}
+
+void __adbg_name(void *p, uint64_t n, const char *name) { nameObject((uintptr_t)p, n, name); }
+
+void __adbg_fence(int order, const char *src) {
+  if (!active()) { __atomic_thread_fence(__ATOMIC_SEQ_CST); return; }
+  sched();
+  hbPre(src);
+  Thread &t = *self;
+  int ev = logEv(EvFence, order, nullptr, 0, 0, 0, src);
+  if (isAcq(order)) {
+    t.vc.join(t.pendAcq);
+    S->events[ev].sync = t.pendRelEv;
+    t.pendRelEv = -1;
+    for (Promise &p : Promises) p.noSync |= p.tid == t.id;
+  }
+  if (isRel(order)) {
+    t.fenceRel = t.vc;
+    t.hasFenceRel = true;
+    t.fenceRelEv = ev;
+    t.vc.c[t.id]++;
+  }
+  opDone();
+  hbPost(src);
+}
+
+void __adbg_read(void *p, uint64_t n, void *out, const char *src) {
+  if (!active()) { memcpy(out, p, n); return; }
+  if (self->racy) racyRead((uintptr_t)p, n, (uint8_t *)out, src);
+  else plainRead((uintptr_t)p, n, out, src);
+}
+
+void __adbg_write(void *p, uint64_t n, void *in, const char *src) {
+  if (!active()) { memcpy(p, in, n); return; }
+  if (self->racy) racyWrite((uintptr_t)p, n, (const uint8_t *)in, src);
+  else plainWrite((uintptr_t)p, n, in, src);
+}
+
+void __adbg_memcpy(void *dst, void *srcp, uint64_t n, int shared, const char *src) {
+  if (!active() || n == 0) { memmove(dst, srcp, n); return; }
+  std::vector<uint8_t> buf(n);
+  if (!(shared & 2)) memcpy(buf.data(), srcp, n);
+  else if (self->racy) racyRead((uintptr_t)srcp, n, buf.data(), src);
+  else plainRead((uintptr_t)srcp, n, buf.data(), src);
+  if (!(shared & 1)) memcpy(dst, buf.data(), n);
+  else if (self->racy) racyWrite((uintptr_t)dst, n, buf.data(), src);
+  else plainWrite((uintptr_t)dst, n, buf.data(), src);
+}
+
+void __adbg_memset(void *dst, int v, uint64_t n, const char *src) {
+  if (!active() || n == 0) { memset(dst, v, n); return; }
+  std::vector<uint8_t> buf(n, (uint8_t)v);
+  if (self->racy) racyWrite((uintptr_t)dst, n, buf.data(), src);
+  else plainWrite((uintptr_t)dst, n, buf.data(), src);
+}
+
+// A plain read or write of a range, without the data (e.g. by strlen).
+void __adbg_access(void *p, uint64_t n, int write, const char *src) {
+  if (!active() || !n || self->racy) return;
+  hbPre(src);
+  access((uintptr_t)p, n, write, false, src);
+  hbPost(src);
+}
+
+void __adbg_free(void *p) {
+  if (!active() || !p) return;
+  size_t n = malloc_usable_size(p);
+  access((uintptr_t)p, n, true, false, self->lastSrc);
+  eraseRange((uintptr_t)p, n);
+}
+
+// ---------------------------------------------------------------- pthread interposition
+
+int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+  if (!active()) return real_create(th, attr, fn, arg);
+  sched();
+  if (nthreads >= kMaxThreads) finish(StError, self->lastSrc, "more than %d threads", kMaxThreads);
+  Thread *n = new Thread;
+  n->id = nthreads;
+  n->vc = self->vc;
+  n->vc.c[n->id] = 1;
+  n->fn = fn;
+  n->arg = arg;
+  n->spawnEv = logEv(EvSpawn, Release, nullptr, 0, 0, 0, self->lastSrc);
+  S->events[n->spawnEv].other = n->id;
+  T[nthreads++] = n;
+  self->vc.c[self->id]++;
+  int r = real_create(&n->handle, attr, trampoline, n);
+  *th = n->handle;
+  return r;
+}
+
+int pthread_join(pthread_t th, void **ret) {
+  Thread *t = active() ? byHandle(th) : nullptr;
+  if (!t) return real_join(th, ret);
+  sched();
+  while (t->st != Finished) block(WJoin, nullptr, t->id);
+  self->vc.join(t->vc);
+  int ev = logEv(EvJoin, Acquire, nullptr, 0, 0, 0, self->lastSrc);
+  S->events[ev].sync = t->endEv;
+  S->events[ev].other = t->id;
+  return real_join(th, ret);
+}
+
+int pthread_mutex_lock(pthread_mutex_t *m) {
+  if (!active()) return real_lock(m);
+  sched();
+  return mutexLock(m, self->lastSrc, isRecursive(m));
+}
+
+int pthread_mutex_trylock(pthread_mutex_t *m) {
+  if (!active()) return real_trylock(m);
+  sched();
+  return mutexLock(m, self->lastSrc, isRecursive(m), true);
+}
+
+int pthread_mutex_clocklock(pthread_mutex_t *m, clockid_t clk, const struct timespec *abs) {
+  if (!active()) return ((int (*)(pthread_mutex_t *, clockid_t, const timespec *))sym("pthread_mutex_clocklock"))(m, clk, abs);
+  sched();
+  return mutexLock(m, self->lastSrc, isRecursive(m), false, abs, clk);
+}
+
+int pthread_mutex_timedlock(pthread_mutex_t *m, const struct timespec *abs) {
+  if (!active()) return ((int (*)(pthread_mutex_t *, const timespec *))sym("pthread_mutex_timedlock"))(m, abs);
+  sched();
+  return mutexLock(m, self->lastSrc, isRecursive(m), false, abs, CLOCK_REALTIME);
+}
+
+int pthread_spin_lock(pthread_spinlock_t *l) {
+  if (!active()) return ((int (*)(pthread_spinlock_t *))sym("pthread_spin_lock"))(l);
+  sched();
+  return mutexLock((const void *)l, self->lastSrc);
+}
+
+int pthread_spin_trylock(pthread_spinlock_t *l) {
+  if (!active()) return ((int (*)(pthread_spinlock_t *))sym("pthread_spin_trylock"))(l);
+  sched();
+  return mutexLock((const void *)l, self->lastSrc, false, true);
+}
+
+int pthread_spin_unlock(pthread_spinlock_t *l) {
+  if (!active()) return ((int (*)(pthread_spinlock_t *))sym("pthread_spin_unlock"))(l);
+  sched();
+  mutexUnlock((const void *)l, self->lastSrc);
+  return 0;
+}
+
+// Reader-writer locks (std::shared_mutex). Readers synchronize with earlier
+// writers, writers with earlier readers and writers.
+struct RwState {
+  int writer = -1, readers = 0;
+  VC wrel, rrel;
+  int relEv = -1;
+};
+std::unordered_map<const void *, RwState> Rw;
+
+static int rwLock(pthread_rwlock_t *l, bool write, bool tryOnly, const timespec *abs = nullptr,
+                  clockid_t clk = CLOCK_REALTIME) {
+  sched();
+  RwState &R = Rw[l];
+  while (R.writer != -1 || (write && R.readers)) {
+    if (R.writer == self->id) return EDEADLK;
+    if (tryOnly) return EBUSY;
+    if (blockUntil(WMutex, l, abs, clk)) return ETIMEDOUT;
+  }
+  if (write) {
+    R.writer = self->id;
+    self->vc.join(R.rrel);
+  } else ++R.readers;
+  self->vc.join(R.wrel);
+  int ev = logEv(EvLock, Acquire, nullptr, (uintptr_t)l, sizeof *l, write, self->lastSrc);
+  S->events[ev].sync = R.relEv;
+  return 0;
+}
+
+#define RWLOCK(name, ...) \
+  int pthread_rwlock_##name(pthread_rwlock_t *l) { \
+    if (!active()) return ((int (*)(pthread_rwlock_t *))sym("pthread_rwlock_" #name))(l); \
+    return rwLock(l, __VA_ARGS__); \
+  }
+RWLOCK(rdlock, false, false)
+RWLOCK(wrlock, true, false)
+RWLOCK(tryrdlock, false, true)
+RWLOCK(trywrlock, true, true)
+#undef RWLOCK
+
+int pthread_rwlock_timedrdlock(pthread_rwlock_t *l, const struct timespec *abs) {
+  if (!active()) return ((int (*)(pthread_rwlock_t *, const timespec *))sym("pthread_rwlock_timedrdlock"))(l, abs);
+  return rwLock(l, false, false, abs);
+}
+int pthread_rwlock_timedwrlock(pthread_rwlock_t *l, const struct timespec *abs) {
+  if (!active()) return ((int (*)(pthread_rwlock_t *, const timespec *))sym("pthread_rwlock_timedwrlock"))(l, abs);
+  return rwLock(l, true, false, abs);
+}
+int pthread_rwlock_clockrdlock(pthread_rwlock_t *l, clockid_t clk, const struct timespec *abs) {
+  if (!active()) return ((int (*)(pthread_rwlock_t *, clockid_t, const timespec *))sym("pthread_rwlock_clockrdlock"))(l, clk, abs);
+  return rwLock(l, false, false, abs, clk);
+}
+int pthread_rwlock_clockwrlock(pthread_rwlock_t *l, clockid_t clk, const struct timespec *abs) {
+  if (!active()) return ((int (*)(pthread_rwlock_t *, clockid_t, const timespec *))sym("pthread_rwlock_clockwrlock"))(l, clk, abs);
+  return rwLock(l, true, false, abs, clk);
+}
+
+int pthread_rwlock_unlock(pthread_rwlock_t *l) {
+  if (!active()) return ((int (*)(pthread_rwlock_t *))sym("pthread_rwlock_unlock"))(l);
+  sched();
+  RwState &R = Rw[l];
+  int ev = logEv(EvUnlock, Release, nullptr, (uintptr_t)l, sizeof *l, 0, self->lastSrc);
+  if (R.writer == self->id) {
+    R.writer = -1;
+    R.wrel = self->vc;
+    R.relEv = ev;
+  } else if (R.readers) {
+    --R.readers;
+    R.rrel.join(self->vc);
+  }
+  self->vc.c[self->id]++;
+  for (int i = 0; i < nthreads; ++i)
+    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == l) wake(T[i]);
+  progress();
+  return 0;
+}
+
+// One-time initialization: pthread_once (std::call_once) and function-local
+// statics. Callers that find it done synchronize with its completion.
+struct OnceState {
+  int state = 0, owner = -1; // 0 not run, 1 running, 2 done
+  VC rel;
+  int relEv = -1;
+};
+std::unordered_map<const void *, OnceState> Once;
+
+// True if the caller must run the initialization.
+static bool onceBegin(const void *o, const char *src) {
+  sched();
+  OnceState &Ob = Once[o];
+  while (Ob.state == 1) {
+    if (Ob.owner == self->id) finish(StDeadlock, src, "T%d recursively runs a one-time initialization", self->id);
+    block(WMutex, o, -1);
+  }
+  if (Ob.state == 2) {
+    self->vc.join(Ob.rel);
+    int ev = logEv(EvLock, Acquire, nullptr, (uintptr_t)o, 1, 0, src);
+    S->events[ev].sync = Ob.relEv;
+    return false;
+  }
+  Ob.state = 1;
+  Ob.owner = self->id;
+  return true;
+}
+
+static void onceEnd(const void *o, bool done, const char *src) {
+  OnceState &Ob = Once[o];
+  Ob.state = done ? 2 : 0;
+  Ob.owner = -1;
+  if (done) {
+    Ob.relEv = logEv(EvUnlock, Release, nullptr, (uintptr_t)o, 1, 0, src);
+    Ob.rel = self->vc;
+    self->vc.c[self->id]++;
+  }
+  for (int i = 0; i < nthreads; ++i)
+    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == o) wake(T[i]);
+  progress();
+}
+
+int pthread_once(pthread_once_t *o, void (*fn)()) {
+  if (!active()) return ((int (*)(pthread_once_t *, void (*)()))sym("pthread_once"))(o, fn);
+  const char *src = self->lastSrc;
+  if (onceBegin(o, src)) {
+    fn();
+    onceEnd(o, true, src);
+  }
+  return 0;
+}
+
+// The compiler's inline check of a static's guard byte is an instrumented
+// acquire load; the release below makes it see the static as initialized.
+int __cxa_guard_acquire(int64_t *g) {
+  if (!active()) return ((int (*)(int64_t *))sym("__cxa_guard_acquire"))(g);
+  return onceBegin(g, self->lastSrc);
+}
+
+void __cxa_guard_release(int64_t *g) {
+  if (!active()) return ((void (*)(int64_t *))sym("__cxa_guard_release"))(g);
+  uint8_t one = 1;
+  __adbg_store(g, 1, Release, &one, self->lastSrc);
+  onceEnd(g, true, self->lastSrc);
+}
+
+void __cxa_guard_abort(int64_t *g) {
+  if (!active()) return ((void (*)(int64_t *))sym("__cxa_guard_abort"))(g);
+  onceEnd(g, false, self->lastSrc);
+}
+
+// Semaphores. A wait synchronizes with all earlier posts.
+struct SemState {
+  int64_t value = 0;
+  VC rel;
+  int relEv = -1;
+};
+std::unordered_map<const void *, SemState> Sem;
+
+static SemState &semOf(sem_t *s) {
+  auto it = Sem.find(s);
+  if (it == Sem.end()) {
+    int v = 0;
+    ((int (*)(sem_t *, int *))sym("sem_getvalue"))(s, &v);
+    it = Sem.emplace(s, SemState{v, {}, -1}).first;
+  }
+  return it->second;
+}
+
+int sem_init(sem_t *s, int pshared, unsigned v) {
+  int r = ((int (*)(sem_t *, int, unsigned))sym("sem_init"))(s, pshared, v);
+  if (active()) Sem[s] = SemState{v, {}, -1};
+  return r;
+}
+
+int sem_post(sem_t *s) {
+  if (!active()) return ((int (*)(sem_t *))sym("sem_post"))(s);
+  sched();
+  SemState &X = semOf(s);
+  ++X.value;
+  X.relEv = logEv(EvUnlock, Release, nullptr, (uintptr_t)s, sizeof *s, X.value, self->lastSrc);
+  X.rel.join(self->vc);
+  self->vc.c[self->id]++;
+  for (int i = 0; i < nthreads; ++i)
+    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == s) wake(T[i]);
+  progress();
+  return 0;
+}
+
+static int semWait(sem_t *s, bool tryOnly, const timespec *abs, clockid_t clk) {
+  sched();
+  SemState &X = semOf(s);
+  while (X.value == 0) {
+    if (tryOnly) { errno = EAGAIN; return -1; }
+    if (blockUntil(WMutex, s, abs, clk)) { errno = ETIMEDOUT; return -1; }
+  }
+  --X.value;
+  self->vc.join(X.rel);
+  int ev = logEv(EvLock, Acquire, nullptr, (uintptr_t)s, sizeof *s, X.value, self->lastSrc);
+  S->events[ev].sync = X.relEv;
+  return 0;
+}
+
+int sem_wait(sem_t *s) {
+  if (!active()) return ((int (*)(sem_t *))sym("sem_wait"))(s);
+  return semWait(s, false, nullptr, CLOCK_REALTIME);
+}
+int sem_trywait(sem_t *s) {
+  if (!active()) return ((int (*)(sem_t *))sym("sem_trywait"))(s);
+  return semWait(s, true, nullptr, CLOCK_REALTIME);
+}
+int sem_timedwait(sem_t *s, const struct timespec *abs) {
+  if (!active()) return ((int (*)(sem_t *, const timespec *))sym("sem_timedwait"))(s, abs);
+  return semWait(s, false, abs, CLOCK_REALTIME);
+}
+int sem_clockwait(sem_t *s, clockid_t clk, const struct timespec *abs) {
+  if (!active()) return ((int (*)(sem_t *, clockid_t, const timespec *))sym("sem_clockwait"))(s, clk, abs);
+  return semWait(s, false, abs, clk);
+}
+int sem_getvalue(sem_t *s, int *v) {
+  if (!active()) return ((int (*)(sem_t *, int *))sym("sem_getvalue"))(s, v);
+  *v = semOf(s).value;
+  return 0;
+}
+
+int clock_gettime(clockid_t c, struct timespec *ts) {
+  if (!active() || c < 0 || c >= kClocks || c == CLOCK_PROCESS_CPUTIME_ID || c == CLOCK_THREAD_CPUTIME_ID)
+    return real_clock_gettime(c, ts);
+  static thread_local uint32_t lastEv = ~0u;
+  if (lastEv == S->nevents) vclock += 1000000;
+  lastEv = S->nevents;
+  int64_t t = clockNow(c);
+  ts->tv_sec = t / 1000000000;
+  ts->tv_nsec = t % 1000000000;
+  return 0;
+}
+
+int pthread_mutex_unlock(pthread_mutex_t *m) {
+  if (!active()) return real_unlock(m);
+  sched();
+  mutexUnlock(m, self->lastSrc);
+  return 0;
+}
+
+// A wait may also return spuriously, up to --spurious times in a row.
+static int condWait(pthread_cond_t *c, pthread_mutex_t *m, const timespec *abs, clockid_t clk) {
+  sched();
+  const char *src = self->lastSrc;
+  Thread &t = *self;
+  t.curStk = stackHash();
+  mutexUnlock(m, src);
+  logEv(EvWait, Relaxed, nullptr, (uintptr_t)c, 0, 0, src);
+  auto &sp = t.spurious[(const char *)c];
+  bool spurious = false;
+  if (sp.n < O.spurious) spurious = choose(2, ChWake) == 1;
+  else if (sp.stk != t.curStk || sp.nw != t.nwrites) S->capped |= CapSpurious;
+  sp = {spurious ? sp.n + 1 : 0, t.curStk, t.nwrites};
+  bool timeout = !spurious && blockUntil(WCond, c, abs, clk);
+  mutexLock(m, src, isRecursive(m));
+  return timeout ? ETIMEDOUT : 0;
+}
+
+int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
+  if (!active()) return real_cwait(c, m);
+  return condWait(c, m, nullptr, CLOCK_REALTIME);
+}
+
+int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts) {
+  if (!active()) return real_ctwait(c, m, ts);
+  return condWait(c, m, ts, c->__data.__wrefs & 2 ? CLOCK_MONOTONIC : CLOCK_REALTIME);
+}
+
+int pthread_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clk, const struct timespec *ts) {
+  if (!active())
+    return ((int (*)(pthread_cond_t *, pthread_mutex_t *, clockid_t, const timespec *))sym("pthread_cond_clockwait"))(c, m, clk, ts);
+  return condWait(c, m, ts, clk);
+}
+
+static void condNotify(pthread_cond_t *c, bool all) {
+  sched();
+  std::vector<Thread *> ws;
+  for (int i = 0; i < nthreads; ++i)
+    if (T[i]->st == Blocked && T[i]->wait == WCond && T[i]->waitObj == c) ws.push_back(T[i]);
+  logEv(EvNotify, Relaxed, nullptr, (uintptr_t)c, 0, ws.size(), self->lastSrc);
+  if (ws.empty()) return;
+  if (all) for (Thread *t : ws) wake(t);
+  else wake(ws[choose(ws.size(), ChWake)]);
+  progress();
+}
+
+int pthread_cond_signal(pthread_cond_t *c) {
+  if (!active()) return real_csignal(c);
+  condNotify(c, false);
+  return 0;
+}
+
+int pthread_cond_broadcast(pthread_cond_t *c) {
+  if (!active()) return real_cbroadcast(c);
+  condNotify(c, true);
+  return 0;
+}
+
+// Futex wait/wake, used by std::atomic::wait/notify and through them by
+// std::latch, std::barrier and std::counting_semaphore.
+// abs: absolute deadline on clk, or null.
+// The kernel runs a full barrier (smp_mb) before reading *addr in wait and
+// before looking for waiters in wake: both are modeled as seq_cst fences.
+static long futexWait(int *addr, int val, const timespec *abs, clockid_t clk) {
+  const char *src = self->lastSrc;
+  __adbg_fence(SeqCst, src);
+  int cur;
+  __adbg_load(addr, 4, Relaxed, &cur, src);
+  logEv(EvWait, Relaxed, nullptr, (uintptr_t)addr, 4, val, src);
+  if (cur != val) { errno = EAGAIN; return -1; }
+  if (blockUntil(WFutex, addr, abs, clk)) { errno = ETIMEDOUT; return -1; }
+  return 0;
+}
+
+static long futexWake(int *addr, int n) {
+  __adbg_fence(SeqCst, self->lastSrc);
+  std::vector<Thread *> ws;
+  for (int i = 0; i < nthreads; ++i)
+    if (T[i]->st == Blocked && T[i]->wait == WFutex && T[i]->waitObj == addr) ws.push_back(T[i]);
+  logEv(EvNotify, Relaxed, nullptr, (uintptr_t)addr, 4, ws.size(), self->lastSrc);
+  int woken = 0;
+  for (; !ws.empty() && woken < n; ++woken) {
+    size_t k = (size_t)n >= ws.size() ? 0 : choose(ws.size(), ChWake);
+    wake(ws[k]);
+    ws.erase(ws.begin() + k);
+  }
+  if (woken) progress();
+  return woken;
+}
+
+long syscall(long nr, ...) {
+  va_list ap;
+  va_start(ap, nr);
+  long a[6];
+  for (long &x : a) x = va_arg(ap, long);
+  va_end(ap);
+  if (nr == SYS_futex && active()) {
+    int cmd = a[1] & FUTEX_CMD_MASK;
+    const timespec *ts = (const timespec *)a[3];
+    if (cmd == FUTEX_WAIT && ts) { // relative timeout
+      timespec abs;
+      int64_t d = clockNow(CLOCK_MONOTONIC) + ns(*ts);
+      abs = {d / 1000000000, d % 1000000000};
+      return futexWait((int *)a[0], (int)a[2], &abs, CLOCK_MONOTONIC);
+    }
+    if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET)
+      return futexWait((int *)a[0], (int)a[2], ts, a[1] & FUTEX_CLOCK_REALTIME ? CLOCK_REALTIME : CLOCK_MONOTONIC);
+    if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) return futexWake((int *)a[0], (int)a[2]);
+  }
+  return real_syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+
+} // extern "C"
+
+std::string adbg::addrName(uint64_t a) { return symbolize(a); }
+
+int main(int argc, char **argv) {
+  if (!parseArgs(argc, argv)) return 2;
+  initReal();
+  initClocks();
+  loadSymbols();
+  S = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  V = (Visited *)mmap(nullptr, sizeof(Visited) * kVisited, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (S == MAP_FAILED || V == MAP_FAILED) { perror("mmap"); return 2; }
+  int outFd = memfd_create("adbg-output", 0);
+  int failed = 0, ran = 0;
+  for (const Test &t : tests()) {
+    if (!O.test.empty() && O.test != t.name) continue;
+    ++ran;
+    failed += !explore(t, outFd);
+  }
+  if (!ran) { fprintf(stderr, "no tests found%s%s\n", O.test.empty() ? "" : " named ", O.test.c_str()); return 2; }
+  return failed ? 1 : 0;
+}

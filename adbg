@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""atomicdbg command-line driver.
+
+  adbg check   FILE...   build an instrumented test binary and explore it
+  adbg reorder FILE      show which operations may be reordered within each function
+  adbg weaken  FILE...   find the weakest memory orders for which the tests still pass
+  adbg build             build the tool itself (done automatically when needed)
+
+The core commands print text and can write JSON (--json). Graphical views are
+produced separately from that JSON by ui/render.py.
+"""
+import argparse, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent
+BUILD = ROOT / "build"
+PLUGIN = BUILD / "libAtomicDbgPass.so"
+RUNTIME = BUILD / "libadbg_rt.a"
+REORDER = BUILD / "adbg-reorder"
+CXX = os.environ.get("ADBG_CXX", "clang++-21" if shutil.which("clang++-21") else "clang++")
+CC = os.environ.get("ADBG_CC", "clang-21" if shutil.which("clang-21") else "clang")
+SOURCE = {".cpp", ".cc", ".cxx", ".c++", ".C", ".c"}
+
+
+def build_tool():
+    sources = [p for d in ("pass", "runtime", "reorder", "include") for p in (ROOT / d).rglob("*")]
+    sources.append(ROOT / "CMakeLists.txt")
+    outputs = [PLUGIN, RUNTIME, REORDER]
+    if all(o.exists() for o in outputs):
+        newest = max(p.stat().st_mtime for p in sources if p.is_file())
+        if min(o.stat().st_mtime for o in outputs) >= newest:
+            return
+    if not (BUILD / "CMakeCache.txt").exists():
+        run(["cmake", "-S", str(ROOT), "-B", str(BUILD), "-DCMAKE_CXX_COMPILER=" + CXX], quiet=True)
+    run(["cmake", "--build", str(BUILD), "-j", str(os.cpu_count() or 4)], quiet=True)
+
+
+def run(cmd, quiet=False, **kw):
+    r = subprocess.run(cmd, capture_output=quiet, text=True, **kw)
+    if r.returncode != 0:
+        if quiet:
+            sys.stderr.write(r.stdout + r.stderr)
+        sys.exit(f"adbg: command failed: {' '.join(map(str, cmd))}")
+    return r
+
+
+def compile_test(files, args, out_dir):
+    """Compiles test sources with instrumentation; returns the binary path.
+    C files are compiled as C; other inputs (objects, libraries) are linked as they are."""
+    common = ["-g", args.opt, "-fno-discard-value-names", "-DATOMICDBG", "-I", str(ROOT / "include")]
+    common += [f"-I{i}" for i in args.include] + [f"-D{d}" for d in args.define]
+    flags = ["-std=" + args.std, *common, *args.cxxflags]
+    for f in files:
+        if pathlib.Path(f).suffix not in SOURCE:
+            print(f"adbg: warning: {pathlib.Path(f).name} is not compiled by adbg, so it is uninstrumented: "
+                  "its atomics and memory accesses are invisible to the checker", file=sys.stderr)
+    h = hashlib.sha1(repr((flags, [str(f) for f in files])).encode())
+    for f in files: h.update(pathlib.Path(f).read_bytes())
+    exe = out_dir / f"test-{h.hexdigest()[:12]}"
+    tmp = out_dir / f"{exe.name}.{os.getpid()}"
+    objs = []
+    for f in files:
+        if pathlib.Path(f).suffix == ".c":
+            objs.append(tmp.with_suffix(f".{len(objs)}.o"))
+            cmd = [CC, *common, f"-fpass-plugin={PLUGIN}", "-c", str(f), "-o", str(objs[-1])]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                sys.stderr.write(r.stderr)
+                sys.exit("adbg: compilation failed")
+    inputs = [str(o) for o in objs] + [str(f) for f in files if pathlib.Path(f).suffix != ".c"]
+    cmd = [CXX, *flags, f"-fpass-plugin={PLUGIN}", *inputs, str(RUNTIME), "-ldl", "-o", str(tmp)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    for o in objs: o.unlink(missing_ok=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+        sys.exit("adbg: compilation failed")
+    os.replace(tmp, exe)  # atomic: concurrent runs never see a partial binary
+    return exe
+
+
+def resolve_spec(spec, files):
+    """'12' -> '<first file>:12'; 'file:12' kept."""
+    return f"{files[0]}:{spec}" if spec.isdigit() else spec
+
+
+def runtime_args(args):
+    a = ["--model", args.model, "--bound", str(args.bound), "--max-execs", str(args.max_execs), "--max-steps", str(args.max_steps),
+         "--stale-repeat", str(args.stale_repeat), "--spurious", str(args.spurious), "--granule", str(args.granule),
+         "--timeout", str(args.timeout)]
+    if args.time: a += ["--time", str(args.time)]
+    if args.test: a += ["--test", args.test]
+    if args.random: a += ["--random", str(args.random), "--seed", str(args.seed)]
+    if args.json: a += ["--json", args.json]
+    if args.quiet: a.append("--quiet")
+    return a
+
+
+def cmd_check(args):
+    build_tool()
+    files = [pathlib.Path(f).resolve() for f in args.files]
+    cache = BUILD / "tests"
+    cache.mkdir(parents=True, exist_ok=True)
+    exe = compile_test(files, args, cache)
+    extra = []
+    if args.hb:
+        extra = ["--hb", resolve_spec(args.hb[0], files), resolve_spec(args.hb[1], files)]
+    return subprocess.run([str(exe), *runtime_args(args), *extra]).returncode
+
+
+def reorder_json(file, args, extra=()):
+    build_tool()
+    cmd = [str(REORDER), "--json", str(file), *extra, "--", "-std=" + args.std, "-DATOMICDBG",
+           "-I", str(ROOT / "include"), *[f"-I{i}" for i in args.include], *[f"-D{d}" for d in args.define]]
+    r = run(cmd, quiet=True)
+    return json.loads(r.stdout)
+
+
+def cmd_reorder(args):
+    build_tool()
+    cmd = [str(REORDER), str(pathlib.Path(args.file).resolve())]
+    if args.func: cmd += ["--func", args.func]
+    if args.json: cmd += ["--json-out", args.json]
+    if args.all_plain: cmd.append("--all-plain")
+    if args.no_inline: cmd.append("--no-inline")
+    for q in args.query or []: cmd += ["--query", q]
+    cmd += ["--", "-std=" + args.std, "-DATOMICDBG", "-I", str(ROOT / "include"),
+            *[f"-I{i}" for i in args.include], *[f"-D{d}" for d in args.define]]
+    return subprocess.run(cmd).returncode
+
+
+# Weaker alternatives per operation kind, weakest first.
+WEAKER = {
+    "load": ["relaxed", "acquire"],
+    "store": ["relaxed", "release"],
+    "rmw": ["relaxed", "acquire", "release", "acq_rel"],
+    "fence": ["relaxed", "acquire", "release", "acq_rel"],  # a relaxed fence is a no-op
+}
+STRENGTH = {"relaxed": 0, "consume": 1, "acquire": 1, "release": 1, "acq_rel": 2, "seq_cst": 3}
+
+
+def weaker_than(kind, cur):
+    def ok(o):
+        if STRENGTH[o] >= STRENGTH[cur]: return False
+        if cur in ("acquire", "release") and o not in ("relaxed",): return False
+        return True
+    return [o for o in WEAKER.get(kind, []) if ok(o)]
+
+
+def cmd_weaken(args):
+    build_tool()
+    files = [pathlib.Path(f).resolve() for f in args.files]
+    targets = [pathlib.Path(f).resolve() for f in (args.target or [])] or files
+    # Parse the test files: templates in the targets are only instantiated there.
+    sites, seen = [], set()
+    for f in files:
+        for s in reorder_json(f, args, ["--sites"])["sites"]:
+            key = (pathlib.Path(s["file"]).resolve(), s["offset"], s["implicit"], s["line"])
+            if key[0] in targets and key not in seen:
+                seen.add(key)
+                sites.append(s)
+    implicit = [s for s in sites if s["implicit"]]
+    sites = [s for s in sites if not s["implicit"]]
+    if not sites:
+        print("no explicit memory_order arguments found")
+    work = pathlib.Path(tempfile.mkdtemp(prefix="adbg-weaken-"))
+    # The sources are copied into `work` with their relative layout, so that
+    # includes (relative or through -I below the common root) find the copies.
+    root = pathlib.Path(os.path.commonpath([str(p.parent) for p in set(files) | set(targets)]))
+    copy = lambda p: work / "src" / p.relative_to(root)
+    texts = {t: t.read_bytes() for t in targets}
+    current = {i: s["order"] for i, s in enumerate(sites)}
+
+    def materialize():
+        """Writes sources with the current orders into the work dir; returns file list."""
+        for t in set(files) | set(targets):
+            data = texts.get(t) or t.read_bytes()
+            edits = sorted(((s["offset"], s["length"], current[i]) for i, s in enumerate(sites)
+                            if pathlib.Path(s["file"]).resolve() == t), reverse=True)
+            for off, ln, order in edits:  # byte offsets
+                data = data[:off] + b"std::memory_order_" + order.encode() + data[off + ln:]
+            copy(t).parent.mkdir(parents=True, exist_ok=True)
+            copy(t).write_bytes(data)
+        return [copy(f) for f in files]
+
+    def mapped(d):
+        d = pathlib.Path(d).resolve()
+        return str(copy(d)) if d.is_relative_to(root) else str(d)
+
+    inc_args = argparse.Namespace(**vars(args))
+    inc_args.include = [mapped(i) for i in args.include] + sorted({mapped(t.parent) for t in targets})
+    inc_args.json = None
+    inc_args.quiet = True
+
+    def passes(extra=()):
+        """(passed, output); a run that did not finish its search does not pass."""
+        exe = compile_test(materialize(), inc_args, work)
+        r = subprocess.run([str(exe), *runtime_args(inc_args), *extra], capture_output=True, text=True)
+        lines = [l for l in r.stdout.splitlines() if l.startswith("PASS")]
+        complete = all("(exhaustive" in l and "pruned" not in l for l in lines)
+        return r.returncode == 0 and complete, r.stdout
+
+    cov = work / "coverage.txt"
+    ok, out = passes(["--coverage", str(cov)])
+    if not ok:
+        print("tests fail with the original memory orders, or their search did not finish "
+              "(raise --max-execs/--max-steps); fix that first:\n" + out)
+        return 1
+    # Executed atomic operations as (file, line, col) of the call.
+    covered = set()
+    for c in cov.read_text().split() if cov.exists() else []:
+        f, line, col = c.rsplit(":", 2)
+        covered.add((pathlib.Path(f).resolve(), int(line), int(col)))
+    print(f"{len(sites)} memory_order arguments; tests pass with the original orders\n")
+    unexercised = 0
+    for i, s in enumerate(sites):
+        orig = current[i]
+        where = f"{pathlib.Path(s['file']).name}:{s['line']}"
+        if (copy(pathlib.Path(s["file"]).resolve()), s["call_line"], s["call_col"]) not in covered:
+            unexercised += 1
+            print(f"  {where:<22} {s['kind']:<6} {orig:<8}    {'':<8}  not executed by the tests")
+            continue
+        for cand in weaker_than(s["kind"], orig):
+            current[i] = cand
+            ok, _ = passes()
+            if ok:
+                break
+            current[i] = orig
+        mark = "->" if current[i] != orig else "  "
+        print(f"  {where:<22} {s['kind']:<6} {orig:<8} {mark} {current[i]:<8}  {s['text'].strip()[:60]}")
+    changed = [(s, current[i]) for i, s in enumerate(sites) if current[i] != s["order"]]
+    print(f"\n{len(changed)} of {len(sites) - unexercised} executed orders can be weakened "
+          "(tests still pass under the same bounds).")
+    if implicit:
+        print(f"{len(implicit)} operations use the implicit seq_cst default; pass an explicit order to weaken them:")
+        for s in implicit:
+            print(f"  {pathlib.Path(s['file']).name}:{s['line']}  {s['text'].strip()[:70]}")
+    if changed:
+        print("\nNote: only behaviour exercised by the tests is checked. Re-run with a larger --bound to gain confidence.")
+    if args.write and changed:
+        materialize()
+        for t in targets:
+            shutil.copy(copy(t), t)
+        print("sources updated in place")
+    elif changed:
+        print(f"weakened sources: {work / 'src'}")
+    return 0
+
+
+def add_common(p):
+    p.add_argument("-I", "--include", action="append", default=[], help="include directory")
+    p.add_argument("-D", "--define", action="append", default=[], help="preprocessor define")
+    p.add_argument("--std", default="c++20")
+
+
+def add_run(p):
+    add_common(p)
+    p.add_argument("--test", help="run only this test")
+    p.add_argument("--model", choices=["rc11", "c++"], default="rc11",
+                   help="memory model: rc11, or c++ which also allows load buffering")
+    p.add_argument("--bound", type=int, default=2, help="preemption bound (-1 = unbounded)")
+    p.add_argument("--random", type=int, default=0, help="sample N random executions")
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--max-execs", type=int, default=1000000)
+    p.add_argument("--max-steps", type=int, default=20000)
+    p.add_argument("--time", type=int, default=0,
+                   help="raise the preemption bound from 0 until SEC seconds are spent (overrides --bound)")
+    p.add_argument("--stale-repeat", type=int, default=2, help="stale reads of one location in a row per thread")
+    p.add_argument("--spurious", type=int, default=1, help="spurious compare_exchange_weak failures in a row")
+    p.add_argument("--granule", type=int, default=8, help="tearing unit for racy scopes (1,2,4,8)")
+    p.add_argument("--timeout", type=int, default=10)
+    p.add_argument("--opt", default="-O0", help="optimization level for the test build (-O0 keeps source order)")
+    p.add_argument("--cxxflags", nargs=argparse.REMAINDER, default=[], help="extra compiler flags (must be last)")
+    p.add_argument("--json", help="write a JSON report")
+    p.add_argument("--quiet", action="store_true")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="adbg", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("check", help="explore executions of ADBG_TEST tests")
+    p.add_argument("files", nargs="+")
+    p.add_argument("--hb", nargs=2, metavar=("A", "B"),
+                   help="check that every execution of B is preceded (happens-before) by A; file:line or line")
+    add_run(p)
+
+    p = sub.add_parser("reorder", help="static per-function reordering analysis")
+    p.add_argument("file")
+    p.add_argument("--func", help="only functions whose name contains this")
+    p.add_argument("--query", action="append", metavar="A,B", help="explain whether line A can move past line B")
+    p.add_argument("--all-plain", action="store_true", help="include accesses to this->members")
+    p.add_argument("--no-inline", action="store_true", help="do not inline called functions")
+    p.add_argument("--json", help="write a JSON report")
+    add_common(p)
+
+    p = sub.add_parser("weaken", help="find the weakest memory orders that keep the tests passing")
+    p.add_argument("files", nargs="+", help="test file(s)")
+    p.add_argument("--target", action="append", help="file whose orders to weaken (default: the test files)")
+    p.add_argument("--write", action="store_true", help="apply the result to the sources")
+    add_run(p)
+
+    sub.add_parser("build", help="build the tool")
+    # Values that look like options: --opt -O2
+    argv = sys.argv[1:]
+    for i in range(len(argv) - 1):
+        if argv[i] == "--opt":
+            argv[i:i + 2] = [f"--opt={argv[i + 1]}", ""]
+    args = ap.parse_args([a for a in argv if a != ""])
+    if args.cmd == "build":
+        build_tool()
+        return 0
+    return {"check": cmd_check, "reorder": cmd_reorder, "weaken": cmd_weaken}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

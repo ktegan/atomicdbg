@@ -1,0 +1,131 @@
+// Data shared between the exploring parent process and each forked execution.
+#pragma once
+#include <cstdint>
+#include <string>
+
+namespace adbg {
+
+constexpr int kMaxThreads = 32;
+constexpr uint32_t kMaxChoices = 1 << 16;
+constexpr uint32_t kMaxEvents = 1 << 16;
+constexpr uint32_t kMaxLocs = 4096;
+constexpr int kMaxReach = 64;
+
+enum Order : uint8_t { Relaxed = 0, Consume = 1, Acquire = 2, Release = 3, AcqRel = 4, SeqCst = 5 };
+inline bool isAcq(int o) { return o == Acquire || o == Consume || o == AcqRel || o == SeqCst; }
+inline bool isRel(int o) { return o == Release || o == AcqRel || o == SeqCst; }
+
+enum EvKind : uint8_t {
+  EvLoad, EvStore, EvRmw, EvCasFail, EvFence, EvRead, EvWrite,
+  EvSpawn, EvStart, EvEnd, EvJoin, EvLock, EvUnlock, EvWait, EvNotify, EvAssert,
+};
+
+enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8 };
+enum Status : int32_t { StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang, StBound, StError, StRedundant };
+
+enum ChoiceKind : uint8_t { ChSched, ChRead, ChMo, ChWake };
+
+struct Choice {
+  uint32_t idx, count;
+  uint8_t kind;
+};
+
+struct Event {
+  int32_t tid;
+  uint8_t kind, order;
+  uint8_t stale;      // a load returned a value that was not the newest in modification order
+  uint8_t racy;       // access inside an adbg::RacyScope
+  int32_t loc;        // index into Shared::locs, -1 if none
+  uint64_t addr, size;
+  uint64_t value;     // value read or written
+  uint64_t old;       // rmw: value before the update
+  int32_t rf;         // load/rmw: event that wrote the value read (-1 = initial value)
+  int32_t sync;       // event this one synchronizes with (release, unlock, spawn, thread end), -1 none
+  int32_t moNext;     // write: next write to the same location in modification order, -1 none
+  int32_t other;      // join/spawn: other thread id
+  const char *src;    // "file:line:col"; string lives in the test binary image
+};
+
+struct LocInfo {
+  uint64_t addr;
+  uint32_t size;
+  uint8_t racy;
+  char name[64];
+};
+
+struct Reach {
+  const char *name, *src;
+  bool hit;
+};
+
+// --model c++: values written to one atomic location, offered to loads as
+// values of writes that have not executed yet.
+constexpr uint32_t kMaxFutureSets = 1024, kMaxFutureVals = 16;
+struct FutureSet {
+  uint64_t addr;  // 0: empty slot
+  uint32_t size, n;
+  uint64_t vals[kMaxFutureVals];
+};
+
+struct Shared {
+  // Choices to replay (prefix) and choices made by the last execution.
+  uint32_t prefixLen, nchoices;
+  bool random;
+  uint64_t seed;
+  bool nondeterministic;
+
+  int32_t status;
+  char msg[1024];
+  const char *failSrc;
+  int32_t failEvent;            // event that triggered the failure (-1 none)
+  int32_t raceTid;              // data race: thread and source of the earlier access
+  const char *raceSrc;
+  char raceWhat[32];
+  uint64_t hbChecks;            // happens-before query: B events checked, all executions
+  bool boundHit;                // the preemption bound cut off some schedule
+  uint8_t capped;               // Cap* limits that cut off some choice
+
+  uint32_t nevents, nlocs;
+  uint64_t steps;
+  Event events[kMaxEvents];
+  LocInfo locs[kMaxLocs];
+  Choice choices[kMaxChoices];
+
+  int nreach;
+  Reach reach[kMaxReach];
+  const char *covered[kMaxLocs]; // hash set of src strings of executed atomics
+
+  FutureSet futures[kMaxFutureSets];    // offered to loads in this round of the search
+  FutureSet newFutures[kMaxFutureSets]; // found in this round, offered in the next
+};
+
+struct Options {
+  bool cxx = false;          // --model c++: loads may read later writes (load buffering)
+  int bound = 2;             // preemption bound for the schedule search, -1 = unbounded
+  uint64_t maxExecs = 1000000;
+  uint64_t maxSteps = 20000; // operations per execution
+  uint64_t randomRuns = 0;   // > 0: random sampling instead of systematic search
+  uint64_t seed = 1;
+  int staleRepeat = 2;       // stale reads of one location a thread may make in a row
+  int spurious = 1;          // times in a row a compare_exchange_weak may fail spuriously
+  int timeSec = 0;           // > 0: raise the preemption bound from 0 until this budget is spent
+  int racyGranule = 8;       // bytes per independently-torn unit in racy scopes
+  int timeoutSec = 10;
+  std::string hbA, hbB;      // happens-before query: every B must be preceded by some A
+  std::string json;          // write JSON report here
+  std::string coverage;      // write source lines of executed atomic operations here
+  std::string test;          // only run this test
+  bool quiet = false;
+};
+
+// runtime.cpp
+std::string addrName(uint64_t a); // symbol+offset or hex address
+
+// report.cpp
+void printReport(const Shared &S, const Options &O, const char *test, uint64_t execs, const std::string &output);
+void writeJson(const Shared &S, const Options &O, const char *test, uint64_t execs,
+               uint64_t pruned, bool complete, const std::string &output);
+std::string eventText(const Shared &S, const Event &E);
+const char *statusName(int s);
+
+} // namespace adbg

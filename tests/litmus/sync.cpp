@@ -1,0 +1,103 @@
+// Mutexes, condition variables and spinlocks protecting plain data.
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include "atomicdbg.h"
+using namespace std;
+
+int counter;
+
+ADBG_TEST(mutex_counter) {
+  mutex m;
+  counter = 0;
+  auto inc = [&] { for (int i = 0; i < 2; ++i) { lock_guard<mutex> g(m); ++counter; } };
+  thread a(inc), b(inc);
+  a.join(); b.join();
+  ADBG_ASSERT(counter == 4, "lost update");
+}
+
+// expect unprotected_counter: data_race
+ADBG_TEST(unprotected_counter) {
+  counter = 0;
+  thread a([] { ++counter; }), b([] { ++counter; });
+  a.join(); b.join();
+}
+
+// expect lock_order_inversion: deadlock
+ADBG_TEST(lock_order_inversion) {
+  mutex m1, m2;
+  thread a([&] { lock_guard<mutex> g1(m1); lock_guard<mutex> g2(m2); });
+  thread b([&] { lock_guard<mutex> g2(m2); lock_guard<mutex> g1(m1); });
+  a.join(); b.join();
+}
+
+ADBG_TEST(condvar_handoff) {
+  mutex m;
+  condition_variable cv;
+  bool ready = false;
+  int value = 0;
+  thread consumer([&] {
+    unique_lock<mutex> l(m);
+    cv.wait(l, [&] { return ready; });
+    ADBG_ASSERT(value == 7, "value");
+  });
+  thread producer([&] {
+    { lock_guard<mutex> g(m); value = 7; ready = true; }
+    cv.notify_one();
+  });
+  producer.join(); consumer.join();
+}
+
+// Waiting without checking a predicate loses the wakeup if notify runs first.
+// expect condvar_lost_wakeup: deadlock
+ADBG_TEST(condvar_lost_wakeup) {
+  mutex m;
+  condition_variable cv;
+  thread consumer([&] { unique_lock<mutex> l(m); cv.wait(l); });
+  thread producer([&] { cv.notify_one(); });
+  producer.join(); consumer.join();
+}
+
+template <memory_order Acq, memory_order Rel>
+void spinlock_counter() {
+  atomic<bool> locked{false};
+  counter = 0;
+  auto inc = [&] {
+    while (locked.exchange(true, Acq)) {}
+    ++counter;
+    locked.store(false, Rel);
+  };
+  thread a(inc), b(inc);
+  a.join(); b.join();
+  ADBG_ASSERT(counter == 2, "lost update");
+}
+ADBG_TEST(spinlock_acquire_release) { spinlock_counter<memory_order_acquire, memory_order_release>(); }
+// expect spinlock_relaxed: data_race
+ADBG_TEST(spinlock_relaxed) { spinlock_counter<memory_order_relaxed, memory_order_relaxed>(); }
+
+// Test-and-test-and-set with compare_exchange_weak.
+ADBG_TEST(ttas_cas_lock) {
+  atomic<int> lock{0};
+  counter = 0;
+  auto inc = [&] {
+    for (;;) {
+      while (lock.load(memory_order_relaxed)) {}
+      int e = 0;
+      if (lock.compare_exchange_weak(e, 1, memory_order_acquire, memory_order_relaxed)) break;
+    }
+    ++counter;
+    lock.store(0, memory_order_release);
+  };
+  thread a(inc), b(inc);
+  a.join(); b.join();
+  ADBG_ASSERT(counter == 2, "lost update");
+}
+
+// A thread waits forever for a flag nobody sets.
+// expect spin_forever: livelock
+ADBG_TEST(spin_forever) {
+  atomic<int> flag{0};
+  thread a([&] { while (!flag.load(memory_order_acquire)) {} });
+  a.join();
+}

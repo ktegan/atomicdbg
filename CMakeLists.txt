@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.20)
+project(atomicdbg CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+find_package(LLVM 21.1 REQUIRED CONFIG HINTS /usr/lib/llvm-21/lib/cmake/llvm)
+message(STATUS "LLVM ${LLVM_PACKAGE_VERSION} at ${LLVM_DIR}")
+
+# Instrumentation pass, loaded into clang with -fpass-plugin.
+add_library(AtomicDbgPass MODULE pass/AtomicDbgPass.cpp)
+target_include_directories(AtomicDbgPass PRIVATE ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(AtomicDbgPass PRIVATE ${LLVM_DEFINITIONS})
+target_compile_options(AtomicDbgPass PRIVATE -fno-rtti)
+
+# Runtime linked into instrumented test binaries.
+add_library(adbg_rt STATIC runtime/runtime.cpp runtime/report.cpp)
+target_include_directories(adbg_rt PRIVATE include)
+target_compile_options(adbg_rt PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+# Static reorder analyzer (clang tool).
+add_executable(adbg-reorder reorder/reorder.cpp)
+target_include_directories(adbg-reorder PRIVATE ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(adbg-reorder PRIVATE ${LLVM_DEFINITIONS})
+target_compile_options(adbg-reorder PRIVATE -fno-rtti)
+target_link_libraries(adbg-reorder PRIVATE ${LLVM_LIBRARY_DIR}/libclang-cpp.so.21.1 LLVM)
