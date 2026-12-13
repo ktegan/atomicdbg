@@ -1,5 +1,6 @@
 // --model c++: load buffering, which RC11 forbids (coherence.cpp::lb_relaxed).
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include "atomicdbg.h"
 using namespace std;
@@ -27,7 +28,7 @@ ADBG_TEST(lb_acq_rel_cxx) {
   ADBG_ASSERT(!(r1 == 1 && r2 == 1), "load buffering");
 }
 
-// Only one side synchronizes: (1,1) is allowed.
+// One side synchronizes: b's load of y would happen before the store it reads.
 // args lb_one_acq_cxx: --model c++
 ADBG_TEST(lb_one_acq_cxx) {
   atomic<int> x{0}, y{0};
@@ -35,7 +36,7 @@ ADBG_TEST(lb_one_acq_cxx) {
   thread a([&] { r1 = x.load(memory_order_acquire); y.store(1, RLX); });
   thread b([&] { r2 = y.load(RLX); x.store(1, memory_order_release); });
   a.join(); b.join();
-  ADBG_REACHABLE(r1 == 1 && r2 == 1, "(1,1)");
+  ADBG_ASSERT(!(r1 == 1 && r2 == 1), "load buffering");
 }
 
 // A relaxed load followed by an acquire fence synchronizes with a release write.
@@ -87,4 +88,309 @@ ADBG_TEST(lb_coherence_cxx) {
   thread b([&] { if (y.load(RLX)) x.store(1, RLX); });
   a.join(); b.join();
   ADBG_ASSERT(!(r1 == 1 && r2 == 0), "reads of x went backwards");
+}
+
+// Each thread reads its location twice, so every promise is followed by a reread.
+// args lb_reread_cxx: --model c++
+ADBG_TEST(lb_reread_cxx) {
+  atomic<int> x{0}, y{0};
+  int a = 0, a2 = 0, b = 0, b2 = 0;
+  thread t1([&] { a = x.load(RLX); a2 = x.load(RLX); y.store(1, RLX); });
+  thread t2([&] { b = y.load(RLX); b2 = y.load(RLX); x.store(1, RLX); });
+  t1.join(); t2.join();
+  ADBG_REACHABLE(a && a2 && b && b2, "(1,1,1,1)");
+  ADBG_ASSERT(!(a && !a2) && !(b && !b2), "reads went backwards");
+}
+
+// A reread after the promised load sees a newer write: the promised write goes before it.
+// args lb_reread_newer_cxx: --model c++
+ADBG_TEST(lb_reread_newer_cxx) {
+  atomic<int> x{0}, y{0};
+  int a = 0, a2 = 0, b = 0;
+  thread t1([&] { a = x.load(RLX); a2 = x.load(RLX); y.store(1, RLX); });
+  thread t2([&] { b = y.load(RLX); x.store(1, RLX); });
+  thread t3([&] { x.store(2, RLX); });
+  t1.join(); t2.join(); t3.join();
+  ADBG_REACHABLE(a == 1 && a2 == 2 && b == 1, "(1,2,1)");
+  ADBG_ASSERT(a2 || !a, "reads of x went backwards");
+}
+
+// seq_cst loads with relaxed stores: the stores are not in the seq_cst order.
+// args lb_sc_loads_cxx: --model c++
+ADBG_TEST(lb_sc_loads_cxx) {
+  atomic<int> x{0}, y{0};
+  int a = 0, b = 0;
+  thread t1([&] { a = x.load(); y.store(1, RLX); });
+  thread t2([&] { b = y.load(); x.store(1, RLX); });
+  t1.join(); t2.join();
+  ADBG_REACHABLE(a && b, "(1,1)");
+}
+
+// args lb_sc_cxx: --model c++
+ADBG_TEST(lb_sc_cxx) {
+  atomic<int> x{0}, y{0};
+  int a = 0, b = 0;
+  thread t1([&] { a = x.load(); y.store(1); });
+  thread t2([&] { b = y.load(); x.store(1); });
+  t1.join(); t2.join();
+  ADBG_ASSERT(!(a && b), "load buffering");
+}
+
+// Read-modify-writes read later writes.
+// args lb_rmw_cxx: --model c++
+ADBG_TEST(lb_rmw_cxx) {
+  atomic<int> x{0}, y{0};
+  int a = 0, b = 0;
+  thread t1([&] { a = x.fetch_add(1, RLX); y.store(1, RLX); });
+  thread t2([&] { b = y.fetch_add(1, RLX); x.store(1, RLX); });
+  t1.join(); t2.join();
+  ADBG_REACHABLE(a == 1 && b == 1, "(1,1)");
+}
+
+// A load then a CAS retry loop on the value it read, in each thread.
+// args lb_cas_loop_cxx: --model c++
+ADBG_TEST(lb_cas_loop_cxx) {
+  atomic<int> x{0}, y{0};
+  int a = 0, b = 0;
+  thread t1([&] { a = x.load(RLX); while (!x.compare_exchange_weak(a, a + 10, RLX)) {} y.store(1, RLX); });
+  thread t2([&] { b = y.load(RLX); while (!y.compare_exchange_weak(b, b + 10, RLX)) {} x.store(1, RLX); });
+  t1.join(); t2.join();
+  ADBG_REACHABLE(a == 1 && b == 1, "(1,1)");
+}
+
+// Two RMWs never read the same write.
+// args rmw_atomic_cxx: --model c++
+ADBG_TEST(rmw_atomic_cxx) {
+  atomic<int> x{0};
+  int a = 0, b = 0;
+  thread t1([&] { a = x.fetch_add(1, RLX); });
+  thread t2([&] { b = x.fetch_add(1, RLX); });
+  t1.join(); t2.join();
+  ADBG_ASSERT(a != b && x.load(RLX) == 2, "RMWs read the same write");
+}
+
+// Two reads in a row from later writes: the second promise comes after the
+// first in modification order. The outcome needs two promises on x or two
+// on y, whichever side the cycle is broken at.
+// args lb_two_promises_cxx: --model c++
+ADBG_TEST(lb_two_promises_cxx) {
+  atomic<int> x{0}, y{0};
+  int a = 0, b = 0, c = 0, d = 0;
+  thread t1([&] { a = x.load(RLX); b = x.load(RLX); y.store(1, RLX); y.store(2, RLX); });
+  thread t2([&] { c = y.load(RLX); d = y.load(RLX); x.store(1, RLX); x.store(2, RLX); });
+  t1.join(); t2.join();
+  ADBG_REACHABLE(a == 1 && b == 2 && c == 1 && d == 2, "(1,2,1,2)");
+  ADBG_ASSERT(!(a == 2 && b == 1), "reads went backwards in modification order");
+}
+
+// Loads of a 16-byte atomic never read later writes, so below the cycles
+// are broken at x.
+struct P16 { long a, b; };
+
+// A read after two promised reads of x in other threads reads the same
+// later write.
+// args lb_join_two_cxx: --model c++
+ADBG_TEST(lb_join_two_cxx) {
+  atomic<int> x{0}, f1{0}, f2{0};
+  atomic<P16> y{P16{0, 0}};
+  int a = 0, b = 0, c = 0, s = 0;
+  thread t1([&] { a = x.load(RLX); f1.store(1, memory_order_release); });
+  thread t2([&] { b = x.load(RLX); f2.store(1, memory_order_release); });
+  thread t3([&] {
+    if (f1.load(memory_order_acquire) && f2.load(memory_order_acquire)) c = x.load(RLX) + 10;
+    y.store(P16{1, 1}, RLX);
+  });
+  thread t4([&] { s = y.load(RLX).a; x.store(1, RLX); });
+  t1.join(); t2.join(); t3.join(); t4.join();
+  ADBG_REACHABLE(a == 1 && b == 1 && c == 11 && s == 1, "(1,1,11,1)");
+}
+
+// A relaxed RMW reads a later release store; an acquire load that reads the
+// RMW's write synchronizes with that store (release sequence), so reading d
+// is no race.
+// args lb_rmw_release_cxx: --model c++
+ADBG_TEST(lb_rmw_release_cxx) {
+  atomic<int> x{0};
+  atomic<P16> y{P16{0, 0}};
+  int a = 0, r = 0, d = 0, seen = 0;
+  thread t1([&] { a = x.fetch_add(1, RLX); y.store(P16{1, 1}, RLX); });
+  thread t2([&] { r = y.load(RLX).a; d = 42; x.store(1, memory_order_release); });
+  thread t3([&] { if (x.load(memory_order_acquire) == 2) seen = d; });
+  t1.join(); t2.join(); t3.join();
+  ADBG_REACHABLE(a == 1 && r == 1 && seen == 42, "(1,1) seen by an acquire load");
+}
+
+// The keeping thread hears through plain data under a mutex, after the
+// reading thread has ended, that the read happened.
+// args lb_through_mutex_cxx: --model c++
+ADBG_TEST(lb_through_mutex_cxx) {
+  atomic<int> x{0};
+  atomic<P16> y{P16{0, 0}};
+  mutex m;
+  int r = 0, data = 0, t = 0, s = 0;
+  thread a([&] { r = x.load(RLX); lock_guard g(m); data = 1; });
+  thread v([&] { { lock_guard g(m); t = data; } y.store(P16{t, t}, RLX); });
+  thread c([&] { s = y.load(RLX).a; x.store(1, RLX); });
+  a.join(); v.join(); c.join();
+  ADBG_REACHABLE(r == 1 && t == 1 && s == 1, "(1,1,1)");
+}
+
+// Three-thread load buffering with one release/acquire pair is allowed:
+// unlike lb_one_acq_cxx, no read happens before the write it reads.
+// args lb3_one_acq_cxx: --model c++
+ADBG_TEST(lb3_one_acq_cxx) {
+  atomic<int> x{0};
+  atomic<P16> y{P16{0, 0}}, z{P16{0, 0}};
+  long r1 = 0, r2 = 0, r3 = 0;
+  thread t1([&] { r1 = x.load(memory_order_acquire); y.store(P16{1, 1}, RLX); });
+  thread t2([&] { r2 = y.load(RLX).a; z.store(P16{1, 1}, RLX); });
+  thread t3([&] { r3 = z.load(RLX).a; x.store(1, memory_order_release); });
+  t1.join(); t2.join(); t3.join();
+  ADBG_REACHABLE(r1 == 1 && r2 == 1 && r3 == 1, "(1,1,1)");
+}
+
+// The RMW's write is read by an acquire load before the release store it
+// read executes; that load synchronizes with the store.
+// args lb_rmw_release_early_cxx: --model c++
+ADBG_TEST(lb_rmw_release_early_cxx) {
+  atomic<int> x{0};
+  atomic<P16> y{P16{0, 0}}, z{P16{0, 0}};
+  long a = 0, s = 0, u = 0, d = 0, seen = 0;
+  thread t1([&] { a = x.fetch_add(1, RLX); });
+  thread t3([&] {
+    s = x.load(memory_order_acquire);
+    y.store(P16{s, s}, RLX);
+    x.load(RLX); // lets T3 wait here: plain reads are not scheduling points
+    if (s == 2) seen = d;
+  });
+  thread t4([&] { z.store(y.load(RLX), RLX); });
+  thread t2([&] { u = z.load(RLX).a; d = 42; x.store(1, memory_order_release); });
+  t1.join(); t3.join(); t4.join(); t2.join();
+  ADBG_REACHABLE(a == 1 && s == 2 && u == 2 && seen == 42, "acquired before the store ran");
+}
+
+// The release store's earlier write to y happens before the acquire load,
+// so the later relaxed load of y, which ran before that write, may not miss it.
+// args lb_late_sync_coherence_cxx: --model c++
+ADBG_TEST(lb_late_sync_coherence_cxx) {
+  atomic<int> x{0}, y{0};
+  atomic<P16> z{P16{0, 0}};
+  long r1 = 0, s = -1, t = 0;
+  thread t1([&] { r1 = x.load(memory_order_acquire); s = y.load(RLX); z.store(P16{1, 1}, RLX); });
+  thread t2([&] { t = z.load(RLX).a; y.store(1, RLX); x.store(1, memory_order_release); });
+  t1.join(); t2.join();
+  ADBG_ASSERT(!(r1 == 1 && t == 1), "acquire load read a store whose earlier write was missed");
+}
+
+// Out of thin air: each store depends on the other thread's load, so the
+// value 42, written elsewhere only when f was not 0, cannot appear here
+// (LB+datas; forbidden on Arm and POWER, and by [atomics.order]p8).
+// args oota_data_cxx: --model c++
+ADBG_TEST(oota_data_cxx) {
+  atomic<int> x{0}, y{0}, f{0};
+  int r1 = 0, r2 = 0, g = -1;
+  thread t1([&] { r1 = x.load(RLX); y.store(r1, RLX); });
+  thread t2([&] { r2 = y.load(RLX); x.store(r2, RLX); });
+  thread t3([&] { g = f.load(RLX); if (g) x.store(42, RLX); });
+  thread t4([&] { f.store(1, RLX); });
+  t1.join(); t2.join(); t3.join(); t4.join();
+  ADBG_ASSERT(!(r1 == 42 && r2 == 42 && g == 0), "42 out of thin air");
+}
+
+// The same with control dependencies (LB+ctrls).
+// args oota_ctrl_cxx: --model c++
+ADBG_TEST(oota_ctrl_cxx) {
+  atomic<int> x{0}, y{0}, f{0};
+  int r1 = 0, r2 = 0, g = -1;
+  thread t1([&] { r1 = x.load(RLX); if (r1) y.store(1, RLX); });
+  thread t2([&] { r2 = y.load(RLX); if (r2) x.store(1, RLX); });
+  thread t3([&] { g = f.load(RLX); if (g) x.store(1, RLX); });
+  thread t4([&] { f.store(1, RLX); });
+  t1.join(); t2.join(); t3.join(); t4.join();
+  ADBG_ASSERT(!(r1 == 1 && r2 == 1 && g == 0), "1 out of thin air");
+}
+
+// One side without a dependency is plain load buffering (LB+po+data).
+// args lb_po_data_cxx: --model c++
+ADBG_TEST(lb_po_data_cxx) {
+  atomic<int> x{0}, y{0};
+  int r1 = 0, r2 = 0;
+  thread t1([&] { r1 = x.load(RLX); y.store(1, RLX); });
+  thread t2([&] { r2 = y.load(RLX); x.store(r2, RLX); });
+  t1.join(); t2.join();
+  ADBG_REACHABLE(r1 == 1 && r2 == 1, "(1,1)");
+}
+
+// The seq_cst order is checked before a failure held for a promise is
+// reported: here F3 < x.load < z.load < F3 in S.
+// args lb_sc_held_cxx: --model c++
+ADBG_TEST(lb_sc_held_cxx) {
+  atomic<int> x{0}, y{0}, z{0}, f{0};
+  int a = 0, r = 0;
+  thread t1([&] {
+    a = x.load(memory_order_seq_cst);
+    r = z.load(memory_order_seq_cst);
+    y.store(1, RLX);
+    ADBG_ASSERT(!(a == 1 && r == 0), "no seq_cst order");
+  });
+  thread t2([&] { if (f.load(memory_order_acquire) && y.load(RLX)) x.store(1, RLX); });
+  thread t3([&] { z.store(1, RLX); atomic_thread_fence(memory_order_seq_cst); f.store(1, memory_order_release); });
+  t1.join(); t2.join(); t3.join();
+}
+
+// A late synchronization makes z = 2 happen before T1's promised read of
+// z, which then cannot read the older z = 1.
+// args lb_late_sync_open_cxx: --model c++
+ADBG_TEST(lb_late_sync_open_cxx) {
+  atomic<int> x{0}, z{0};
+  atomic<P16> y{P16{0, 0}}, u{P16{0, 0}};
+  int a = 0, b = 0;
+  thread t1([&] { a = x.load(memory_order_acquire); b = z.load(RLX); y.store(P16{1, 1}, RLX); });
+  thread t3([&] { if (y.load(RLX).a) { u.store(P16{1, 1}, RLX); z.store(1, RLX); } });
+  thread t2([&] { z.store(2, RLX); if (u.load(RLX).a) x.store(1, memory_order_release); });
+  t1.join(); t3.join(); t2.join();
+  int fz = z.load(RLX);
+  ADBG_ASSERT(!(a == 1 && b == 1 && fz == 2), "read a write older than one that happens before");
+}
+
+// A CAS succeeds on a later write although a visible write with the
+// expected value was already read by an RMW (x: 0, 1, 0, 5).
+// args lb_cas_taken_cxx: --model c++
+ADBG_TEST(lb_cas_taken_cxx) {
+  atomic<int> x{0};
+  atomic<P16> y{P16{0, 0}};
+  int a = -1, s = 0;
+  long r = 0;
+  bool ok = false;
+  thread t1([&] { a = x.fetch_add(1, RLX); });
+  thread t2([&] { int e = 0; ok = x.compare_exchange_strong(e, 5, RLX); y.store(P16{1, 1}, RLX); });
+  thread t3([&] { r = y.load(RLX).a; s = x.load(RLX); x.store(0, RLX); });
+  t1.join(); t2.join(); t3.join();
+  ADBG_REACHABLE(a == 0 && ok && r == 1 && s == 1, "CAS reads a later 0");
+}
+
+// A weak CAS reading a later write of the expected value may fail spuriously.
+// args lb_cas_weak_cxx: --model c++
+ADBG_TEST(lb_cas_weak_cxx) {
+  atomic<int> x{0};
+  atomic<P16> y{P16{0, 0}};
+  int e = 1;
+  long s = 0;
+  bool ok = true;
+  thread t1([&] { ok = x.compare_exchange_weak(e, 5, RLX); y.store(P16{1, 1}, RLX); });
+  thread t2([&] { s = y.load(RLX).a; x.store(1, RLX); });
+  t1.join(); t2.join();
+  ADBG_REACHABLE(!ok && e == 1 && s == 1, "spurious failure on a later write");
+}
+
+// A race found while a promise is open stops no thread: here the racing
+// thread keeps the promise.
+// args lb_race_cxx: --model c++
+// expect lb_race_cxx: data_race
+ADBG_TEST(lb_race_cxx) {
+  atomic<int> x{0}, y{0};
+  int data = 0, t = 0;
+  thread a([&] { if (x.load(RLX)) data = 1; y.store(1, RLX); });
+  thread b([&] { t = data; x.store(y.load(RLX), RLX); });
+  a.join(); b.join();
 }

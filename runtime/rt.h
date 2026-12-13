@@ -20,8 +20,9 @@ enum EvKind : uint8_t {
   EvSpawn, EvStart, EvEnd, EvJoin, EvLock, EvUnlock, EvWait, EvNotify, EvAssert,
 };
 
-enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8 };
-enum Status : int32_t { StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang, StBound, StError, StRedundant };
+enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, CapCert = 16 };
+enum Status : int32_t { StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang, StBound, StError, StRedundant,
+                       StCert }; // StCert: stopped for a certification (Shared::certReq)
 
 enum ChoiceKind : uint8_t { ChSched, ChRead, ChMo, ChWake };
 
@@ -65,7 +66,23 @@ struct FutureSet {
   uint64_t addr;  // 0: empty slot
   uint32_t size, n;
   uint64_t vals[kMaxFutureVals];
+  uint32_t tids[kMaxFutureVals]; // mask of threads that wrote each value
 };
+
+// --model c++: a promised value is certified if the thread that writes it,
+// running alone from where it was at the promise's first read, writes it.
+// The parent checks by replaying the choices before that read (n0); the
+// reading thread stops at its event index nev and only ktid and the threads
+// it spawns run.
+struct CertReq {
+  uint64_t key;
+  uint32_t n0, nev;
+  int32_t rtid, ktid;
+  uint64_t addr, val;
+  uint32_t size;
+};
+constexpr uint32_t kMaxCerts = 1 << 16;
+struct CertEntry { uint64_t key; uint8_t res; }; // res: 0 empty, 1 fails, 2 holds
 
 struct Shared {
   // Choices to replay (prefix) and choices made by the last execution.
@@ -97,6 +114,10 @@ struct Shared {
 
   FutureSet futures[kMaxFutureSets];    // offered to loads in this round of the search
   FutureSet newFutures[kMaxFutureSets]; // found in this round, offered in the next
+  uint32_t spawners[kMaxThreads];       // per thread id, mask of threads that spawned it
+  CertReq certReq;
+  bool certifying, certOk;              // this execution runs certReq; it succeeded
+  CertEntry certs[kMaxCerts];
 };
 
 struct Options {

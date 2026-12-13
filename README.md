@@ -166,16 +166,46 @@ programming language memory models?":
     happens-before allow. The runtime tracks this with vector clocks, release
     sequences and fences. An RMW reads a write no other RMW has read and is
     placed right after it in modification order.
-  - **Load buffering** (`--model c++`): a relaxed or acquire load may also
-    read a promised value: one that a write executed later must provide.
-    The values offered are those written to the location in earlier
-    executions; the search repeats while it finds new ones (up to 8 rounds,
-    16 values per location), so a value never appears out of thin air. A
-    promise is kept by the first later write of the value that is newer in
-    modification order than what the load had to see, by a thread the load
-    does not happen before, and that releases nothing to a load that would
-    acquire it. Executions with a promise that is never kept are dropped. A
-    failure found while a promise is open is reported only once it is kept.
+  - **Load buffering** (`--model c++`): a load, RMW or CAS may also read a
+    promised value: one that a write executed later must provide. An
+    execution with promises counts only if:
+    - a later write keeps each promise (which write is a choice);
+    - the keeping thread could have promised the value, as in the
+      promising semantics (Kang et al., POPL 2017): running alone from
+      where it was at the first read of the value (with the threads it
+      spawns, reading writes already executed), it writes the value. This
+      rules out values out of thin air, including load buffering with a
+      dependency on both sides (`r = x; y = r` against `r = y; x = r`),
+      which Arm and POWER forbid too, but allows it when one side's write
+      does not depend on its read. The runtime checks this by replaying the
+      execution to that read and searching that thread's own choices (up to
+      64 executions, cached);
+    - once all promises are kept, the whole execution passes the C++20
+      checks: coherence (write-write, write-read, read-write, read-read) and
+      RMW atomicity over happens-before, and the seq_cst order. Failures and
+      `ADBG_REACHABLE` hits found while a promise is open count only then;
+      a thread with a data race goes on, other failures stop it.
+
+    If the keeping write releases, each reader that acquires (by the read, a
+    later acquire fence, or an acquire read of an RMW's write in its release
+    sequence) synchronizes with it when it runs, unless that thread has
+    released something since, or a plain access of it since conflicts with
+    what the write's thread did before it (that access would have seen it).
+
+    The rest is pruning. Promises are only for cycles, where the keeping
+    write may depend on the read through program order and reads-from (a
+    lock or wait counts as depending on everything before it): any other
+    later write gives an execution the search also reaches by running the
+    writer first. The values offered are those written in earlier
+    executions by a thread that had read something, and that another thread
+    could still write; the search repeats while it finds new ones (up to 8
+    rounds, 16 values per location). Accesses that happen after a promised
+    read only read or write what can come after the promised write in
+    modification order; a reread may read the promised write itself or a
+    later promised one (up to `--stale-repeat` open promises before it on
+    the location). Promise reads count as stale reads for `--stale-repeat`.
+    An execution is dropped once no thread that may still write a promised
+    value can depend on its read.
   - **seq_cst:** executions are built without a total order S. After each
     operation, the C++20 constraints on S (strongly happens-before,
     coherence, fences) are checked for a cycle, and an execution that no S
@@ -233,14 +263,30 @@ programming language memory models?":
   writes that have already executed, so the load-buffering outcome
   (`r1 = r2 = 1` in LB) is never produced, although the C++ standard allows
   it. With `--model c++`:
-  - seq_cst loads, RMWs, CAS and loads over 8 bytes never read later writes;
-  - an access to the location that the promising load happens before
-    (another load by the same thread, say) drops the execution, even where
-    it could read the same later write;
-  - a promise is kept by the first write that can keep it, not a later one;
+  - loads over 8 bytes never read later writes;
+  - a thread that acquires from a later releasing write must not have
+    released anything since (a release store or fence, unlock, wait,
+    notify or spawn), and runs on to its next atomic operation before that
+    write: an execution where a plain access in between needs the write's
+    history (data written before the release) is missed, as plain accesses
+    are not scheduling points;
+  - certification is close to, not the same as, the promising semantics:
+    the writing thread runs alone reading only executed writes, at most 64
+    executions are tried (the output says if that cut anything off), and
+    it is checked once, at the first read. The C++ standard's axioms alone,
+    without its recommendation against out-of-thin-air values, allow more:
+    for example a cycle through release/acquire or a mutex whose keeping
+    write copies a value read after the cycle; no hardware produces these;
   - a value written only in an execution that reads it from itself (a
-    self-justifying cycle) is never offered, as the standard recommends for
-    out-of-thin-air values.
+    self-justifying cycle) is never offered;
+  - each round of values searches all executions again, and a promise
+    whose keeping writer never comes to depend on the read is dropped
+    only once that writer can no longer write, and each new certification
+    costs extra executions. So tests whose threads read each other's values
+    take several times longer than with `rc11` (CPU time for
+    `examples/spsc_test.cpp`: about 8 times; `seqlock_test.cpp`: about 10);
+  - load-buffering-free executions that need more than `--bound`
+    preemptions or `--stale-repeat` stale reads are missed, as with `rc11`.
 - **Futexes:** only futex calls made through `syscall()` (as libstdc++
   does) are intercepted; inline `syscall` instructions are not. Wait and
   wake each act as a seq_cst fence, like the kernel's full barriers, and

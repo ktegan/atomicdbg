@@ -17,8 +17,8 @@
 //    usual fence rules.
 //  * seq_cst: executions are generated without the single total order S and
 //    discarded as soon as the constraints C++20 puts on S form a cycle.
-//  * --model c++: a relaxed or acquire load may also read a value that a
-//    write executed later will provide (a promise, see "load buffering").
+//  * --model c++: a load, RMW or CAS may also read a value that a write
+//    executed later will provide (a promise, see "load buffering").
 //  * Plain accesses are not scheduling points. They are checked for data
 //    races (FastTrack-style shadow state) and read real memory.
 
@@ -76,6 +76,7 @@ struct WriteRec {
   uint32_t clk = 0;   // writer's clock at the write
   uint64_t val = 0;
   VC msg;             // clock released to acquiring readers
+  VC dep;             // events the value may depend on (see Thread::dep)
   int relEv = -1;     // event providing the release (for sw edges)
   bool rmwTaken = false;
   int ev = -1;
@@ -141,37 +142,70 @@ struct Thread {
   clockid_t dlClock;
   int64_t deadline;                     // ns on dlClock
   int waitTid = -1;
+  int joining = -1;                     // at the scheduling point of a join of this thread
+  bool joined = false;
   pthread_t handle{};
   void *(*fn)(void *) = nullptr;
   void *arg = nullptr;
   int spawnEv = -1, endEv = -1;
+  int inEv = -1;       // last event that may have brought in other threads' values (a read, lock, join...)
+  VC dep;              // per thread j, 1 + last event of j this thread's events may depend on through
+                       // sb and rf (promised reads aside); locks and waits count as depending on all
   const char *lastSrc = nullptr;
+  uint32_t opChoice = 0, opNev = 0; // choices made and own events at the start of its current operation
+  uint64_t opHash = 0;              // ... and the hash of those choices
   uint64_t h = 0;      // hash of this thread's events so far
   uint32_t nev = 0;    // events so far
 };
 
 std::vector<WriteRec> W;
 
-// --model c++: a load that read the value of a write not executed yet. The
-// execution counts only if such a write provides it before the end.
-struct Promise {
+// --model c++: the value of a write not executed yet, read by one or more
+// loads. The execution counts only if such a write provides it before the end.
+struct Reader {
   int tid;
-  uint32_t clk;  // loading thread's clock at the load
+  uint32_t clk; // reading thread's clock at the read
+  int ev, op;   // event and its Ops index
+  uint32_t nch, nev; uint64_t h; // Thread::opChoice, opNev, opHash at the read
+};
+struct Promise {
+  int id;                 // unique in the execution
   Loc *L;
   uint64_t val;
-  int ev, op;    // load event and its Ops index
-  int low;       // oldest write the load could have read then
-  bool noSync;   // the load must not synchronize with the write (it acquires)
+  std::vector<Reader> rd; // rd[0] happens before the others
+  int low;                // the write goes after this write in mo
+  int high = -1;          // ... and before this one (-1: no bound)
+  bool adj = false;       // ... immediately before it: high is an RMW reading the value
+  bool spread = false;    // a write, unlock or notify that may depend on rd[0] was made
+  // Open promises on L whose write comes before this one's in mo, or (not
+  // strict) may also be the same write.
+  std::vector<std::pair<int, bool>> before; // (id, strict)
+  bool lowEq = false, highEq = false; // while a write is kept: it may be low or high itself
+  bool tried = false;     // considered for the write being kept
 };
 std::vector<Promise> Promises; // open ones
-// A failure found while promises are open, reported once they are kept.
+int nextPromise;
+struct KeptRead { int tid, ev, w; };
+std::vector<KeptRead> Kept;    // reads of kept promises and the writes that kept them
+// Failures found while promises are open, reported once they are kept. A
+// race is between the access at failEvent by thread tid at clock clk and an
+// earlier one by raceTid at clock raceClk, event raceEv or later; it stops
+// no thread.
 struct Deferred {
-  int st = -1;
+  int st;
   const char *src;
   std::string msg, raceWhat;
   int failEvent, raceTid;
   const char *raceSrc;
-} deferred;
+  int tid;
+  uint32_t clk, raceClk;
+  int raceEv;
+};
+std::vector<Deferred> deferred;
+bool parked;      // a thread stopped at a deferred failure
+bool allKept;     // the last open promise was kept in the current operation
+uint64_t choiceHash;
+int soloMask;     // certifying: the threads that may run (0: not started)
 std::map<uintptr_t, Loc *> Locs; // live locations by address
 std::vector<Loc *> LocById;      // live locations
 std::vector<Loc *> AllLocs;      // including freed ones
@@ -197,8 +231,9 @@ struct Shadow {
   int8_t wtid = -1;
   uint32_t tmask = 0;
   uint32_t wclk = 0;
+  int32_t wev = 0;     // S->nevents at the access
   const char *wsrc = nullptr;
-  struct Acc { uint8_t tid, kind; uint32_t clk; const char *src; };
+  struct Acc { uint8_t tid, kind; uint32_t clk; int32_t ev; const char *src; };
   std::vector<Acc> acc;
 };
 std::unordered_map<uintptr_t, Shadow> Sh;
@@ -372,9 +407,15 @@ void finalize() {
 
 void pickNext(bool countSteps);
 
+void deferFailure(int st, const char *src, const char *msg, uint32_t raceClk = 0, int raceEv = 0) {
+  deferred.push_back({st, src, msg, S->raceWhat, S->failEvent, S->raceTid, S->raceSrc, self->id,
+                      self->vc.c[self->id], raceClk, raceEv});
+}
+
 // Stops the current thread at a failure until the open promises are kept.
 [[noreturn]] void defer(int st, const char *src, const char *msg) {
-  if (deferred.st < 0) deferred = {st, src, msg, S->raceWhat, S->failEvent, S->raceTid, S->raceSrc};
+  deferFailure(st, src, msg);
+  parked = true;
   self->st = Blocked;
   self->wait = WParked;
   for (;;) pickNext(false);
@@ -388,7 +429,7 @@ void pickNext(bool countSteps);
   va_end(ap);
   if (!Promises.empty()) {
     // The execution is only valid if the promised writes happen.
-    if (self && (st == StAssert || st == StRace || st == StHb || st == StDeadlock)) defer(st, src, msg);
+    if (self && (st == StAssert || st == StHb || st == StDeadlock)) defer(st, src, msg);
     if (st == StOk) {
       st = StRedundant;
       snprintf(msg, sizeof msg, "a promised value was never written");
@@ -418,6 +459,8 @@ void waitTurn(int id) {
   for (int v; (v = g_turn.load(std::memory_order_acquire)) != id;) futexWait(v);
 }
 
+uint64_t mix(uint64_t a, uint64_t b);
+
 uint32_t choose(uint32_t n, uint8_t kind) {
   if (n <= 1) return 0;
   uint32_t i = S->nchoices;
@@ -434,6 +477,7 @@ uint32_t choose(uint32_t n, uint8_t kind) {
   }
   S->choices[i] = {idx, n, kind};
   S->nchoices = i + 1;
+  choiceHash = mix(choiceHash, idx | (uint64_t)n << 32 | (uint64_t)kind << 60);
   return idx;
 }
 
@@ -510,8 +554,15 @@ uint64_t stateHash() {
       if (r.stale) th += mix(a, r.stale); // budgets left for stale reads
     h += mix(th);
   }
-  for (const Promise &p : Promises) h += mix(ident(p.ev), p.val ^ p.noSync);
-  if (deferred.st >= 0) h = mix(h, deferred.st);
+  auto wid = [](int w) { return w < 0 || W[w].ev < 0 ? (uint64_t)w : ident(W[w].ev); };
+  for (const Promise &p : Promises) {
+    uint64_t ph = mix(mix(ident(p.rd[0].ev), p.val), mix(wid(p.low) ^ p.rd.size() << 32 ^ (uint64_t)p.adj << 49, wid(p.high)));
+    for (auto [b, strict] : p.before)
+      for (const Promise &q : Promises)
+        if (q.id == b) ph += mix(ident(q.rd[0].ev), strict);
+    h += mix(ph);
+  }
+  for (const Deferred &d : deferred) h = mix(h, d.st | (uint64_t)d.failEvent << 8);
   for (Loc *L : LocById) {
     uint64_t m = L->addr;
     for (int w : L->mo) m = mix(m, W[w].ev >= 0 ? ident(W[w].ev) : mix(W[w].tid + 7, W[w].val));
@@ -540,14 +591,49 @@ void timeOut(Thread *t);
 
 // Picks the thread that performs the next operation and hands it the turn.
 // Called by the current thread before each visible operation.
+// Thread u, or a thread it spawns, may still write without happening after
+// thread tid's step at clock clk. A thread not spawned yet counts through the
+// threads that spawned that thread id in earlier executions.
+bool mayWrite(int u, int tid, uint32_t clk) {
+  auto after = [&](const Thread &x) { return x.vc.c[tid] >= clk; };
+  if (u >= nthreads) {
+    for (int s = 0; s < u; ++s)
+      if (S->spawners[u] >> s & 1 && mayWrite(s, tid, clk)) return true;
+    return false;
+  }
+  const Thread &x = *T[u];
+  return x.st != Finished && !after(x) && !(x.joining >= 0 && after(*T[x.joining])) &&
+         !(x.st == Blocked && (x.wait == WParked || (x.wait == WJoin && after(*T[x.waitTid]))));
+}
+
+bool mayDepend(int u, const Promise &p);
+
+// The current thread passes on what it may depend on.
+void markSpread() {
+  for (Promise &p : Promises) p.spread = p.spread || mayDepend(self->id, p);
+}
+
+// Discards the execution once no thread can still keep some promise: one
+// that may write and may depend on the first read, now or through what a
+// thread that depends on it passed on, or still may (running, or not joined).
+void checkKeepable() {
+  for (const Promise &p : Promises) {
+    bool live = p.spread, can = false;
+    for (int u = 0; u < nthreads && !live; ++u) live = (T[u]->st != Finished || !T[u]->joined) && mayDepend(u, p);
+    for (int u = 0; u < nthreads && live && !can; ++u) can = mayWrite(u, p.rd[0].tid, p.rd[0].clk);
+    if (!can) finish(StRedundant, nullptr, "a promised value can no longer be written");
+  }
+}
+
 void pickNext(bool countSteps) {
   Thread *t = self;
+  if (!Promises.empty()) checkKeepable();
   if (countSteps && ++S->steps > O.maxSteps)
     finish(StBound, nullptr, "execution exceeded %lu steps", (unsigned long)O.maxSteps);
   // The state is checked once per new event: without one it is the state
   // already recorded at the previous scheduling point of this execution.
   static uint32_t checkedAt = ~0u;
-  if (!S->random && S->nchoices >= S->prefixLen && S->nevents != checkedAt) {
+  if (!S->random && !S->certifying && S->nchoices >= S->prefixLen && S->nevents != checkedAt) {
     checkedAt = S->nevents;
     if (seenState()) finish(StRedundant, nullptr, "reached an already explored state");
   }
@@ -556,11 +642,13 @@ void pickNext(bool countSteps) {
   // A blocked thread with a deadline may time out: for free when no other
   // thread can run, otherwise at the cost of a preemption.
   int alts[kMaxThreads], n = 0, spin[kMaxThreads], ns = 0, tmo[kMaxThreads], nt = 0;
-  bool cur = t->st == Runnable && !t->spinning;
+  auto may = [](int i) { return !soloMask || soloMask >> i & 1; };
+  bool cur = t->st == Runnable && !t->spinning && may(t->id);
   if (cur) alts[n++] = t->id;
   bool canPreempt = !cur || O.bound < 0 || preemptions < O.bound;
   for (int i = 0; i < nthreads; ++i) {
     Thread &u = *T[i];
+    if (!may(i)) continue;
     if (u.st == Blocked && u.timed) { tmo[nt++] = i; continue; }
     if (u.st != Runnable) continue;
     if (!u.spinning) {
@@ -578,14 +666,20 @@ void pickNext(bool countSteps) {
     for (int k = 0; k < nt; ++k) alts[n++] = tmo[k];
   if (n == 0) {
     // Only spinning threads remain. Let them run again; report a livelock if
-    // pure spinners keep spinning with no other progress.
+    // pure spinners keep spinning with no other progress. With a thread
+    // parked at a failure, spinners only matter if they keep the promises:
+    // yield spinners get kSpinCap rounds.
     bool anySpin = false, pure = true;
     for (int i = 0; i < nthreads; ++i)
-      if (T[i]->st == Runnable && T[i]->spinning) {
+      if (T[i]->st == Runnable && T[i]->spinning && may(i)) {
         anySpin = true;
         pure &= T[i]->spinning == SpinPure;
         T[i]->spinning = SpinNone;
       }
+    if (anySpin && !pure && parked && ++idleRounds > kSpinCap) {
+      S->capped |= CapSpin;
+      stuck();
+    }
     if (!anySpin || (pure && ++idleRounds > kSpinLimit)) stuck();
     return pickNext(false);
   }
@@ -614,9 +708,21 @@ void pickNext(bool countSteps) {
 
 // Inlined into the entry points: the instrumented caller's frame starts above
 // the entry point's return address.
+[[noreturn]] void startSolo();
+
+// Records where the current thread's operation starts (see certified).
+void opStart() {
+  Thread &t = *self;
+  t.opChoice = S->nchoices;
+  t.opNev = t.nev;
+  t.opHash = choiceHash;
+  if (S->certifying && !soloMask && t.id == S->certReq.rtid && t.nev == S->certReq.nev) startSolo();
+}
+
 [[gnu::always_inline]] inline void sched() {
   if (self) self->frame = (char *)__builtin_frame_address(0) + 2 * sizeof(void *);
   pickNext(true);
+  if (self) opStart();
 }
 
 void block(WaitKind k, const void *obj, int tid) {
@@ -704,6 +810,12 @@ int logEv(EvKind k, int order, Loc *L, uintptr_t addr, uint64_t size, uint64_t v
   e.other = -1;
   e.src = src;
   if (src) self->lastSrc = src;
+  // Plain reads need no entry: one that saw another thread's write without
+  // happens-before is a race.
+  if (k == EvLoad || k == EvRmw || k == EvCasFail || k == EvLock || k == EvJoin || k == EvWait) self->inEv = id;
+  if (k == EvLock || k == EvWait)
+    for (uint32_t &c : self->dep.c) c = id;
+  if (k == EvWrite || k == EvUnlock || k == EvNotify) markSpread();
   evId.push_back({self->id, self->nev++});
   if (k <= EvFence) {
     Ops.push_back({id, self->id, order == SeqCst, k == EvFence, L, -1, -1, self->vc, {}});
@@ -776,30 +888,36 @@ bool access(uintptr_t a, uint64_t n, bool write, bool atomicKind, const char *sr
   Thread &t = *self;
   uint32_t ep = t.vc.c[t.id];
   bool shared = false;
-  auto race = [&](int u, const char *osrc, const char *what) {
+  int ev = -1;
+  // With promises open, the race counts once they are kept; the thread goes on.
+  auto race = [&](int u, uint32_t clk, int oev, const char *osrc, const char *what) {
     S->raceTid = u;
     S->raceSrc = osrc;
     snprintf(S->raceWhat, sizeof S->raceWhat, "%s", what);
-    S->failEvent = logEv(write ? EvWrite : EvRead, Relaxed, nullptr, a, n, 0, src);
-    finish(StRace, src, "data race on %s: T%d %s %s at %s conflicts with %s by T%d at %s; neither happens before the other",
-           symbolize(a).c_str(), t.id, atomicKind ? "atomic" : "plain", write ? "write" : "read",
-           shortSrc(src).c_str(), what, u, shortSrc(osrc).c_str());
+    if (ev < 0) ev = logEv(write ? EvWrite : EvRead, Relaxed, nullptr, a, n, 0, src);
+    S->failEvent = ev;
+    char msg[512];
+    snprintf(msg, sizeof msg, "data race on %s: T%d %s %s at %s conflicts with %s by T%d at %s; neither happens before the other",
+             symbolize(a).c_str(), t.id, atomicKind ? "atomic" : "plain", write ? "write" : "read",
+             shortSrc(src).c_str(), what, u, shortSrc(osrc).c_str());
+    if (Promises.empty()) finish(StRace, src, "%s", msg);
+    deferFailure(StRace, src, msg, clk, oev);
   };
   static const char *what[] = {"a plain read", "an atomic write", "an atomic read"};
   for (uintptr_t b = a; b < a + n; ++b) {
     Shadow &s = Sh[b];
     s.tmask |= 1u << t.id;
     if (s.tmask & ~(1u << t.id)) shared = true;
-    if (s.wtid >= 0 && s.wtid != t.id && t.vc.c[s.wtid] < s.wclk) race(s.wtid, s.wsrc, "a plain write");
+    if (s.wtid >= 0 && s.wtid != t.id && t.vc.c[s.wtid] < s.wclk) race(s.wtid, s.wclk, s.wev, s.wsrc, "a plain write");
     for (const Shadow::Acc &x : s.acc) {
       bool conflict = x.kind == AccRead ? write : x.kind == AccAtomicWrite ? !atomicKind : !atomicKind && write;
-      if (x.tid != t.id && conflict && x.clk > t.vc.c[x.tid]) race(x.tid, x.src, what[x.kind]);
+      if (x.tid != t.id && conflict && x.clk > t.vc.c[x.tid]) race(x.tid, x.clk, x.ev, x.src, what[x.kind]);
     }
-    if (write && !atomicKind) { s.wtid = t.id; s.wclk = ep; s.wsrc = src; continue; }
+    if (write && !atomicKind) { s.wtid = t.id; s.wclk = ep; s.wev = S->nevents; s.wsrc = src; continue; }
     uint8_t kind = !atomicKind ? AccRead : write ? AccAtomicWrite : AccAtomicRead;
     auto it = std::find_if(s.acc.begin(), s.acc.end(), [&](auto &x) { return x.tid == t.id && x.kind == kind; });
-    if (it == s.acc.end()) s.acc.push_back({(uint8_t)t.id, kind, ep, src});
-    else { it->clk = ep; it->src = src; }
+    if (it == s.acc.end()) s.acc.push_back({(uint8_t)t.id, kind, ep, (int32_t)S->nevents, src});
+    else { it->clk = ep; it->ev = S->nevents; it->src = src; }
   }
   return shared;
 }
@@ -948,6 +1066,7 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
   Event &e = S->events[ev];
   Ops.back().rw = w;
   e.rf = wr.ev;
+  t.dep.join(wr.dep);
   e.stale = w != L.mo.back();
   if (isAcq(order)) {
     t.vc.join(wr.msg);
@@ -972,20 +1091,30 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
 
 // ---------------------------------------------------------------- load buffering
 //
-// --model c++ drops RC11's requirement that sb and rf be acyclic. A relaxed
-// or acquire load may read a value from a promise: a write that has not
-// executed yet. Offered values are those written to the location in earlier
-// executions (S->futures); the search repeats while it finds new ones, so a
-// value is only read if some execution writes it. An execution counts only if
-// a later write provides each promised value. That write
-//  * is by a thread the load does not happen before: any access to the
-//    location that the load happens before, made while the promise is open,
-//    discards the execution (it would have to see the write);
-//  * is newer in modification order than what the load had to see;
-//  * releases nothing if the load must not synchronize with it (an acquire
-//    load, or an acquire fence after a relaxed load).
+// --model c++ drops RC11's requirement that sb and rf be acyclic. A load, RMW
+// or CAS may read a value from a promise: a write that has not executed yet.
+// An execution with promises counts if
+//  * a later write keeps each promise (fulfill);
+//  * the writing thread could have promised the value: running alone from
+//    the first read, it writes it (certified; no out-of-thin-air values);
+//  * once all are kept, the execution satisfies coherence, RMW atomicity
+//    (incoherent) and the seq_cst order (scCyclic). Failures found while
+//    promises are open are reported only then.
+// A keeping write that releases synchronizes with the readers that acquire
+// (lateSync).
+//
+// The rest prunes the search. Promises are for sb/rf cycles only: a later
+// write that does not depend on the read gives an execution the search
+// reaches by running it first (mayDepend). Offered values are those written
+// to the location in earlier executions (S->futures) by threads that had
+// read something; the search repeats while it finds new ones. Bounds on each
+// promised write's place in modification order (Promise::low, high, adj,
+// before) keep accesses that happen after a promised read from reading or
+// writing what coherence would reject at the end; without them, loops after
+// a promised read run on through stale values.
 
 void opDone();
+bool scRecheck; // a seq_cst read got its write: check the seq_cst order again
 
 FutureSet *findSet(FutureSet *tab, uint64_t a, uint32_t n, bool create) {
   for (size_t i = mix(a, n) % kMaxFutureSets, k = 0; k < kMaxFutureSets; ++k, i = (i + 1) % kMaxFutureSets) {
@@ -1000,90 +1129,369 @@ FutureSet *findSet(FutureSet *tab, uint64_t a, uint32_t n, bool create) {
   return nullptr;
 }
 
-bool hasValue(FutureSet *tab, uint64_t a, uint32_t n, uint64_t v) {
+// Mask of threads that wrote v, or 0.
+uint32_t writers(FutureSet *tab, uint64_t a, uint32_t n, uint64_t v) {
   FutureSet *f = findSet(tab, a, n, false);
-  return f && std::find(f->vals, f->vals + f->n, v) != f->vals + f->n;
+  for (uint32_t i = 0; f && i < f->n; ++i)
+    if (f->vals[i] == v) return f->tids[i];
+  return 0;
 }
 
-// Adds v; false if it was there or does not fit.
-bool addValue(FutureSet *tab, uint64_t a, uint32_t n, uint64_t v) {
-  if (hasValue(tab, a, n, v)) return false;
+// Adds v, written by the threads in mask; false if nothing was new or v does not fit.
+bool addValue(FutureSet *tab, uint64_t a, uint32_t n, uint64_t v, uint32_t mask) {
   FutureSet *f = findSet(tab, a, n, true);
-  if (!f || f->n == kMaxFutureVals) { S->capped |= CapFuture; return false; }
-  f->vals[f->n++] = v;
+  if (!f) { S->capped |= CapFuture; return false; }
+  uint32_t i = std::find(f->vals, f->vals + f->n, v) - f->vals;
+  if (i == f->n) {
+    if (f->n == kMaxFutureVals) { S->capped |= CapFuture; return false; }
+    f->vals[f->n] = v;
+    f->tids[f->n++] = 0;
+  }
+  if ((f->tids[i] | mask) == f->tids[i]) return false;
+  f->tids[i] |= mask;
   return true;
 }
 
-// Values written while promises are open count once they are kept.
-std::vector<std::pair<Loc *, uint64_t>> heldVals;
+// Values written and ADBG_REACHABLE hits while promises are open count once
+// they are kept.
+struct Held { Loc *L; uint64_t v; int tid; };
+std::vector<Held> heldVals;
+std::vector<std::pair<const char *, const char *>> heldReach; // (name, src)
 
-void noteValue(Loc &L, uint64_t v) {
-  if (!O.cxx || L.racy || L.size > 8) return;
-  if (!Promises.empty()) heldVals.push_back({&L, v});
-  else if (!hasValue(S->futures, L.addr, L.size, v)) addValue(S->newFutures, L.addr, L.size, v);
+void markReach(const char *name, const char *src, bool hit) {
+  for (int i = 0; i < S->nreach; ++i)
+    if (S->reach[i].name == name) { S->reach[i].hit |= hit; return; }
+  if (S->nreach < kMaxReach) S->reach[S->nreach++] = {name, src, hit};
 }
 
-// Values a load may read from promises: offered ones no candidate has.
-std::vector<uint64_t> futureVals(const Loc &L, int order, const std::vector<int> &c) {
-  std::vector<uint64_t> r;
-  if (!O.cxx || order == SeqCst || L.racy || L.size > 8) return r;
-  FutureSet *f = findSet(S->futures, L.addr, L.size, false);
-  for (uint32_t i = 0; f && i < f->n; ++i)
-    if (std::none_of(c.begin(), c.end(), [&](int w) { return W[w].val == f->vals[i]; })) r.push_back(f->vals[i]);
+// Thread tid wrote v to L.
+void noteValue(Loc &L, uint64_t v, int tid) {
+  if (!O.cxx || soloMask || L.racy || L.size > 8) return;
+  if (!Promises.empty()) heldVals.push_back({&L, v, tid});
+  else if (!(writers(S->futures, L.addr, L.size, v) >> tid & 1)) addValue(S->newFutures, L.addr, L.size, v, 1u << tid);
+}
+
+// Open promises on L whose first read happens before the current thread's next step.
+std::vector<int> promisesBefore(const Loc &L) {
+  std::vector<int> r;
+  for (size_t i = 0; i < Promises.size(); ++i)
+    if (Promises[i].L == &L && self->vc.c[Promises[i].rd[0].tid] >= Promises[i].rd[0].clk) r.push_back(i);
   return r;
 }
 
-void promiseRead(Loc &L, int order, uint64_t v, const char *src) {
-  Thread &t = *self;
-  int ev = logEv(EvLoad, order, &L, L.addr, L.size, v, src);
-  Promises.push_back({t.id, t.vc.c[t.id], &L, v, ev, (int)Ops.size() - 1, L.mo[lowBound(L, t)], isAcq(order)});
-  opDone();
+// An access after the promises H may read w: each promised write can precede w.
+bool readFits(const Loc &L, const std::vector<int> &H, int w) {
+  for (int i : H) {
+    const Promise &p = Promises[i];
+    if (pos(L, w) <= pos(L, p.low) || (p.adj && pos(L, w) < pos(L, p.high))) return false;
+  }
+  return true;
 }
 
-void checkPromises(const Loc &L) {
-  for (const Promise &p : Promises)
-    if (p.L == &L && self->vc.c[p.tid] >= p.clk)
-      finish(StRedundant, nullptr, "the location was accessed after a promised load, before the promised write");
+// A write after the promises H may go at index q of L.mo: after each promised write.
+bool writeFits(const Loc &L, const std::vector<int> &H, int q) {
+  for (int i : H)
+    if (q <= pos(L, Promises[i].adj ? Promises[i].high : Promises[i].low)) return false;
+  return true;
+}
+
+// The current access, after the promises H, reads or makes w: each promised write precedes w.
+void boundBy(const Loc &L, const std::vector<int> &H, int w) {
+  for (int i : H)
+    if (Promises[i].high < 0 || pos(L, w) < pos(L, Promises[i].high)) Promises[i].high = w;
+}
+
+// Promise reads count as stale reads: a thread reads at most O.staleRepeat
+// stale or promised values of a location in a row (see candidates).
+bool promiseBudget(const Loc &L) {
+  auto lr = self->lastRead.find(L.addr);
+  return lr == self->lastRead.end() || lr->second.stale < O.staleRepeat;
+}
+
+// Values a new promise may give: offered ones that no candidate or joinable
+// promise J has, written by a thread that may still write. An access after
+// the open promises H starts one only if fewer than --stale-repeat.
+std::vector<uint64_t> futureVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
+                                 const std::vector<int> &J) {
+  std::vector<uint64_t> r;
+  if (!O.cxx || soloMask || L.racy || L.size > 8) return r;
+  if (!promiseBudget(L) || (int)H.size() >= O.staleRepeat) {
+    if (findSet(S->futures, L.addr, L.size, false)) S->capped |= CapStale;
+    return r;
+  }
+  FutureSet *f = findSet(S->futures, L.addr, L.size, false);
+  for (uint32_t i = 0; f && i < f->n; ++i)
+    for (int u = 0; u < kMaxThreads; ++u)
+      if (f->tids[i] >> u & 1 && mayWrite(u, self->id, self->vc.c[self->id])) {
+        if (std::none_of(c.begin(), c.end(), [&](int w) { return W[w].val == f->vals[i]; }) &&
+            std::none_of(J.begin(), J.end(), [&](int k) { return Promises[k].val == f->vals[i]; }))
+          r.push_back(f->vals[i]);
+        break;
+      }
+  return r;
+}
+
+// Promise b's write precedes promise a's, through `before` edges.
+bool precedes(int b, const Promise &a) {
+  for (auto [x, strict] : a.before) {
+    if (x == b) return true;
+    for (const Promise &q : Promises)
+      if (q.id == x && precedes(b, q)) return true;
+  }
+  return false;
+}
+
+// The promises in H an access may read too: ones whose write can still
+// follow what the access must see and every other promise in H. An RMW
+// (rmw(k) for promise k) also needs it unread by RMWs.
+template <class F>
+std::vector<int> joinable(const Loc &L, const std::vector<int> &H, F rmw) {
+  std::vector<int> J;
+  for (int k : H) {
+    const Promise &p = Promises[k];
+    if ((rmw(k) && p.adj) || (p.high >= 0 && lowBound(L, *self) >= pos(L, p.high))) continue;
+    if (std::any_of(H.begin(), H.end(), [&](int j) { return j != k && precedes(p.id, Promises[j]); })) continue;
+    J.push_back(k);
+  }
+  if (!J.empty() && !promiseBudget(L)) { S->capped |= CapStale; J.clear(); }
+  return J;
+}
+
+// The current access (event ev, just logged, after the promises H) reads v
+// from promise k, or from a new one if k < 0. Returns the promise's index.
+int readPromise(Loc &L, const std::vector<int> &H, int k, uint64_t v, int order, int ev) {
+  Thread &t = *self;
+  int low = L.mo[lowBound(L, t)];
+  Reader r{t.id, t.vc.c[t.id], ev, (int)Ops.size() - 1, t.opChoice, t.opNev, t.opHash};
+  bool fresh = k < 0; // a new promise's write is newer than those of H; a joined one's may equal them
+  if (fresh) {
+    Promises.push_back({nextPromise++, &L, v, {r}, low});
+    k = Promises.size() - 1;
+  } else {
+    Promises[k].rd.push_back(r);
+    if (pos(L, low) > pos(L, Promises[k].low)) Promises[k].low = low;
+  }
+  for (int j : H)
+    if (j != k) Promises[k].before.push_back({Promises[j].id, fresh});
+  auto &lr = t.lastRead[L.addr];
+  lr = {v, S->events[ev].src, lr.stale + 1, -1, t.curStk, t.nwrites};
+  return k;
 }
 
 void promisesKept() {
-  for (auto &[L, v] : heldVals) noteValue(*L, v);
+  for (auto &[L, v, tid] : heldVals) noteValue(*L, v, tid);
   heldVals.clear();
-  if (deferred.st < 0) return;
-  S->failEvent = deferred.failEvent;
-  S->raceTid = deferred.raceTid;
-  S->raceSrc = deferred.raceSrc;
-  snprintf(S->raceWhat, sizeof S->raceWhat, "%s", deferred.raceWhat.c_str());
-  finish(deferred.st, deferred.src, "%s", deferred.msg.c_str());
+  for (auto &[name, src] : heldReach) markReach(name, src, true);
+  heldReach.clear();
+  if (deferred.empty()) return;
+  const Deferred &d = deferred[0];
+  S->failEvent = d.failEvent;
+  S->raceTid = d.raceTid;
+  S->raceSrc = d.raceSrc;
+  snprintf(S->raceWhat, sizeof S->raceWhat, "%s", d.raceWhat.c_str());
+  finish(d.st, d.src, "%s", d.msg.c_str());
 }
 
-// Write id provides the value of each open promise on L that it can.
-void fulfill(Loc &L, int id) {
-  const WriteRec &w = W[id];
-  for (size_t i = 0; i < Promises.size();) {
-    Promise &p = Promises[i];
-    if (p.L != &L || p.val != w.val || pos(L, id) <= pos(L, p.low) || (p.noSync && w.relEv >= 0)) { ++i; continue; }
-    S->events[p.ev].rf = w.ev;
-    Ops[p.op].rw = id;
-    L.reads.push_back({p.tid, p.clk, id});
-    if (w.relEv >= 0) { // for a later acquire fence
-      T[p.tid]->pendAcq.join(w.msg);
-      T[p.tid]->pendRelEv = w.relEv;
+// Thread u's next write may depend on p's first read through sb and rf,
+// including rf from kept promises, or on an open promised read, whose write
+// may depend on p. If not, running u first gives the same execution without
+// a promise.
+bool mayDepend(int u, const Promise &p) {
+  VC d = T[u]->dep;
+  d.c[u] = S->nevents;
+  std::vector<bool> used(Kept.size());
+  for (bool grew = true; grew;) {
+    grew = false;
+    for (size_t i = 0; i < Kept.size(); ++i)
+      if (!used[i] && d.c[Kept[i].tid] > (uint32_t)Kept[i].ev) { used[i] = grew = true; d.join(W[Kept[i].w].dep); }
+  }
+  for (const Promise &q : Promises)
+    for (const Reader &r : q.rd)
+      if (d.c[r.tid] > (uint32_t)r.ev && (&q != &p || &r != &p.rd[0])) return true;
+  return d.c[p.rd[0].tid] > (uint32_t)p.rd[0].ev;
+}
+
+// Promise p was kept by write id: bounds the promises ordered with it.
+void orderKept(Loc &L, const Promise &p, int id) {
+  for (Promise &q : Promises) {
+    if (q.L != &L) continue;
+    for (size_t e = 0; e < q.before.size(); ++e) {
+      auto [b, strict] = q.before[e];
+      if (b != p.id) continue;
+      if (pos(L, id) > pos(L, q.low)) q.low = id, q.lowEq = !strict;
+      else if (q.low == id) q.lowEq &= !strict;
+      q.before.erase(q.before.begin() + e--);
     }
-    Promises.erase(Promises.begin() + i);
-    if (Promises.empty()) promisesKept();
+    for (auto [b, strict] : p.before) {
+      if (b != q.id) continue;
+      if (q.adj) { // q's write stays right before its RMW
+        if (pos(L, id) < pos(L, q.high)) finish(StRedundant, nullptr, "promises on one location cannot be ordered");
+      } else if (q.high < 0 || pos(L, id) < pos(L, q.high)) q.high = id, q.highEq = !strict;
+      else if (q.high == id) q.highEq &= !strict;
+    }
+    if (q.high >= 0 && (pos(L, q.low) > pos(L, q.high) || (q.low == q.high && !(q.lowEq && q.highEq))))
+      finish(StRedundant, nullptr, "promises on one location cannot be ordered");
   }
 }
 
+// Thread tid acquired, at event `at` (a read or acquire fence), what a write
+// executed only now releases (msg, from event relEv). Patching the clocks of
+// what the thread did since is exact only if it passed nothing on since.
+// Its plain accesses since must not race with what now happens before
+// them: they would have seen it. Coherence is checked once all promises are
+// kept (see incoherent).
+bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
+  Thread &t = *T[tid];
+  for (uint32_t e = at + 1; e < S->nevents; ++e) {
+    const Event &E = S->events[e];
+    if (E.tid != tid) continue;
+    bool rel = (E.kind == EvStore || E.kind == EvRmw || E.kind == EvFence) && isRel(E.order);
+    if (rel || E.kind == EvUnlock || E.kind == EvSpawn || E.kind == EvNotify || E.kind == EvWait || (E.kind == EvEnd && t.joined))
+      return false;
+  }
+  for (const Deferred &d : deferred)
+    if (d.st == StRace && d.raceTid == tid && d.raceEv > at && msg.c[d.tid] >= d.clk) return false;
+  if (!apply) return true;
+  t.vc.join(msg);
+  size_t first = std::lower_bound(Ops.begin(), Ops.end(), at, [](const AOp &o, int ev) { return o.ev < ev; }) - Ops.begin();
+  for (size_t i = first; i < Ops.size(); ++i)
+    if (Ops[i].tid == tid) {
+      if (Ops[i].ev != at) Ops[i].pre.join(msg);
+      Ops[i].post.join(msg);
+    }
+  // Races of the thread's later accesses with what now happens before them are gone.
+  std::erase_if(deferred, [&](const Deferred &d) {
+    return d.st == StRace && d.tid == tid && d.failEvent > at && msg.c[d.raceTid] >= d.raceClk;
+  });
+  S->events[at].sync = relEv;
+  scRecheck = true;
+  return true;
+}
+
+// No out-of-thin-air values (as in the promising semantics): the thread that
+// writes p's value could have promised it at p's first read, so running
+// alone from there (with the threads it spawns) it writes the value. A thread
+// spawned after that read counts through its ancestor that existed. The
+// parent finds out by replaying to the read (see certify) and caches it.
+bool certified(const Promise &p, int k) {
+  const Reader &r = p.rd[0];
+  while (k && T[k]->spawnEv > r.ev) k = S->events[T[k]->spawnEv].tid;
+  if (k == r.tid) return false;
+  uint64_t key = mix(mix(r.h, r.tid | (uint64_t)r.nev << 8 | (uint64_t)k << 40), mix(mix(p.L->addr, p.L->size), p.val)) | 1;
+  for (uint32_t i = key % kMaxCerts, n = 0; n < kMaxCerts && S->certs[i].key; ++n, i = (i + 1) % kMaxCerts)
+    if (S->certs[i].key == key) return S->certs[i].res == 2;
+  S->certReq = {key, r.nch, r.nev, r.tid, k, p.L->addr, p.val, (uint32_t)p.L->size};
+  finish(StCert, nullptr, "a promise needs certification");
+}
+
+// Certifying, at the promise's first read: the reading thread stops, and
+// only the writing thread and the threads it spawns run, without promises.
+[[noreturn]] void startSolo() {
+  Promises.clear();
+  heldVals.clear();
+  heldReach.clear();
+  deferred.clear();
+  soloMask = 1 << S->certReq.ktid;
+  self->st = Blocked;
+  self->wait = WParked;
+  for (;;) pickNext(false);
+}
+
+// Write id provides the value of the open promises on L it fits; keeping
+// each is a choice, as a later write may provide it instead.
+void fulfill(Loc &L, int id) {
+  const WriteRec &w = W[id];
+  int q = pos(L, id);
+  // If w releases: the readers of p that acquire it now, as (thread, event
+  // of the read or a later acquire fence), and the relaxed ones that get it
+  // for a later fence. An RMW reading p passes it on to its readers, and so
+  // on along the RMWs that read them (release sequence).
+  std::vector<std::pair<int, int>> acq, rlx;
+  std::vector<int> chain;
+  auto readers = [&](const Promise &p) {
+    acq.clear(), rlx.clear(), chain.clear();
+    auto reader = [&](int tid, int ev) {
+      for (uint32_t e = ev; e < S->nevents; ++e) {
+        const Event &E = S->events[e];
+        if (E.tid == tid && isAcq(E.order) && (e == (uint32_t)ev || E.kind == EvFence)) { acq.push_back({tid, (int)e}); return; }
+      }
+      rlx.push_back({tid, ev});
+    };
+    for (const Reader &r : p.rd) reader(r.tid, r.ev);
+    if (p.adj) chain.push_back(p.high);
+    for (size_t k = 0; k < chain.size(); ++k)
+      for (const AOp &o : Ops)
+        if (o.L == &L && o.rw == chain[k]) {
+          reader(o.tid, o.ev);
+          if (o.ww >= 0) chain.push_back(o.ww);
+        }
+    std::sort(acq.begin(), acq.end()); // the first event per thread covers the rest
+    acq.erase(std::unique(acq.begin(), acq.end(), [](auto &a, auto &b) { return a.first == b.first; }), acq.end());
+  };
+  auto syncs = [&](bool apply) {
+    for (auto [tid, ev] : acq)
+      if (!lateSync(tid, ev, w.msg, w.relEv, apply)) return false;
+    return true;
+  };
+  for (Promise &p : Promises) p.tried = false;
+  for (size_t i = 0; i < Promises.size();) {
+    Promise &p = Promises[i];
+    if (p.tried) { ++i; continue; }
+    p.tried = true;
+    bool fits = p.L == &L && p.val == w.val && (q > pos(L, p.low) || (p.lowEq && id == p.low)) &&
+                (p.high < 0 || (p.adj ? q + 1 == pos(L, p.high) : q < pos(L, p.high) || (p.highEq && id == p.high))) &&
+                mayDepend(w.tid, p);
+    if (fits && w.relEv >= 0) {
+      readers(p);
+      fits = syncs(false);
+    }
+    if (!fits || !certified(p, w.tid) || choose(2, ChMo)) { ++i; continue; }
+    if (p.adj) W[id].rmwTaken = true;
+    if (w.relEv >= 0) {
+      syncs(true);
+      for (int c : chain) {
+        W[c].msg.join(w.msg);
+        if (W[c].relEv < 0) W[c].relEv = w.relEv;
+      }
+      for (auto [tid, ev] : rlx) { // for a later acquire fence
+        T[tid]->pendAcq.join(w.msg);
+        T[tid]->pendRelEv = w.relEv;
+      }
+    }
+    for (const Reader &r : p.rd) {
+      T[r.tid]->inEv = S->nevents; // the value arrives now
+      S->events[r.ev].rf = w.ev;
+      Ops[r.op].rw = id;
+      Kept.push_back({r.tid, r.ev, id});
+      scRecheck |= Ops[r.op].sc;
+      L.reads.push_back({r.tid, r.clk, id});
+    }
+    Promise kept = std::move(p);
+    Promises.erase(Promises.begin() + i);
+    orderKept(L, kept, id);
+    i = 0; // promises tried before may now fit
+    allKept = Promises.empty();
+  }
+  for (Promise &p : Promises) p.lowEq = p.highEq = false;
+}
+
 // Adds a write to L's modification order; returns the write id.
-// atEnd: place it last in modification order.
-int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = false) {
+// atEnd: place it last in modification order. rp: the promise an RMW reads.
+int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = false, int rp = -1) {
   Thread &t = *self;
+  const CertReq &q = S->certReq;
+  if (soloMask && L.addr == q.addr && L.size == (int)q.size && mask(v, L.size) == q.val) {
+    S->certOk = true;
+    finish(StOk, nullptr, "certified");
+  }
+  auto H = promisesBefore(L);
   WriteRec w;
   w.tid = t.id;
   w.clk = t.vc.c[t.id];
   w.val = mask(v, L.size);
   w.ev = ev;
+  w.dep = t.dep;
+  w.dep.c[t.id] = ev + 1;
   if (isRel(order)) { w.msg = t.vc; w.relEv = ev; }
   else if (t.hasFenceRel) { w.msg = t.fenceRel; w.relEv = t.fenceRelEv; }
   if (rmwOf >= 0) {
@@ -1101,14 +1509,18 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = f
   int n = L.mo.size(), p = rmwOf >= 0 ? pos(L, rmwOf) + 1 : n;
   if (rmwOf < 0 && !atEnd) {
     std::vector<int> ps;
-    int lo = lowBound(L, t);
-    for (int q = n; q > lo; --q)
-      if (q == n || !W[L.mo[q - 1]].rmwTaken) ps.push_back(q);
+    int lo = lowBound(L, t), hi = rp >= 0 && Promises[rp].high >= 0 ? pos(L, Promises[rp].high) : n;
+    for (int q = hi; q > lo; --q)
+      if ((q == n || !W[L.mo[q - 1]].rmwTaken) && writeFits(L, H, q)) ps.push_back(q);
+    if (ps.empty()) finish(StRedundant, nullptr, "no place in modification order fits the promises");
     p = ps[choose(ps.size(), ChMo)];
   }
   L.mo.insert(L.mo.begin() + p, id);
   Ops.back().ww = id;
-  noteValue(L, W[id].val);
+  boundBy(L, H, id);
+  if (rp >= 0) Promises[rp].adj = true;
+  if (t.inEv >= 0) noteValue(L, W[id].val, t.id); // a promise needs a writer that may depend on its read
+  markSpread();
   if (!Promises.empty()) fulfill(L, id);
   if (p == n) {
     fromVal((void *)L.addr, W[id].val, L.size);
@@ -1219,14 +1631,53 @@ bool scCyclic() {
   return false;
 }
 
-// Ends the current operation; discards the execution if no seq_cst order fits.
+// C++20 [intro.races] coherence (write-write, write-read, read-write and
+// read-read) and RMW atomicity over the atomic operations so far. With keys
+// as in scCyclic (a write at mo position p: 2p, a read of it: 2p+1), an
+// operation A that happens before B must have its last key at most B's
+// first key; reads of one write share a key.
+bool incoherent() {
+  for (Loc *L : AllLocs) {
+    std::unordered_map<int, int> mpos;
+    for (size_t i = 0; i < L->mo.size(); ++i) mpos[L->mo[i]] = i;
+    std::vector<int> ops[kMaxThreads], last[kMaxThreads]; // per thread: ops, prefix max of last keys
+    for (int i : L->ops) {
+      const AOp &o = Ops[i];
+      if (o.rw < 0 && o.ww < 0) continue;
+      if (o.rw >= 0 && o.ww >= 0 && mpos[o.ww] != mpos[o.rw] + 1) return true;
+      int k = o.ww >= 0 ? 2 * mpos[o.ww] : 2 * mpos[o.rw] + 1;
+      ops[o.tid].push_back(i);
+      last[o.tid].push_back(last[o.tid].empty() ? k : std::max(k, last[o.tid].back()));
+    }
+    for (int t = 0; t < nthreads; ++t)
+      for (int b : ops[t]) {
+        const AOp &o = Ops[b];
+        int first = o.rw >= 0 ? 2 * mpos[o.rw] + 1 : 2 * mpos[o.ww];
+        for (int u = 0; u < nthreads; ++u) {
+          auto it = std::partition_point(ops[u].begin(), ops[u].end(), [&](int a) { return a != b && hbOp(Ops[a], o); });
+          if (it != ops[u].begin() && last[u][it - ops[u].begin() - 1] > first) return true;
+        }
+      }
+  }
+  return false;
+}
+
+// Ends the current operation; discards the execution if no seq_cst order
+// fits. Once the open promises are kept, checks the whole execution and
+// reports what was held back.
 void opDone() {
   AOp &o = Ops.back();
   o.post = self->vc;
   anySc |= o.sc;
   anyScFence |= o.sc && o.fence;
-  if (anySc && (o.sc || anyScFence) && scCyclic())
+  if (anySc && (o.sc || anyScFence || scRecheck || allKept) && scCyclic())
     finish(StRedundant, nullptr, "no seq_cst total order is consistent with this execution");
+  scRecheck = false;
+  if (allKept) {
+    allKept = false;
+    if (incoherent()) finish(StRedundant, nullptr, "the promised writes break coherence");
+    promisesKept();
+  }
 }
 
 // Plain writes to bytes of a modelled location become non-atomic writes in its history.
@@ -1556,12 +2007,71 @@ double now() {
 bool mergeFutures() {
   bool grew = false;
   for (const FutureSet &f : S->newFutures)
-    for (uint32_t i = 0; f.addr && i < f.n; ++i) grew |= addValue(S->futures, f.addr, f.size, f.vals[i]);
+    for (uint32_t i = 0; f.addr && i < f.n; ++i) grew |= addValue(S->futures, f.addr, f.size, f.vals[i], f.tids[i]);
   memset(S->newFutures, 0, sizeof S->newFutures);
   return grew;
 }
 
 constexpr int kMaxRounds = 8;
+constexpr int kCertRuns = 64; // executions one certification may try
+
+// Runs one execution with the current choice prefix.
+void runOne(const Test &t, int outFd) {
+  S->nchoices = 0;
+  S->status = StError;
+  S->msg[0] = 0;
+  S->failSrc = nullptr;
+  S->failEvent = -1;
+  S->raceTid = -1;
+  S->raceSrc = nullptr;
+  S->nevents = S->nlocs = 0;
+  S->steps = 0;
+  S->certOk = false;
+  ftruncate(outFd, 0);
+  fflush(stdout);
+  pid_t pid = fork();
+  if (pid == 0) runChild(t, outFd);
+  int ws = 0;
+  waitpid(pid, &ws, 0);
+  if (S->status == StError && S->msg[0] == 0)
+    snprintf(S->msg, sizeof S->msg, "execution ended unexpectedly (%s)",
+             WIFSIGNALED(ws) ? strsignal(WTERMSIG(ws)) : "exit without finishing the test");
+}
+
+// Decides the certification an execution stopped for after `stopped`
+// choices (see certified): replays the choices before the promise's first
+// read, then searches the writing thread's own choices.
+void certify(const Test &t, int outFd, uint32_t stopped) {
+  const CertReq q = S->certReq;
+  std::vector<Choice> saved(S->choices + q.n0, S->choices + stopped);
+  uint8_t capped = S->capped;
+  bool boundHit = S->boundHit, nondet = S->nondeterministic;
+  uint64_t hbChecks = S->hbChecks;
+  bool ok = false;
+  S->certifying = true;
+  S->random = false;
+  S->prefixLen = q.n0;
+  for (int runs = 0;; ++runs) {
+    if (runs == kCertRuns) { capped |= CapCert; break; }
+    runOne(t, outFd);
+    if ((ok = S->certOk)) break;
+    int i = (int)S->nchoices - 1;
+    while (i >= (int)q.n0 && S->choices[i].idx + 1 >= S->choices[i].count) --i;
+    if (i < (int)q.n0) break;
+    S->choices[i].idx++;
+    S->prefixLen = i + 1;
+  }
+  S->certifying = false;
+  S->capped = capped;
+  S->boundHit = boundHit;
+  S->nondeterministic = nondet;
+  S->hbChecks = hbChecks;
+  std::copy(saved.begin(), saved.end(), S->choices + q.n0);
+  for (uint32_t i = q.key % kMaxCerts, n = 0;; ++n, i = (i + 1) % kMaxCerts) {
+    if (n == kMaxCerts) { memset(S->certs, 0, sizeof S->certs); n = 0; }
+    if (!S->certs[i].key) { S->certs[i] = {q.key, (uint8_t)(ok ? 2 : 1)}; break; }
+  }
+}
 
 struct Search {
   uint64_t execs = 0, pruned = 0, redundant = 0;
@@ -1578,27 +2088,17 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
   r.rounds = 0;
   r.complete = false;
   for (;;) {
-    S->nchoices = 0;
-    S->status = StError;
-    S->msg[0] = 0;
-    S->failSrc = nullptr;
-    S->failEvent = -1;
-    S->raceTid = -1;
-    S->raceSrc = nullptr;
-    S->nevents = S->nlocs = 0;
-    S->steps = 0;
     S->random = O.randomRuns > 0;
     S->seed = O.seed * 1000003 + r.execs;
-    ftruncate(outFd, 0);
-    fflush(stdout);
-    pid_t pid = fork();
-    if (pid == 0) runChild(t, outFd);
-    int ws = 0;
-    waitpid(pid, &ws, 0);
-    if (S->status == StError && S->msg[0] == 0)
-      snprintf(S->msg, sizeof S->msg, "execution ended unexpectedly (%s)",
-               WIFSIGNALED(ws) ? strsignal(WTERMSIG(ws)) : "exit without finishing the test");
+    runOne(t, outFd);
+    if (S->status == StCert) { // certify, then run the same choices again
+      uint32_t stopped = S->nchoices;
+      certify(t, outFd, stopped);
+      S->prefixLen = stopped;
+      continue;
+    }
     if (S->status == StRedundant) ++r.redundant; // explored before, or no valid seq_cst order
+
     else ++r.execs;
     if (S->status == StBound) ++r.pruned;
     else if (S->status != StOk && S->status != StRedundant) { r.failed = true; return; }
@@ -1630,6 +2130,8 @@ bool explore(const Test &t, int outFd) {
   S->capped = 0;
   memset(S->futures, 0, sizeof S->futures);
   memset(S->newFutures, 0, sizeof S->newFutures);
+  memset(S->spawners, 0, sizeof S->spawners);
+  memset(S->certs, 0, sizeof S->certs);
   // With --time, search with bound 0, 1, 2, ... until the budget is spent.
   double deadline = O.timeSec > 0 ? now() + O.timeSec : 0;
   if (deadline) O.bound = 0;
@@ -1682,6 +2184,7 @@ bool explore(const Test &t, int outFd) {
   add(S->capped & CapSpin, std::to_string(kSpinCap) + " continued spin loop iterations");
   add(S->capped & CapFuture, std::to_string(kMaxFutureVals) + " values per location and " + std::to_string(kMaxRounds) +
                                  " rounds for later writes (--model c++)");
+  add(S->capped & CapCert, std::to_string(kCertRuns) + " executions per certification (--model c++)");
   std::string how = S->random ? "random sample"
                     : exhaustive ? "exhaustive"
                     : complete && !lim.empty() ? "exhaustive up to " + lim
@@ -1717,10 +2220,10 @@ void __adbg_assert_fail(const char *msg, const char *src) {
 }
 
 void __adbg_reachable(const char *name, int hit, const char *src) {
-  if (!S) return;
-  for (int i = 0; i < S->nreach; ++i)
-    if (S->reach[i].name == name) { S->reach[i].hit |= hit; return; }
-  if (S->nreach < kMaxReach) S->reach[S->nreach++] = {name, src, hit != 0};
+  if (!S || S->certifying) return;
+  // An execution with open promises counts only once they are kept.
+  if (hit && !Promises.empty()) heldReach.push_back({name, src});
+  markReach(name, src, hit && Promises.empty());
 }
 
 void __adbg_racy(int enter) {
@@ -1733,17 +2236,27 @@ void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
   hbPre(src);
   if (mixedLoad((uintptr_t)p, n, order, out, src)) return hbPost(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
-  checkPromises(L);
   access((uintptr_t)p, n, false, true, src);
+  auto H = promisesBefore(L);
   auto c = candidates(L, src, [](int) { return true; });
-  auto fut = futureVals(L, order, c);
-  uint32_t k = choose(c.size() + fut.size(), ChRead);
+  std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
+  auto J = joinable(L, H, [](int) { return false; });
+  auto fut = futureVals(L, H, c, J);
+  uint32_t m = c.size() + fut.size() + J.size();
+  if (!m) finish(StRedundant, nullptr, "no write fits the promises");
+  uint32_t k = choose(m, ChRead);
   if (k >= c.size()) {
-    promiseRead(L, order, fut[k - c.size()], src);
-    fromVal(out, fut[k - c.size()], n);
+    bool fresh = k < c.size() + fut.size();
+    int j = fresh ? -1 : J[k - c.size() - fut.size()];
+    uint64_t v = fresh ? fut[k - c.size()] : Promises[j].val;
+    int ev = logEv(EvLoad, order, &L, (uintptr_t)p, n, v, src);
+    readPromise(L, H, j, v, order, ev);
+    opDone();
+    fromVal(out, v, n);
     return hbPost(src);
   }
   int w = c[k];
+  boundBy(L, H, w);
   int ev = logEv(EvLoad, order, &L, (uintptr_t)p, n, W[w].val, src);
   applyRead(L, w, order, ev, src);
   opDone();
@@ -1756,7 +2269,6 @@ void __adbg_store(void *p, uint64_t n, int order, void *in, const char *src) {
   sched();
   hbPre(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
-  checkPromises(L);
   access((uintptr_t)p, n, true, true, src);
   uint64_t v = toVal(in, n);
   int ev = logEv(EvStore, order, &L, (uintptr_t)p, n, v, src);
@@ -1807,17 +2319,29 @@ void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, con
   sched();
   hbPre(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
-  checkPromises(L);
   access((uintptr_t)p, n, true, true, src);
   // An RMW reads any write no other RMW has read, and is placed after it.
+  auto H = promisesBefore(L);
   auto c = candidates(L, src, [](int w) { return !W[w].rmwTaken; });
-  int r = c[choose(c.size(), ChRead)];
-  old = W[r].val;
+  std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
+  auto J = joinable(L, H, [](int) { return true; });
+  auto fut = futureVals(L, H, c, J);
+  uint32_t m = c.size() + fut.size() + J.size();
+  if (!m) finish(StRedundant, nullptr, "no write fits the promises");
+  uint32_t k = choose(m, ChRead);
+  bool fresh = k < c.size() + fut.size();
+  int j = k < c.size() || fresh ? -1 : J[k - c.size() - fut.size()];
+  old = k < c.size() ? W[c[k]].val : fresh ? fut[k - c.size()] : Promises[j].val;
   uint64_t nv = mask(rmwApply(op, old, v, n), n);
   int ev = logEv(EvRmw, order, &L, (uintptr_t)p, n, nv, src);
   S->events[ev].old = old;
-  applyRead(L, r, order, ev, src);
-  insertWrite(L, nv, order, ev, r);
+  if (k < c.size()) {
+    boundBy(L, H, c[k]);
+    applyRead(L, c[k], order, ev, src);
+    insertWrite(L, nv, order, ev, c[k]);
+  } else {
+    insertWrite(L, nv, order, ev, -1, false, readPromise(L, H, j, old, order, ev));
+  }
   opDone();
   fromVal(out, old, n);
   hbPost(src);
@@ -1834,11 +2358,12 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   sched();
   hbPre(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
-  checkPromises(L);
   // A matching write no other RMW has read: success, or for a weak CAS a
   // spurious failure (bounded per site). Any other write: failure.
   std::vector<std::pair<int, bool>> opts; // (write, success)
+  auto H = promisesBefore(L);
   auto c = candidates(L, src, [](int) { return true; });
+  std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
   auto &sp = self->spurious[src];
   bool repeat = sp.n && sp.stk == self->curStk && sp.nw == self->nwrites; // retry with nothing changed
   for (int w : c) {
@@ -1847,7 +2372,35 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
     if (!match || (weak && sp.n < O.spurious)) opts.push_back({w, false});
     else if (weak && !repeat) S->capped |= CapSpurious;
   }
-  auto [w, ok] = opts[choose(opts.size(), ChRead)];
+  // Promised values: (value, promise to join or -1 for a new one, success).
+  // A write the CAS reads with another outcome does not stand in for one.
+  std::vector<std::tuple<uint64_t, int, bool>> pv;
+  auto J = joinable(L, H, [&](int k) { return Promises[k].val == e; });
+  auto same = c;
+  std::erase_if(same, [&](int w) { return W[w].val == e && W[w].rmwTaken; });
+  auto addPv = [&](uint64_t v, int j) {
+    if (v == e) pv.push_back({v, j, true});
+    if (v != e || (weak && sp.n < O.spurious)) pv.push_back({v, j, false});
+  };
+  for (uint64_t v : futureVals(L, H, same, J)) addPv(v, -1);
+  for (int j : J) addPv(Promises[j].val, j);
+  if (opts.empty() && pv.empty()) finish(StRedundant, nullptr, "no write fits the promises");
+  uint32_t k = choose(opts.size() + pv.size(), ChRead);
+  if (k >= opts.size()) {
+    auto [v, j, ok] = pv[k - opts.size()];
+    sp = {ok || v != e ? 0 : sp.n + 1, self->curStk, self->nwrites};
+    access((uintptr_t)p, n, ok, true, src);
+    int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : v, src);
+    S->events[ev].old = v;
+    int pi = readPromise(L, H, j, v, ok ? succ : fail, ev);
+    if (ok) insertWrite(L, d, succ, ev, -1, false, pi);
+    opDone();
+    fromVal(out, v, n);
+    hbPost(src);
+    return ok;
+  }
+  auto [w, ok] = opts[k];
+  boundBy(L, H, w);
   sp = {ok || W[w].val != e ? 0 : sp.n + 1, self->curStk, self->nwrites};
   access((uintptr_t)p, n, ok, true, src);
   int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : W[w].val, src);
@@ -1872,7 +2425,6 @@ void __adbg_fence(int order, const char *src) {
     t.vc.join(t.pendAcq);
     S->events[ev].sync = t.pendRelEv;
     t.pendRelEv = -1;
-    for (Promise &p : Promises) p.noSync |= p.tid == t.id;
   }
   if (isRel(order)) {
     t.fenceRel = t.vc;
@@ -1939,11 +2491,16 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
   n->id = nthreads;
   n->vc = self->vc;
   n->vc.c[n->id] = 1;
+  n->inEv = self->inEv;
+  n->dep = self->dep;
   n->fn = fn;
   n->arg = arg;
   n->spawnEv = logEv(EvSpawn, Release, nullptr, 0, 0, 0, self->lastSrc);
+  n->dep.c[self->id] = n->spawnEv + 1;
   S->events[n->spawnEv].other = n->id;
   T[nthreads++] = n;
+  S->spawners[n->id] |= 1u << self->id;
+  if (soloMask >> self->id & 1) soloMask |= 1 << n->id;
   self->vc.c[self->id]++;
   int r = real_create(&n->handle, attr, trampoline, n);
   *th = n->handle;
@@ -1953,9 +2510,14 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
 int pthread_join(pthread_t th, void **ret) {
   Thread *t = active() ? byHandle(th) : nullptr;
   if (!t) return real_join(th, ret);
+  self->joining = t->id;
   sched();
+  self->joining = -1;
   while (t->st != Finished) block(WJoin, nullptr, t->id);
   self->vc.join(t->vc);
+  self->dep.join(t->dep);
+  self->dep.c[t->id] = t->endEv + 1;
+  t->joined = true;
   int ev = logEv(EvJoin, Acquire, nullptr, 0, 0, 0, self->lastSrc);
   S->events[ev].sync = t->endEv;
   S->events[ev].other = t->id;
