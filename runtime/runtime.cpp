@@ -2256,9 +2256,8 @@ void runOne(const Test &t, int outFd) {
   S->ignoredDrop = false;
   ftruncate(outFd, 0);
   fflush(stdout);
-  // Children that signalled done and may still be exiting. Not on the heap:
-  // children inherit the explorer's heap layout, and object addresses are
-  // part of the state hash.
+  // Children that signalled done and may still be exiting. Not on the heap
+  // (see certify).
   static pid_t exiting[64];
   static int nexiting;
   if (doneFd[0] < 0 && pipe2(doneFd, O_NONBLOCK) != 0) doneFd[0] = doneFd[1] = -1;
@@ -2287,7 +2286,10 @@ void runOne(const Test &t, int outFd) {
 // read, then searches the writing thread's own choices.
 void certify(const Test &t, int outFd, uint32_t stopped) {
   const CertReq q = S->certReq;
-  std::vector<Choice> saved(S->choices + q.n0, S->choices + stopped);
+  // Not on the heap: children inherit the explorer's heap layout, and
+  // addresses identify locations across executions.
+  static Choice saved[kMaxChoices];
+  std::copy(S->choices + q.n0, S->choices + stopped, saved);
   uint8_t capped = S->capped;
   bool boundHit = S->boundHit, nondet = S->nondeterministic;
   uint64_t hbChecks = S->hbChecks;
@@ -2310,7 +2312,7 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
   S->boundHit = boundHit;
   S->nondeterministic = nondet;
   S->hbChecks = hbChecks;
-  std::copy(saved.begin(), saved.end(), S->choices + q.n0);
+  std::copy(saved, saved + (stopped - q.n0), S->choices + q.n0);
   for (uint32_t i = q.key % kMaxCerts, n = 0;; ++n, i = (i + 1) % kMaxCerts) {
     if (n == kMaxCerts) { memset(S->certs, 0, sizeof S->certs); n = 0; }
     if (!S->certs[i].key) { S->certs[i] = {q.key, (uint8_t)(ok ? 2 : 1)}; break; }
