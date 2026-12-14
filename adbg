@@ -9,7 +9,7 @@
 The core commands print text and can write JSON (--json). Graphical views are
 produced separately from that JSON by ui/render.py.
 """
-import argparse, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile
+import argparse, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent
 BUILD = ROOT / "build"
@@ -53,9 +53,25 @@ def compile_test(files, args, out_dir):
         if pathlib.Path(f).suffix not in SOURCE:
             print(f"adbg: warning: {pathlib.Path(f).name} is not compiled by adbg, so it is uninstrumented: "
                   "its atomics and memory accesses are invisible to the checker", file=sys.stderr)
-    h = hashlib.sha1(repr((flags, [str(f) for f in files])).encode())
+    # The binary is reused while the sources, the headers they include and the tool are unchanged.
+    h = hashlib.sha1(repr((CXX, CC, flags, [str(f) for f in files])).encode())
+    srcs = [f for f in files if pathlib.Path(f).suffix in SOURCE]
+    r = subprocess.run([CXX, *flags, "-M", *srcs], capture_output=True, text=True) if srcs else None
+    deps = r.stdout if r and r.returncode == 0 else ""
+    for d in sorted(set(deps.replace("\\\n", " ").split()) - {"\\"}) + [str(PLUGIN), str(RUNTIME)] + list(map(str, files)):
+        if not d.endswith(":") and os.path.exists(d):
+            st = os.stat(d)
+            h.update(f"{d}\0{st.st_mtime_ns}\0{st.st_size}\0".encode())
     for f in files: h.update(pathlib.Path(f).read_bytes())
     exe = out_dir / f"test-{h.hexdigest()[:12]}"
+    if exe.exists() and deps:
+        os.utime(exe)
+        return exe
+    for old in out_dir.glob("test-*"):  # binaries unused for two days
+        try:
+            if old.stat().st_mtime < time.time() - 2 * 86400: old.unlink()
+        except FileNotFoundError:
+            pass
     tmp = out_dir / f"{exe.name}.{os.getpid()}"
     objs = []
     for f in files:
@@ -82,6 +98,16 @@ def resolve_spec(spec, files):
     return f"{files[0]}:{spec}" if spec.isdigit() else spec
 
 
+def ignore_specs(args):
+    """--ignore specs, then those of --ignore-file (one per line, # starts a comment)."""
+    specs = list(getattr(args, "ignore", None) or [])
+    if getattr(args, "ignore_file", None):
+        for line in pathlib.Path(args.ignore_file).read_text().splitlines():
+            line = line.split("#")[0].strip()
+            if line: specs.append(line)
+    return specs
+
+
 def runtime_args(args):
     a = ["--model", args.model, "--bound", str(args.bound), "--max-execs", str(args.max_execs), "--max-steps", str(args.max_steps),
          "--stale-repeat", str(args.stale_repeat), "--spurious", str(args.spurious), "--granule", str(args.granule),
@@ -91,6 +117,7 @@ def runtime_args(args):
     if args.random: a += ["--random", str(args.random), "--seed", str(args.seed)]
     if args.json: a += ["--json", args.json]
     if args.quiet: a.append("--quiet")
+    for spec in ignore_specs(args): a += ["--ignore", spec]
     return a
 
 
@@ -254,12 +281,19 @@ def add_common(p):
 def add_run(p):
     add_common(p)
     p.add_argument("--test", help="run only this test")
-    p.add_argument("--model", choices=["rc11", "c++"], default="rc11",
-                   help="memory model: rc11, or c++ which also allows load buffering")
+    p.add_argument("--ignore", action="append", metavar="SPEC",
+                   help="skip executions with a matching failure: KIND[:PLACE] (KIND a failure such as "
+                        "data_race or deadlock, or *; PLACE a file or file:line), or libstdc++-notify")
+    p.add_argument("--ignore-file", metavar="FILE", help="read --ignore specs from FILE, one per line")
+    p.add_argument("--model", choices=["rc11", "c++", "mca", "x86", "aarch64", "arm64", "riscv", "power", "armv7"],
+                   default="rc11",
+                   help="memory model: rc11; c++, which also allows load buffering; mca: c++ where every "
+                        "write reaches all other threads at once; or hardware: x86, aarch64/arm64, riscv "
+                        "(= mca), power, armv7 (= c++)")
     p.add_argument("--bound", type=int, default=2, help="preemption bound (-1 = unbounded)")
     p.add_argument("--random", type=int, default=0, help="sample N random executions")
     p.add_argument("--seed", type=int, default=1)
-    p.add_argument("--max-execs", type=int, default=1000000)
+    p.add_argument("--max-execs", type=int, default=1000000, help="stop after N runs, discarded ones included")
     p.add_argument("--max-steps", type=int, default=20000)
     p.add_argument("--time", type=int, default=0,
                    help="raise the preemption bound from 0 until SEC seconds are spent (overrides --bound)")

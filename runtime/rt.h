@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace adbg {
 
@@ -10,6 +11,7 @@ constexpr uint32_t kMaxChoices = 1 << 16;
 constexpr uint32_t kMaxEvents = 1 << 16;
 constexpr uint32_t kMaxLocs = 4096;
 constexpr int kMaxReach = 64;
+constexpr int kMaxIgnore = 32;
 
 enum Order : uint8_t { Relaxed = 0, Consume = 1, Acquire = 2, Release = 3, AcqRel = 4, SeqCst = 5 };
 inline bool isAcq(int o) { return o == Acquire || o == Consume || o == AcqRel || o == SeqCst; }
@@ -118,10 +120,14 @@ struct Shared {
   CertReq certReq;
   bool certifying, certOk;              // this execution runs certReq; it succeeded
   CertEntry certs[kMaxCerts];
+  uint64_t ignored[kMaxIgnore];         // executions each --ignore spec matched
+  uint32_t ignoredNow;                  // specs matched in this execution
+  bool ignoredDrop;                     // this execution was dropped by --ignore
 };
 
 struct Options {
-  bool cxx = false;          // --model c++: loads may read later writes (load buffering)
+  bool cxx = false;          // --model c++ or mca: loads may read later writes (load buffering)
+  bool mca = false;          // --model mca: writes reach all other threads at once
   int bound = 2;             // preemption bound for the schedule search, -1 = unbounded
   uint64_t maxExecs = 1000000;
   uint64_t maxSteps = 20000; // operations per execution
@@ -136,7 +142,9 @@ struct Options {
   std::string json;          // write JSON report here
   std::string coverage;      // write source lines of executed atomic operations here
   std::string test;          // only run this test
+  std::string model = "rc11"; // --model as given
   bool quiet = false;
+  std::vector<std::string> ignore; // --ignore specs
 };
 
 // runtime.cpp

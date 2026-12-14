@@ -12,7 +12,9 @@ report, so pass `--test` to choose one.
 | field | meaning |
 |---|---|
 | `test`, `result` (`pass`/`fail`/`incomplete`), `status`, `message` | outcome. `incomplete` means every execution was cut off (status `bound`), so nothing was checked. `status` is one of `ok assertion data_race deadlock livelock happens_before signal hang bound error` |
-| `model` | `rc11` or `c++` (`--model`) |
+| `model` | `--model` as given: `rc11`, `c++`, `mca` or a hardware name (`x86`, `aarch64`, `arm64`, `riscv`, `power`, `armv7`) |
+| `base_model` | the model it means: `rc11`, `c++` or `mca` |
+| `ignored[]` | `{spec, executions}` per `--ignore` spec: how many executions it matched |
 | `executions`, `pruned`, `complete`, `exhaustive`, `preemption_bound` | search statistics. `complete` is true when the search finished; `exhaustive` when, in addition, no preemption bound, stale-read, spurious-failure, spin or later-write-value cap and no `--max-steps` cut off any execution |
 | `hb_query` | `{a, b, checks}` when `--hb` was given |
 | `fail_src`, `fail_event` | where the failure happened (src object, event id, or -1) |

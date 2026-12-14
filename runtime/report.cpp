@@ -167,7 +167,11 @@ void writeJson(const Shared &S, const Options &O, const char *test, uint64_t exe
   fprintf(f, "{\"tool\":\"atomicdbg\",\"kind\":\"check\",\"version\":1,\n");
   fprintf(f, "\"test\":%s,\"result\":\"%s\",\"status\":\"%s\",\"message\":%s,\n", jsonStr(test).c_str(),
           S.status == StOk ? "pass" : S.status == StBound ? "incomplete" : "fail", statusName(S.status), jsonStr(S.msg).c_str());
-  fprintf(f, "\"model\":\"%s\",", O.cxx ? "c++" : "rc11");
+  fprintf(f, "\"model\":\"%s\",\"base_model\":\"%s\",", O.model.c_str(), O.mca ? "mca" : O.cxx ? "c++" : "rc11");
+  fprintf(f, "\"ignored\":[");
+  for (size_t k = 0; k < O.ignore.size(); ++k)
+    fprintf(f, "%s{\"spec\":%s,\"executions\":%lu}", k ? "," : "", jsonStr(O.ignore[k]).c_str(), (unsigned long)S.ignored[k]);
+  fprintf(f, "],");
   fprintf(f, "\"executions\":%lu,\"pruned\":%lu,\"complete\":%s,\"exhaustive\":%s,\"preemption_bound\":%d,\n",
           (unsigned long)execs, (unsigned long)pruned, complete ? "true" : "false",
           complete && !S.boundHit ? "true" : "false", O.bound);

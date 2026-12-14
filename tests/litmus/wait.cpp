@@ -5,7 +5,8 @@
 // value; the notifier writes the value and then loads the count. Unless the
 // notifier's write is seq_cst, C++ lets both reads see the old values (store
 // buffering), so the wakeup is lost. x86-TSO allows this for a plain release
-// store; an RMW, or ARM and POWER, forbid it in hardware.
+// store; an RMW, or ARM and POWER, forbid it in hardware. The report names
+// these, and --ignore libstdc++-notify skips them.
 #include <atomic>
 #include <barrier>
 #include <latch>
@@ -14,8 +15,7 @@
 #include "atomicdbg.h"
 using namespace std;
 
-// expect wait_notify_handoff: deadlock
-ADBG_TEST(wait_notify_handoff) {
+void handoff() {
   atomic<int> flag{0};
   int data = 0;
   thread t([&] { flag.wait(0, memory_order_acquire); ADBG_ASSERT(data == 42, "data"); });
@@ -24,6 +24,10 @@ ADBG_TEST(wait_notify_handoff) {
   flag.notify_one();
   t.join();
 }
+// expect wait_notify_handoff: deadlock
+ADBG_TEST(wait_notify_handoff) { handoff(); }
+// args wait_notify_handoff_ignored: --ignore libstdc++-notify
+ADBG_TEST(wait_notify_handoff_ignored) { handoff(); }
 
 // A seq_cst store and the kernel's barrier in futex wait forbid the lost wakeup.
 ADBG_TEST(wait_notify_handoff_sc) {
@@ -38,18 +42,22 @@ ADBG_TEST(wait_notify_handoff_sc) {
 
 // The waiter checks `ready` but waits on `seq`, which the notifier never
 // changes: if the notify comes between the check and the wait, it is lost.
-// expect wait_lost_wakeup: deadlock
-ADBG_TEST(wait_lost_wakeup) {
+void lostWakeup() {
   atomic<int> ready{0}, seq{0};
   thread t([&] { while (!ready.load()) seq.wait(0); });
   ready.store(1);
   seq.notify_one();
   t.join();
 }
+// expect wait_lost_wakeup: deadlock
+ADBG_TEST(wait_lost_wakeup) { lostWakeup(); }
+// The test's own bug is still found.
+// expect wait_lost_wakeup_ignore: deadlock
+// args wait_lost_wakeup_ignore: --ignore libstdc++-notify
+ADBG_TEST(wait_lost_wakeup_ignore) { lostWakeup(); }
 
 // count_down is a release fetch_sub.
-// expect latch_count_down: deadlock
-ADBG_TEST(latch_count_down) {
+void latchCountDown() {
   latch done(2);
   int a = 0, b = 0;
   thread t1([&] { a = 1; done.count_down(); });
@@ -58,6 +66,10 @@ ADBG_TEST(latch_count_down) {
   ADBG_ASSERT(a == 1 && b == 1, "latch released early");
   t1.join(); t2.join();
 }
+// expect latch_count_down: deadlock
+ADBG_TEST(latch_count_down) { latchCountDown(); }
+// args latch_count_down_ignored: --ignore libstdc++-notify
+ADBG_TEST(latch_count_down_ignored) { latchCountDown(); }
 
 // release always calls futex wake.
 ADBG_TEST(semaphore_handoff) {
@@ -69,7 +81,8 @@ ADBG_TEST(semaphore_handoff) {
   t.join();
 }
 
-// expect barrier_phases: deadlock
+// The phase is one byte, so libstdc++ waits on a proxy, and notify adds to
+// it with a seq_cst RMW before loading the waiter count: no lost wakeup.
 ADBG_TEST(barrier_phases) {
   barrier sync(2);
   int a = 0, b = 0;
@@ -79,3 +92,4 @@ ADBG_TEST(barrier_phases) {
   ADBG_ASSERT(a == 1, "a");
   t.join();
 }
+

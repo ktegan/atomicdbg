@@ -67,10 +67,19 @@ ordering almost always show up at that size.
 tests/run.py                                                               # litmus, examples, reorder
 ```
 
+`adbg check` reuses a compiled test binary while the sources, the headers
+they include and the tool are unchanged. `tests/run.py` runs the tests in
+parallel, longest first by the times of the previous run.
+
 `check` options:
-- `--model rc11|c++`: the memory model, default `rc11`. `c++` follows the
-  C++ standard, which also allows load buffering: a load may read a write
-  that runs later in the same thread interleaving (see Load buffering below).
+- `--model M`: the memory model, default `rc11`. `c++` follows the C++
+  standard, which also allows load buffering: a load may read a write that
+  runs later in the same thread interleaving (see Load buffering below).
+  `mca` is `c++` limited to what can happen after any reordering the memory
+  orders allow the compiler, on hardware that shows each write to all other
+  threads at once (see Multi-copy atomic below). Hardware names: `x86`,
+  `aarch64` (or `arm64`) and `riscv` mean `mca`; `power` and `armv7` mean
+  `c++`.
 - `--bound N`: preemption bound, default 2; -1 means unbounded.
 - `--time SEC`: iterative deepening. Searches with preemption bound 0, 1,
   2, ... until the search is exhaustive or the time runs out. Overrides
@@ -86,6 +95,16 @@ tests/run.py                                                               # lit
   before it. Each of A and B is written as `file:line`, or just `line`.
   B matches by line and by trailing path components (`b.h` matches
   `dir/b.h`, not `ab.h`).
+- `--ignore SPEC`: do not report failures that match SPEC. A matching data
+  race is passed over and the thread goes on; another matching failure
+  drops the execution and the search goes on. The result line counts the
+  executions each spec matched. SPEC is `KIND[:PLACE]`: KIND is a
+  failure as printed (`assertion`, `data_race`, `deadlock`, `livelock`, ...)
+  or `*`; PLACE is a file or `file:line` where the failing operation, the
+  other access of a data race, or a stuck thread is. `libstdc++-notify`
+  skips the libstdc++ lost wakeup described under Limitations.
+  `--ignore-file FILE` reads specs from FILE, one per line (`#` starts a
+  comment).
 - `-I`, `-D`, `--std`, `--opt`, `--cxxflags ...`: passed to the compiler.
   Inputs that are not C or C++ sources (objects, libraries) are linked
   uninstrumented, with a warning.
@@ -210,6 +229,23 @@ programming language memory models?":
     operation, the C++20 constraints on S (strongly happens-before,
     coherence, fences) are checked for a cycle, and an execution that no S
     explains is dropped.
+  - **Multi-copy atomic** (`--model mca`): the compiler may move an operation as far as
+    memory orders allow: not before an earlier acquire, not after a later
+    release, not past a seq_cst operation if it is one, and not past an
+    operation on the same location; reads may pass an acquire fence, and
+    writes a release fence, only the other way. The hardware then shows
+    each write to all other threads at once, and any reordering it does
+    within a thread (on x86, a store passing a later load) is one the
+    compiler may make too. So an execution counts
+    only if one order of all operations fits these constraints,
+    happens-before, reads-from between threads (a thread may read its own
+    write early), modification order, and from-reads (a read comes before
+    the writes after the one it read). The runtime checks this after each
+    read of an older write, write placed before a newer one, or kept
+    promise. This forbids, for example, readers that disagree on the order
+    of two writes (IRIW) when they load with acquire. x86, AArch64 and
+    RISC-V show each write to all other threads at once; POWER and 32-bit
+    Arm do not, and `--model c++` covers them.
   - **Blocking:** pthread mutexes (also recursive and timed), rwlocks,
     spinlocks, `pthread_once`, function-local statics, condition variables,
     `sem_t`, and futex calls (`std::atomic::wait/notify`, `std::latch`,
@@ -230,7 +266,8 @@ programming language memory models?":
     spin reads while the other threads stall (with `--bound -1`, at most 8
     times in a row).
   - **Search:** every scheduling and read-value choice is a branch in a
-    depth-first search. Each execution runs in a forked child process.
+    depth-first search. Each execution runs in a forked child process
+    (about 1 ms each); `--max-execs` counts discarded executions too.
   - **Pruning:** interleavings that reach an execution graph already
     explored, with at least as many preemptions left, are skipped.
   - **Mixed sizes:** a load that overlaps atomic locations of other sizes
@@ -259,6 +296,9 @@ programming language memory models?":
   lists those that did. A pass means "no bug within these bounds". Each
   pruned branch still costs a fork, so the search grows quickly with the
   number of concurrent threads.
+- **`--model mca`:** the compiler is assumed to move operations only as
+  their memory orders allow. A compiler that reasoned about the whole
+  program could in principle do more, up to all that `c++` allows.
 - **Load buffering:** with the default `--model rc11`, loads only read
   writes that have already executed, so the load-buffering outcome
   (`r1 = r2 = 1` in LB) is never produced, although the C++ standard allows
@@ -290,14 +330,22 @@ programming language memory models?":
 - **Futexes:** only futex calls made through `syscall()` (as libstdc++
   does) are intercepted; inline `syscall` instructions are not. Wait and
   wake each act as a seq_cst fence, like the kernel's full barriers, and
-  wait reads the futex word as a relaxed load.
+  wait reads the futex word as a relaxed load. As in the kernel, a wait
+  reads the word and blocks in one step, and a wait after a wake reads at
+  least the newest write to the word the wake saw. Wake does not
+  synchronize with wait.
 - **libstdc++ wait/notify:** notify skips the futex wake when its seq_cst
   load of the waiter count reads 0. Unless the notifying thread's write was
   seq_cst, C++ allows that load to be stale while the waiter still reads the
-  old value (store buffering), so `std::atomic::wait` with a release store,
-  `std::latch` and `std::barrier` report deadlocks. These are lost wakeups
-  in libstdc++ under the C++ model; x86 allows the release-store case, and
-  ARM and POWER forbid all of them.
+  old value (store buffering), so `std::atomic::wait` with a release store
+  and `std::latch` report deadlocks. These are lost wakeups in libstdc++
+  itself, also with `--model mca`, as the compiler may move the load before
+  the write; the report says so. In hardware, x86 allows the release-store
+  case, and ARM and POWER forbid both. (`std::barrier` waits on a one-byte
+  proxy, whose notify makes a seq_cst RMW first, so it is not affected.) GCC 15 and the
+  March 2026 GCC 16 snapshot have the bug; GCC's development branch adds a
+  seq_cst fence before the load. `--ignore libstdc++-notify` skips these
+  executions.
 - **Threads:** at most 32 threads, created with `std::thread` or
   `pthread_create`.
 - **Optimization level:** tests are built at `-O0` by default, so the
