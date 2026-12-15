@@ -52,6 +52,13 @@ ADBG_TEST(message_passing) {
   Plain accesses inside the scope are modelled as relaxed atomics of
   `--granule` bytes, so torn and stale copies are explored instead of being
   reported as data races.
+- `ADBG_OBSERVE(name, value)` records part of the outcome, such as a
+  register of a litmus test read after the threads are joined. A passing
+  run lists every distinct outcome, so a test can be compared with another
+  tool's set of allowed outcomes.
+
+Tests may also be written in C with `<stdatomic.h>` and pthreads
+(`examples/seqlock_cases.c`); `ADBG_TEST` then registers with a constructor.
 
 Keep tests small: 2–3 threads and a few operations each. Bugs in memory
 ordering almost always show up at that size.
@@ -63,6 +70,7 @@ ordering almost always show up at that size.
 ./adbg check examples/fastqueue_test.cpp --test fastqueue_fixed --hb fastqueue.h:27 fastqueue.h:57
 ./adbg reorder examples/fastqueue_test.cpp --func write --query 27,35
 ./adbg weaken examples/spsc_test.cpp --target examples/spsc_ring.h
+./adbg explain examples/seqlock_cases.c --test no_fences
 ./adbg check tests/litmus/mp.cpp --json out.json && ui/render.py out.json   # -> out.html
 tests/run.py                                                               # litmus, examples, reorder
 ```
@@ -78,8 +86,8 @@ parallel, longest first by the times of the previous run.
   `mca` is `c++` limited to what can happen after any reordering the memory
   orders allow the compiler, on hardware that shows each write to all other
   threads at once (see Multi-copy atomic below). Hardware names: `x86`,
-  `aarch64` (or `arm64`) and `riscv` mean `mca`; `power` and `armv7` mean
-  `c++`.
+  `aarch64` (or `arm64`) and `riscv` mean `mca` with that architecture's
+  RMW instructions; `power` and `armv7` mean `c++`.
 - `--bound N`: preemption bound, default 2; -1 means unbounded.
 - `--time SEC`: iterative deepening. Searches with preemption bound 0, 1,
   2, ... until the search is exhaustive or the time runs out. Overrides
@@ -105,6 +113,10 @@ parallel, longest first by the times of the previous run.
   skips the libstdc++ lost wakeup described under Limitations.
   `--ignore-file FILE` reads specs from FILE, one per line (`#` starts a
   comment).
+- `--graphs FILE`: append every explored execution as one JSON line, with
+  every plain access, for an independent check (`validate/check.py`).
+  Logging plain accesses gives the search fewer states to merge, so it may
+  run more executions; the behaviours found are the same.
 - `-I`, `-D`, `--std`, `--opt`, `--cxxflags ...`: passed to the compiler.
   Inputs that are not C or C++ sources (objects, libraries) are linked
   uninstrumented, with a warning.
@@ -119,6 +131,13 @@ Each test prints one line:
 - `FAIL`: a bug, with the execution that shows it.
 
 Exit status is 0 if every test passes and 1 otherwise.
+
+`explain` runs a test (taking the `check` options) or reads a report from
+`check --json` and explains the failing execution by the standard's rules:
+what synchronizes with what, which reads see an older value and why no
+happens-before forbids it, which accesses race. It then lists the changes
+that make the execution impossible: one memory order made stronger or one
+fence added, or else two such changes in different threads.
 
 `weaken` accepts a result only when the search is exhaustive (within the
 preemption bound); a search cut off by `--max-execs` or `--max-steps`
@@ -161,6 +180,29 @@ programming language memory models?":
 - reader: the copy, `atomic_thread_fence(acquire)`, then a relaxed load
 
 `fastqueue_fixed` passes.
+
+## Validation
+
+`validate/` checks atomicdbg against independent references; see
+`validate/README.md` for how to run each check and for the latest results.
+- herd7 (herdtools7) on about 4,700 litmus tests: every two-to-four-thread
+  cycle of the classic shapes over every combination of memory orders and
+  fences (generated with diyone7), plus herdtools7's own C tests. Allowed
+  outcome sets must be equal.
+- `validate/axioms.py`, a checker written from the standard's text with no
+  code shared with the runtime, checks every explored execution
+  (`--graphs`): coherence, atomicity, the seq_cst order S, data races.
+- GenMC on programs with loops (`validate/cases.py`).
+- Hardware models: each test compiled with the standard mappings, and as
+  clang -O2 actually compiles it, run on herd7's x86, AArch64 and RISC-V
+  models; every outcome they allow must be one `--model x86|aarch64|riscv`
+  allows (`herd_diff.py --arch`, `compiled.py`).
+- Hardware: litmus7 runs the tests natively; every outcome the machine
+  shows must be one atomicdbg allows (`validate/hw_run.py`).
+
+`docs/seqlock.md` applies all of these to ten seqlock variants: which are
+correct in C++, which only happen to work on x86, and which fail on AArch64
+or RISC-V as compiled.
 
 ## How it works
 
@@ -240,7 +282,14 @@ programming language memory models?":
     only if one order of all operations fits these constraints,
     happens-before, reads-from between threads (a thread may read its own
     write early), modification order, and from-reads (a read comes before
-    the writes after the one it read). The runtime checks this after each
+    the writes after the one it read). An RMW is one point in that order
+    when the hardware runs it as one instruction (x86 locked instructions,
+    RISC-V AMOs), but a read and a separate later write when it may run as
+    a load-exclusive/store-exclusive pair (every RMW for `aarch64` and
+    `mca`, since compilers emit LDAXR/STLXR loops without LSE atomics;
+    compare-exchange for `riscv`): acquire then orders what follows the
+    read, release what precedes the write, and later stores may become
+    visible before the write. The runtime checks this after each
     read of an older write, write placed before a newer one, or kept
     promise. This forbids, for example, readers that disagree on the order
     of two writes (IRIW) when they load with acquire. x86, AArch64 and

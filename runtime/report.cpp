@@ -21,8 +21,8 @@ const char *orderName(int o) {
 
 const char *kindName(int k) {
   static const char *n[] = {"load", "store", "rmw", "cas_fail", "fence", "read", "write", "spawn",
-                            "start", "end", "join", "lock", "unlock", "wait", "notify", "assert"};
-  return k < 16 ? n[k] : "?";
+                            "start", "end", "join", "lock", "unlock", "wait", "notify", "assert", "free"};
+  return k < 17 ? n[k] : "?";
 }
 
 struct Src { std::string file; int line = 0, col = 0; };
@@ -107,6 +107,7 @@ std::string eventText(const Shared &S, const Event &e) {
   case EvWait: snprintf(b, sizeof b, "wait  %s", loc.c_str()); break;
   case EvNotify: snprintf(b, sizeof b, "notify %s (%lu waiting)", loc.c_str(), v); break;
   case EvAssert: snprintf(b, sizeof b, "ASSERTION FAILED"); break;
+  case EvFree: snprintf(b, sizeof b, "free  %s (%lu bytes)", loc.c_str(), (unsigned long)e.size); break;
   default: snprintf(b, sizeof b, "?");
   }
   std::string r = b;
@@ -153,8 +154,39 @@ void printReport(const Shared &S, const Options &O, const char *test, uint64_t e
   if (!output.empty()) printf("\n  Program output in this execution:\n%s\n", output.c_str());
 }
 
+std::string graphJson(const Shared &S) {
+  std::string r;
+  char buf[512];
+  auto src = [&](const char *p) {
+    Src s = parseSrc(p);
+    if (!p) return std::string("null");
+    return "{\"file\":" + jsonStr(s.file) + ",\"line\":" + std::to_string(s.line) + ",\"col\":" +
+           std::to_string(s.col) + ",\"text\":" + jsonStr(sourceLine(s)) + "}";
+  };
+  r += "\"locations\":[";
+  for (uint32_t i = 0; i < S.nlocs; ++i) {
+    snprintf(buf, sizeof buf, "%s{\"id\":%u,\"name\":%s,\"addr\":%lu,\"size\":%u,\"racy\":%s}", i ? "," : "", i,
+             jsonStr(S.locs[i].name).c_str(), (unsigned long)S.locs[i].addr, S.locs[i].size,
+             S.locs[i].racy ? "true" : "false");
+    r += buf;
+  }
+  r += "],\n\"events\":[\n";
+  for (uint32_t i = 0; i < S.nevents; ++i) {
+    const Event &e = S.events[i];
+    snprintf(buf, sizeof buf,
+             "%s{\"id\":%u,\"tid\":%d,\"kind\":\"%s\",\"order\":\"%s\",\"loc\":%d,\"addr\":%lu,\"size\":%lu,"
+             "\"value\":%lu,\"old\":%lu,\"rf\":%d,\"stale\":%s,\"racy\":%s,\"pair\":%s,\"sync\":%d,\"mo_next\":%d,\"other\":%d,",
+             i ? ",\n" : "", i, e.tid, kindName(e.kind), orderName(e.order), e.loc, (unsigned long)e.addr,
+             (unsigned long)e.size, (unsigned long)e.value, (unsigned long)e.old, e.rf, e.stale ? "true" : "false",
+             e.racy ? "true" : "false", e.pair ? "true" : "false", e.sync, e.moNext, e.other);
+    r += buf;
+    r += "\"label\":" + jsonStr(eventText(S, e)) + ",\"src\":" + src(e.src) + "}";
+  }
+  return r + "\n]";
+}
+
 void writeJson(const Shared &S, const Options &O, const char *test, uint64_t execs, uint64_t pruned, bool complete,
-               const std::string &output) {
+               const std::string &output, const std::vector<std::string> *limits, const std::string *how) {
   if (O.json.empty()) return;
   FILE *f = fopen(O.json.c_str(), "w");
   if (!f) { perror(O.json.c_str()); return; }
@@ -175,32 +207,30 @@ void writeJson(const Shared &S, const Options &O, const char *test, uint64_t exe
   fprintf(f, "\"executions\":%lu,\"pruned\":%lu,\"complete\":%s,\"exhaustive\":%s,\"preemption_bound\":%d,\n",
           (unsigned long)execs, (unsigned long)pruned, complete ? "true" : "false",
           complete && !S.boundHit ? "true" : "false", O.bound);
+  if (limits) {
+    fprintf(f, "\"limits\":[");
+    for (size_t k = 0; k < limits->size(); ++k) fprintf(f, "%s%s", k ? "," : "", jsonStr((*limits)[k]).c_str());
+    fprintf(f, "],\"how\":%s,\n", jsonStr(*how).c_str());
+  }
   if (!O.hbA.empty())
     fprintf(f, "\"hb_query\":{\"a\":%s,\"b\":%s,\"checks\":%lu},\n", jsonStr(O.hbA).c_str(), jsonStr(O.hbB).c_str(),
             (unsigned long)S.hbChecks);
   fprintf(f, "\"fail_src\":%s,\"fail_event\":%d,\n", src(S.failSrc).c_str(), S.status == StOk ? -1 : S.failEvent);
+  fprintf(f, "\"outcomes\":[");
+  for (uint32_t i = 0; i < S.noutcomes; ++i) {
+    const Outcome &o = S.outcomes[i];
+    fprintf(f, "%s{", i ? "," : "");
+    for (uint32_t k = 0; k < o.n; ++k) fprintf(f, "%s%s:%lld", k ? "," : "", jsonStr(o.names[k]).c_str(), (long long)o.vals[k]);
+    fprintf(f, "}");
+  }
+  fprintf(f, "],\"outcomes_complete\":%s,\n", S.outcomesFull ? "false" : "true");
   if (S.status == StRace)
     fprintf(f, "\"race\":{\"tid\":%d,\"what\":%s,\"src\":%s},\n", S.raceTid, jsonStr(S.raceWhat).c_str(),
             src(S.raceSrc).c_str());
 
-  fprintf(f, "\"locations\":[");
-  for (uint32_t i = 0; i < S.nlocs; ++i)
-    fprintf(f, "%s{\"id\":%u,\"name\":%s,\"addr\":%lu,\"size\":%u,\"racy\":%s}", i ? "," : "", i,
-            jsonStr(S.locs[i].name).c_str(), (unsigned long)S.locs[i].addr, S.locs[i].size,
-            S.locs[i].racy ? "true" : "false");
-  fprintf(f, "],\n\"events\":[\n");
-  for (uint32_t i = 0; i < S.nevents; ++i) {
-    const Event &e = S.events[i];
-    fprintf(f,
-            "%s{\"id\":%u,\"tid\":%d,\"kind\":\"%s\",\"order\":\"%s\",\"loc\":%d,\"addr\":%lu,\"size\":%lu,"
-            "\"value\":%lu,\"old\":%lu,\"rf\":%d,\"stale\":%s,\"racy\":%s,\"sync\":%d,\"mo_next\":%d,\"other\":%d,"
-            "\"label\":%s,\"src\":%s}",
-            i ? ",\n" : "", i, e.tid, kindName(e.kind), orderName(e.order), e.loc, (unsigned long)e.addr,
-            (unsigned long)e.size, (unsigned long)e.value, (unsigned long)e.old, e.rf, e.stale ? "true" : "false",
-            e.racy ? "true" : "false", e.sync, e.moNext, e.other, jsonStr(eventText(S, e)).c_str(), src(e.src).c_str());
-  }
+  fprintf(f, "%s,\n", graphJson(S).c_str());
   // Edges: po (program order), rf (reads-from), sw (synchronizes-with), mo (modification order).
-  fprintf(f, "\n],\n\"edges\":[\n");
+  fprintf(f, "\"edges\":[\n");
   bool first = true;
   auto edge = [&](int a, int b, const char *t) {
     fprintf(f, "%s{\"from\":%d,\"to\":%d,\"type\":\"%s\"}", first ? "" : ",\n", a, b, t);

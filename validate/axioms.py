@@ -1,0 +1,378 @@
+"""Checks an atomicdbg execution graph against the C++20 memory model,
+independently of the runtime: happens-before, release sequences and
+synchronizes-with are derived here from the events, reads-from and
+modification order.
+
+The axioms are those of RC11 (Lahav et al., "Repairing Sequential
+Consistency in C/C++11", PLDI 2017), which C++20 adopted for seq_cst (P0668),
+with the C++20 release sequence (P0982). --model rc11 adds RC11's ban on
+po|rf cycles; --model mca adds the single global order of multi-copy-atomic
+hardware described in README.md.
+
+Synchronization of library primitives (mutexes, condition variables, futex
+wait) is taken from the trace's `sync` field; spawn and join are derived.
+Futex wait and wake count as seq_cst fences, as in the runtime.
+"""
+
+READS = {"load", "rmw", "cas_fail"}
+WRITES = {"store", "rmw"}
+PLAIN = {"read", "write"}
+ACQ = {"acquire", "consume", "acq_rel", "seq_cst"}
+REL = {"release", "acq_rel", "seq_cst"}
+
+CITE = {
+    "hb": "[intro.races]: happens-before is a strict order (irreflexive and transitive)",
+    "coherence": "[intro.races] coherence (write-write, read-read, read-write, write-read): "
+                 "hb must not contradict modification order and reads-from",
+    "atomicity": "[atomics.order]: a read-modify-write reads the last value before its write in modification order",
+    "sc": "[atomics.order]: a single total order S of seq_cst operations consistent with "
+          "strongly-happens-before and coherence-ordered-before",
+    "porf": "RC11 (atomicdbg --model rc11): no cycle of program order and reads-from",
+    "race": "[intro.races]: a data race between non-atomic accesses not ordered by happens-before is undefined behaviour",
+    "value": "a read returns the value of the write it reads from",
+    "mca": "--model mca: one order of all operations fits program order as memory orders constrain it, "
+           "reads-from between threads, modification order and from-reads",
+    "mo": "modification order is a total order of the writes to each location",
+}
+
+
+def renumber_freed(ev):
+    """Events with locations renumbered so that storage reused after a free
+    is a new location: a deallocation happens before the next allocation of
+    the same storage ([new.delete.dataraces]), so accesses before the free
+    and after it never race. Events are in execution order."""
+    frees = [(e["id"], e["addr"], e["addr"] + e["size"]) for e in ev if e["kind"] == "free"]
+    ids, out = {}, []
+    for e in ev:
+        gen = sum(1 for i, a, b in frees if i < e["id"] and a < e["addr"] + max(e["size"], 1) and e["addr"] < b)
+        if e["loc"] >= 0 and e["kind"] != "free":
+            e = dict(e, loc=ids.setdefault((e["loc"], gen), len(ids)))
+        out.append(dict(e, gen=gen))
+    return out
+
+
+def bits(it):
+    r = 0
+    for i in it: r |= 1 << i
+    return r
+
+
+def members(b):
+    while b:
+        low = b & -b
+        yield low.bit_length() - 1
+        b ^= low
+
+
+def closure(succ):
+    """Transitive closure of rows of bitsets; None if cyclic."""
+    n = len(succ)
+    indeg = [0] * n
+    for i in range(n):
+        for j in members(succ[i]): indeg[j] += 1
+    order, stack = [], [i for i in range(n) if not indeg[i]]
+    while stack:
+        i = stack.pop()
+        order.append(i)
+        for j in members(succ[i]):
+            indeg[j] -= 1
+            if not indeg[j]: stack.append(j)
+    if len(order) < n: return None
+    reach = list(succ)
+    for i in reversed(order):
+        r = succ[i]
+        for j in members(succ[i]): r |= reach[j]
+        reach[i] = r
+    return reach
+
+
+def find_cycle(succ, nodes=None):
+    """A cycle as a list of nodes, or None."""
+    n = len(succ)
+    color = [0] * n
+    nodes = range(n) if nodes is None else nodes
+    for s in nodes:
+        if color[s]: continue
+        stack, path = [(s, members(succ[s]))], [s]
+        color[s] = 1
+        while stack:
+            v, it = stack[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                color[v] = 2
+                stack.pop()
+                path.pop()
+            elif color[nxt] == 1:
+                return path[path.index(nxt):]
+            elif not color[nxt]:
+                color[nxt] = 1
+                stack.append((nxt, members(succ[nxt])))
+                path.append(nxt)
+    return None
+
+
+class Graph:
+    def __init__(self, g, racy_atomic=True):
+        self.g = g
+        ev = self.ev = renumber_freed(g["events"])
+        n0 = len(ev)
+        kind = [e["kind"] for e in ev]
+        self.atomic = lambda i: i >= n0 or kind[i] in READS | WRITES and (racy_atomic or not ev[i]["racy"])
+        # One initial write per atomic location, first in modification order.
+        locs = sorted({e["loc"] for e in ev if e["kind"] in READS | WRITES})
+        self.init = {l: n0 + k for k, l in enumerate(locs)}
+        self.n = n = n0 + len(locs)
+        self.loc = [e["loc"] for e in ev] + locs
+        self.isR = [k in READS for k in kind] + [False] * len(locs)
+        self.isW = [k in WRITES for k in kind] + [True] * len(locs)
+        sc_fence = {"wait", "notify"}
+        self.isF = [k == "fence" or k in sc_fence for k in kind] + [False] * len(locs)
+        order = [("seq_cst" if k in sc_fence else e["order"]) for k, e in zip(kind, ev)] + ["relaxed"] * len(locs)
+        self.order = order
+        self.tid = [e["tid"] for e in ev] + [-1] * len(locs)
+        self.problems = []
+
+        # Program order.
+        by_tid = {}
+        for i, e in enumerate(ev): by_tid.setdefault(e["tid"], []).append(i)
+        self.po = [0] * n
+        for evs in by_tid.values():
+            later = 0
+            for i in reversed(evs):
+                self.po[i] = later
+                later |= 1 << i
+        self.po_imm = [0] * n
+        for evs in by_tid.values():
+            for a, b in zip(evs, evs[1:]): self.po_imm[a] |= 1 << b
+
+        # Reads-from and modification order.
+        self.rf = {}
+        for i, e in enumerate(ev):
+            if self.isR[i]: self.rf[i] = self.init[e["loc"]] if e["rf"] < 0 else e["rf"]
+        self.mo_list = {}
+        nxt = {i: e["mo_next"] for i, e in enumerate(ev) if self.isW[i] and e["mo_next"] >= 0}
+        for l in locs:
+            ws = [i for i in range(n0) if self.isW[i] and ev[i]["loc"] == l]
+            heads = [w for w in ws if w not in nxt.values()]
+            chain = []
+            if ws:
+                if len(heads) != 1: self.problem("mo", f"{len(heads)} first writes to {self.locname(l)}", [])
+                w = heads[0] if heads else ws[0]
+                while w is not None and w not in chain:
+                    chain.append(w)
+                    w = nxt.get(w)
+                if sorted(chain) != sorted(ws): self.problem("mo", f"modification order of {self.locname(l)} is not one chain", [])
+            self.mo_list[l] = [self.init[l]] + chain
+        self.mo = [0] * n
+        self.mo_pos = {}
+        for l, chain in self.mo_list.items():
+            for k, w in enumerate(chain):
+                self.mo_pos[w] = k
+                self.mo[w] = bits(chain[k + 1:])
+        self.rfr = [0] * n  # rf as rows: write -> reads
+        for r, w in self.rf.items(): self.rfr[w] |= 1 << r
+        self.fr = [0] * n
+        for r, w in self.rf.items(): self.fr[r] = self.mo[w] & ~(1 << r)
+        self.eco = closure([self.rfr[i] | self.mo[i] | self.fr[i] for i in range(n)])
+        if self.eco is None:  # cannot happen with a total mo and rf from writes; keep going
+            self.eco = [0] * n
+
+        self.sw = self.synchronizes_with(by_tid)
+        base = [self.po[i] | self.sw[i] for i in range(n)]
+        for l, w in self.init.items():
+            base[w] |= bits(range(n0))
+        self.hb = closure(base)
+        if self.hb is None:
+            c = find_cycle(base)
+            self.problem("hb", "happens-before has a cycle", c)
+            self.hb = [0] * n
+
+    # ---------------------------------------------------------------- helpers
+    def problem(self, axiom, msg, events):
+        self.problems.append(dict(axiom=axiom, cite=CITE[axiom], message=msg, events=events or []))
+
+    def locname(self, l):
+        for x in self.g.get("locations", []):
+            if x["id"] == l: return x["name"]
+        return f"loc{l}"
+
+    def label(self, i):
+        if i >= len(self.ev): return f"initial write of {self.locname(self.loc[i])}"
+        e = self.ev[i]
+        return f"#{i} T{e['tid']} {e['label']}"
+
+    def synchronizes_with(self, by_tid):
+        n, ev = self.n, self.ev
+        sw = [0] * n
+        # Release sequences (C++20): a write, then RMWs reading from the sequence.
+        rmw_readers = {}
+        for r, w in self.rf.items():
+            if ev[r]["kind"] == "rmw": rmw_readers.setdefault(w, []).append(r)
+        rs = {}
+
+        def seq(w):
+            if w not in rs:
+                rs[w] = 1 << w
+                for r in rmw_readers.get(w, []): rs[w] |= seq(r)
+            return rs[w]
+        heads_of = {}  # write -> heads whose release sequence contains it
+        for w in range(n):
+            if self.isW[w] and w < len(ev) and self.atomic(w):
+                for x in members(seq(w)): heads_of.setdefault(x, []).append(w)
+        for r, w in self.rf.items():
+            if w >= len(ev) or not self.atomic(r): continue
+            srcs = 0
+            for h in heads_of.get(w, []):
+                if self.order[h] in REL: srcs |= 1 << h
+                for f in range(len(ev)):  # release fences before the head
+                    if self.isF[f] and self.order[f] in REL and self.po[f] >> h & 1: srcs |= 1 << f
+            dsts = (1 << r) if self.order[r] in ACQ else 0
+            for f in members(self.po[r]):
+                if self.isF[f] and self.order[f] in ACQ: dsts |= 1 << f
+            for s in members(srcs): sw[s] |= dsts
+        # Threads: spawn -> start of the child, end of a thread -> join.
+        first = {t: evs[0] for t, evs in by_tid.items()}
+        last = {t: evs[-1] for t, evs in by_tid.items()}
+        for i, e in enumerate(ev):
+            if e["kind"] == "spawn" and e["other"] in first: sw[i] |= 1 << first[e["other"]]
+            if e["kind"] == "join" and e["other"] in last and ev[last[e["other"]]]["kind"] == "end":
+                sw[last[e["other"]]] |= 1 << i
+            if e["kind"] not in READS | {"start", "join"} and e["sync"] >= 0: sw[e["sync"]] |= 1 << i
+        return sw
+
+    # ---------------------------------------------------------------- axioms
+    def check(self, model="c++", status="ok"):
+        n, ev = self.n, self.ev
+        hb, eco = self.hb, self.eco
+        for i in range(n):  # hb; eco? irreflexive
+            if hb[i] >> i & 1: continue  # reported as an hb cycle
+            for j in members(hb[i]):
+                if j == i or eco[j] >> i & 1:
+                    self.problem("coherence", f"{self.label(i)} happens before {self.label(j)}, which is coherence-ordered before it",
+                                 [i, j])
+                    break
+        for r, w in self.rf.items():
+            if ev[r]["kind"] == "rmw":
+                between = self.mo[w] & ~self.mo[r] & ~(1 << r) if r in self.mo_pos else 0
+                if between:
+                    x = next(members(between))
+                    self.problem("atomicity", f"{self.label(x)} comes between {self.label(w)} and the RMW {self.label(r)}", [w, x, r])
+            if w < len(ev):
+                want = ev[w]["value"]
+                got = ev[r]["old"] if ev[r]["kind"] == "rmw" else ev[r]["value"]
+                if want != got: self.problem("value", f"{self.label(r)} reads {got} from {self.label(w)}, which wrote {want}", [r, w])
+        self.check_sc()
+        if model == "rc11":
+            porf = [self.po_imm[i] | self.rfr[i] for i in range(n)]
+            if (c := find_cycle(porf)): self.problem("porf", "program order and reads-from form a cycle", c)
+        if model == "mca": self.check_mca()
+        races = self.races()
+        if status == "data_race" and not races:
+            self.problem("race", "reported as a data race, but every conflicting pair is ordered by happens-before", [])
+        if status != "data_race" and races:
+            a, b = races[0]
+            self.problem("race", f"{self.label(a)} and {self.label(b)} conflict and neither happens before the other", [a, b])
+        return self.problems
+
+    def check_sc(self):
+        """C++20 [atomics.order] p4, with strongly happens before from
+        [intro.races] p12 and coherence-ordered-before from [atomics.order] p3."""
+        n, hb, po = self.n, self.hb, self.po
+        sc = [i for i in range(n) if self.order[i] == "seq_cst" and (self.isF[i] or self.isR[i] or self.isW[i])]
+        if len(sc) < 2: return
+        scb_ = bits(sc)
+        fsc = bits(i for i in sc if self.isF[i])
+
+        def compose(a_row, b):
+            r = 0
+            for j in members(a_row): r |= b[j]
+            return r
+        # p12: A sb D; A sw D, both seq_cst; A sb B, B hb C, C sb D; and transitively.
+        shb = [po[i] | (self.sw[i] & scb_ if i in sc else 0) | compose(compose(po[i], hb), po) for i in range(n)]
+        shb = closure(shb) or shb  # a cycle is reported by the hb check
+        # p3: coherence-ordered-before is eco between atomic operations (3.4 makes it transitive).
+        atomic = bits(i for i in range(n) if self.atomic(i))
+        coh = [self.eco[i] & atomic if self.atomic(i) else 0 for i in range(n)]
+        hb_into_fence = [hb[i] & fsc for i in range(n)]  # B hb Y, Y a seq_cst fence
+        hb_from_fence = [bits(x for x in members(fsc) if hb[x] >> i & 1) for i in range(n)]  # X hb A
+        S = [0] * n
+        for a in sc: S[a] |= shb[a] & scb_
+        for a in range(n):
+            if not coh[a]: continue
+            srcs = ((1 << a) if a in sc and not self.isF[a] else 0) | hb_from_fence[a]
+            for b in members(coh[a]):
+                dsts = ((1 << b) if b in sc and not self.isF[b] else 0) | hb_into_fence[b]
+                for x in members(srcs): S[x] |= dsts
+        if (c := find_cycle(S, sc)):
+            self.problem("sc", "no total order S of the seq_cst operations exists: " +
+                         " -> ".join(self.label(i) for i in c + c[:1]), c)
+
+    def check_mca(self):
+        """One order of all operations (not fences) must fit:
+        - program order where the compiler must keep it: after an acquire,
+          before a release, seq_cst operations among themselves, the same
+          location, and across a fence between them (a seq_cst fence orders
+          everything, an acquire fence what reads before it, a release fence
+          what writes after it);
+        - happens-before, reads-from between threads, modification order and
+          from-reads.
+        An RMW marked "pair" (a load/store-exclusive pair) is two points: its
+        acquire orders what follows the read, its release what precedes the
+        write, and nothing orders later operations after the write."""
+        n, ev = self.n, self.ev
+        kind = lambda i: ev[i]["kind"] if i < len(ev) else "init"  # initial writes come after the events
+        kinds = PLAIN | {"lock", "unlock", "spawn", "join", "start", "end"}
+        ops = [i for i in range(n) if not self.isF[i] and (self.isR[i] or self.isW[i] or kind(i) in kinds)]
+        fences = [i for i in range(n) if self.isF[i]]
+        acq_like = lambda i: (self.isR[i] and self.order[i] in ACQ) or kind(i) in ("lock", "join", "start")
+        rel_like = lambda i: (self.isW[i] and self.order[i] in REL) or kind(i) in ("unlock", "spawn", "end")
+        reads = lambda i: self.isR[i] or kind(i) == "read"
+        writes = lambda i: self.isW[i] or kind(i) == "write"
+        sc = lambda i: self.order[i] == "seq_cst"
+        # w(i): the node of i's write; i itself unless i is a pair
+        w = {i: i for i in ops}
+        nodes = n
+        for i in ops:
+            if i < len(ev) and ev[i].get("pair"): w[i], nodes = nodes, nodes + 1
+        succ = [0] * nodes
+        for i in ops:
+            if w[i] != i: succ[i] |= 1 << w[i]
+        between = lambda a, b, ok: any(self.po[a] >> f & 1 and self.po[f] >> b & 1 and ok(f) for f in fences)
+        opset = bits(ops)
+        for a in ops:
+            for b in members(self.po[a] & opset):
+                same = self.loc[a] == self.loc[b] and self.loc[a] >= 0
+                # the whole of a before the whole of b
+                if same or (sc(a) and sc(b)) or between(a, b, lambda f: sc(f)):
+                    succ[w[a]] |= 1 << b
+                # a's read (or a) before the whole of b
+                if acq_like(a) or (reads(a) and between(a, b, lambda f: self.order[f] in ACQ)):
+                    succ[a] |= 1 << b
+                # the whole of a before b's write (or b)
+                if rel_like(b) or (writes(b) and between(a, b, lambda f: self.order[f] in REL)):
+                    succ[w[a]] |= 1 << w[b]
+        for r, x in self.rf.items():
+            if self.tid[x] != self.tid[r] and x in w: succ[w[x]] |= 1 << r
+        for i in ops:
+            for j in members(self.mo[i]): succ[w[i]] |= 1 << w.get(j, j)
+            for j in members(self.fr[i]): succ[i] |= 1 << w.get(j, j)
+            for j in members(self.hb[i] & opset):
+                if self.tid[j] != self.tid[i]: succ[w[i]] |= 1 << j
+        if (c := find_cycle(succ)):
+            name = lambda i: self.label(i) if i < n else "the write of " + self.label(next(k for k, v in w.items() if v == i))
+            self.problem("mca", "no single order of all operations fits: " + " -> ".join(name(i) for i in c + c[:1]), c)
+
+    def races(self):
+        ev, out = self.ev, []
+        acc = [i for i, e in enumerate(ev) if e["kind"] in PLAIN | READS | WRITES and e["addr"]]
+        for x, a in enumerate(acc):
+            for b in acc[x + 1:]:
+                ea, eb = ev[a], ev[b]
+                if ea["tid"] == eb["tid"]: continue
+                if self.atomic(a) and self.atomic(b): continue
+                if not (ea["kind"] in {"write"} | WRITES or eb["kind"] in {"write"} | WRITES): continue
+                if ea["addr"] + ea["size"] <= eb["addr"] or eb["addr"] + eb["size"] <= ea["addr"]: continue
+                if ea["gen"] != eb["gen"]: continue  # storage freed in between
+                if self.hb[a] >> b & 1 or self.hb[b] >> a & 1: continue
+                out.append((a, b))
+        return out

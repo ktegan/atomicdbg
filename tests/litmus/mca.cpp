@@ -144,3 +144,34 @@ ADBG_TEST(iriw_acq_riscv) { iriw<ACQ, ACQ>(false); }
 ADBG_TEST(iriw_acq_power) { iriw<ACQ, ACQ>(true); }
 // args iriw_acq_armv7: --model armv7
 ADBG_TEST(iriw_acq_armv7) { iriw<ACQ, ACQ>(true); }
+
+// An acq_rel RMW, then a relaxed store. AArch64 may run the RMW as an
+// LDAXR/STLXR pair, whose write nothing orders before the later store;
+// RISC-V does so for compare-exchange (LR/SC) but not fetch_add (one AMO);
+// x86's locked instructions are full barriers.
+template <bool Cas>
+void rmw_then_store(bool allowed) {
+  atomic<int> x{0}, y{0};
+  int r1 = 0, r2 = 0;
+  thread a([&] {
+    if (Cas) { int e = 0; x.compare_exchange_strong(e, 1, memory_order_acq_rel); }
+    else x.fetch_add(1, memory_order_acq_rel);
+    y.store(1, RLX);
+  });
+  thread b([&] { r1 = y.load(RLX); atomic_thread_fence(ACQ); r2 = x.load(RLX); });
+  a.join(); b.join();
+  if (allowed) ADBG_REACHABLE(r1 == 1 && r2 == 0, "store seen before the RMW");
+  else ADBG_ASSERT(!(r1 == 1 && r2 == 0), "store seen before the RMW");
+}
+// args rmw_store_aarch64: --model aarch64
+ADBG_TEST(rmw_store_aarch64) { rmw_then_store<false>(true); }
+// args rmw_store_mca: --model mca
+ADBG_TEST(rmw_store_mca) { rmw_then_store<false>(true); }
+// args rmw_store_riscv: --model riscv
+ADBG_TEST(rmw_store_riscv) { rmw_then_store<false>(false); }
+// args cas_store_riscv: --model riscv
+ADBG_TEST(cas_store_riscv) { rmw_then_store<true>(true); }
+// args rmw_store_x86: --model x86
+ADBG_TEST(rmw_store_x86) { rmw_then_store<false>(false); }
+// args cas_store_x86: --model x86
+ADBG_TEST(cas_store_x86) { rmw_then_store<true>(false); }

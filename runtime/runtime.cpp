@@ -60,6 +60,7 @@ namespace {
 Shared *S;
 Options O;
 bool g_active; // inside a child execution, test running
+const char *curTest; // in a child execution: the test's name
 
 // ---------------------------------------------------------------- clocks
 
@@ -473,6 +474,38 @@ int ignoreSpec(int st, const char *src) {
   return -1;
 }
 
+void addOutcome() {
+  const Outcome &a = S->obs;
+  if (!a.n) return;
+  for (uint32_t i = 0; i < S->noutcomes; ++i) {
+    const Outcome &b = S->outcomes[i];
+    bool same = a.n == b.n;
+    for (uint32_t k = 0; same && k < a.n; ++k) same = a.vals[k] == b.vals[k] && !strcmp(a.names[k], b.names[k]);
+    if (same) return;
+  }
+  if (S->noutcomes == kMaxOutcomes) S->outcomesFull = true;
+  else S->outcomes[S->noutcomes++] = a;
+}
+
+// --graphs: appends this execution as one line.
+void writeGraph() {
+  std::string g = "{\"test\":\"" + std::string(curTest) + "\",\"status\":\"" + std::string(statusName(S->status)) + "\",\"model\":\"" +
+                  (O.mca ? "mca" : O.cxx ? "c++" : "rc11") + "\",\"outcome\":{";
+  for (uint32_t k = 0; k < S->obs.n; ++k)
+    g += (k ? ",\"" : "\"") + std::string(S->obs.names[k]) + "\":" + std::to_string(S->obs.vals[k]);
+  g += "}," + graphJson(*S) + "}";
+  for (char &c : g) if (c == '\n') c = ' ';
+  g += '\n';
+  int fd = open(O.graphs.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
+  if (fd < 0) return;
+  for (size_t off = 0; off < g.size();) {
+    ssize_t n = write(fd, g.data() + off, g.size() - off);
+    if (n <= 0) break;
+    off += n;
+  }
+  close(fd);
+}
+
 // The child writes a byte here just before it exits, so the explorer can go
 // on while the kernel tears the child down.
 int doneFd[2] = {-1, -1};
@@ -505,10 +538,15 @@ void signalDone() {
     snprintf(msg + n, sizeof msg - n, "\n  libstdc++'s notify read a stale waiter count and skipped the wake: a lost wakeup "
              "in libstdc++ itself (see README); --ignore %s skips these executions", kIgnoreNotify);
   }
+  if (st == StOk && !S->certifying) addOutcome();
   S->status = st;
   S->failSrc = src;
   memcpy(S->msg, msg, sizeof msg);
   finalize();
+  // The report code below must not reach the runtime's interposed functions
+  // (its function-local statics would run the scheduler).
+  g_active = false;
+  if (!O.graphs.empty() && st != StRedundant && st != StCert && !S->certifying) writeGraph();
   fflush(stdout);
   fflush(stderr);
   signalDone();
@@ -869,6 +907,7 @@ int logEv(EvKind k, int order, Loc *L, uintptr_t addr, uint64_t size, uint64_t v
   e.kind = k;
   e.order = order;
   e.loc = L ? L->uid : -1;
+  e.pair = k == EvRmw && O.mca && O.rmwPairs == RmwPairsAll;
   if (k <= EvFence && src) // record coverage
     for (size_t h = (uintptr_t)src >> 3, n = 0; n < kMaxLocs; ++h, ++n) {
       const char *&c = S->covered[h % kMaxLocs];
@@ -1734,6 +1773,12 @@ bool cyclic(const std::vector<std::vector<int>> &adj) {
 //  * reads-from between threads (a thread may read its own write early),
 //    modification order, and from-reads (a read comes before the writes
 //    after the one it read).
+// An RMW that the hardware runs as a load-exclusive/store-exclusive pair
+// (LDAXR/STLXR on AArch64 without LSE atomics, LR/SC for compare-exchange on
+// RISC-V) has its read and its write placed separately: acquire orders what
+// follows the read, release what precedes the write, and nothing orders
+// later operations after the write. Single-instruction RMWs (x86 locked
+// instructions, RISC-V AMOs) are one point.
 bool mcaCyclic() {
   int n = Ops.size();
   std::vector<std::vector<int>> adj(n);
@@ -1746,8 +1791,13 @@ bool mcaCyclic() {
     chain = c;
   };
   auto take = [&](int chain, int dst) { if (chain >= 0) adj[chain].push_back(dst); };
-  std::vector<int> byThread[kMaxThreads];
-  for (int i = 0; i < n; ++i) byThread[Ops[i].tid].push_back(i);
+  std::vector<int> byThread[kMaxThreads], wn(n); // wn: the node of an operation's write
+  for (int i = 0; i < n; ++i) {
+    byThread[Ops[i].tid].push_back(i);
+    bool pair = S->events[Ops[i].ev].pair;
+    wn[i] = pair ? node() : i;
+    if (pair) adj[i].push_back(wn[i]);
+  }
   for (int t = 0; t < nthreads; ++t) {
     int afterAcq = -1, reads = -1, beforeRel = -1, afterRelFence = -1, sc = -1;
     std::unordered_map<Loc *, int> last;
@@ -1756,7 +1806,7 @@ bool mcaCyclic() {
       bool acq = isAcq(o.order), rel = isRel(o.order);
       if (o.sc) {
         if (sc >= 0) adj[sc].push_back(i);
-        sc = i;
+        sc = wn[i];
       }
       if (o.fence) {
         if (o.sc) { take(beforeRel, i); feed(afterAcq, i); continue; }
@@ -1770,13 +1820,13 @@ bool mcaCyclic() {
       }
       bool r = o.kind != EvStore, w = o.kind == EvStore || o.kind == EvRmw;
       take(afterAcq, i);
-      if (w && rel) take(beforeRel, i);
-      if (w) take(afterRelFence, i);
+      if (w && rel) take(beforeRel, wn[i]);
+      if (w) take(afterRelFence, wn[i]);
       if (r && acq) feed(afterAcq, i);
       if (r) feed(reads, i);
-      feed(beforeRel, i);
-      auto [it, fresh] = last.emplace(o.L, i);
-      if (!fresh) { adj[it->second].push_back(i); it->second = i; }
+      feed(beforeRel, wn[i]);
+      auto [it, fresh] = last.emplace(o.L, wn[i]);
+      if (!fresh) { adj[it->second].push_back(i); it->second = wn[i]; }
     }
   }
   // Happens-before from thread u: its operations with clock k feed H(u, k),
@@ -1793,7 +1843,7 @@ bool mcaCyclic() {
       prev = x;
     }
     for (int i : byThread[u])
-      if (!Ops[i].fence) adj[i].push_back(h[Ops[i].pre.c[u]]);
+      if (!Ops[i].fence) adj[wn[i]].push_back(h[Ops[i].pre.c[u]]);
     if (h.empty()) continue;
     for (int i = 0; i < n; ++i) {
       if (Ops[i].tid == u || Ops[i].fence) continue;
@@ -1811,7 +1861,7 @@ bool mcaCyclic() {
       int w = L->mo[p];
       frTo[w] = next;
       if (opOf[w] >= 0) {
-        if (next >= 0) adj[opOf[w]].push_back(next);
+        if (next >= 0) adj[wn[opOf[w]]].push_back(wn[next]);
         next = opOf[w];
       }
     }
@@ -1820,8 +1870,8 @@ bool mcaCyclic() {
     const AOp &o = Ops[i];
     if (o.rw < 0) continue; // a promise not kept yet
     int w = opOf[o.rw], f = frTo[o.ww >= 0 ? o.ww : o.rw];
-    if (w >= 0 && Ops[w].tid != o.tid) adj[w].push_back(i);
-    if (f >= 0) adj[i].push_back(f);
+    if (w >= 0 && Ops[w].tid != o.tid) adj[wn[w]].push_back(i);
+    if (f >= 0) adj[i].push_back(wn[f]);
   }
   return cyclic(adj);
 }
@@ -1986,7 +2036,7 @@ void plainRead(uintptr_t a, uint64_t n, void *out, const char *src) {
   hbPre(src);
   bool shared = access(a, n, false, false, src);
   memmove(out, (void *)a, n);
-  if (shared || role(src)) {
+  if (shared || role(src) || !O.graphs.empty()) { // --graphs: every access, for an external race check
     uint64_t v = 0;
     memcpy(&v, out, std::min<uint64_t>(n, 8));
     logEv(EvRead, Relaxed, nullptr, a, n, v, src);
@@ -1999,7 +2049,7 @@ void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src) {
   bool shared = access(a, n, true, false, src);
   memmove((void *)a, in, n);
   int ev = -1;
-  if (shared || role(src)) {
+  if (shared || role(src) || !O.graphs.empty()) { // --graphs: every access, for an external race check
     uint64_t v = 0;
     memcpy(&v, in, std::min<uint64_t>(n, 8));
     ev = logEv(EvWrite, Relaxed, nullptr, a, n, v, src);
@@ -2089,6 +2139,7 @@ void onSignal(int sig) {
 }
 
 [[noreturn]] void runChild(const Test &t, int outFd) {
+  curTest = t.name;
   dup2(outFd, 1);
   dup2(outFd, 2);
   for (int s : {SIGSEGV, SIGBUS, SIGFPE, SIGABRT, SIGILL, SIGALRM}) signal(s, onSignal);
@@ -2127,7 +2178,7 @@ void usage() {
           "  --test NAME         run only this test\n"
           "  --model M           rc11 (default); c++ (also allows load buffering); mca (c++ where writes\n"
           "                      reach all other threads at once); or hardware: x86, aarch64/arm64,\n"
-          "                      riscv (= mca), power, armv7 (= c++)\n"
+          "                      riscv (= mca with their RMW instructions), power, armv7 (= c++)\n"
           "  --bound N           preemption bound (default 2, -1 = unbounded)\n"
           "  --random N          sample N random executions instead of systematic search\n"
           "  --seed N            random seed\n"
@@ -2141,6 +2192,7 @@ void usage() {
           "  --hb A B            check that every B is preceded (happens-before) by some A;\n"
           "                      A and B are file:line or line\n"
           "  --json FILE         write a machine-readable report\n"
+          "  --graphs FILE       append each execution's graph to FILE, one JSON object per line\n"
           "  --quiet             only print the result line\n",
           "adbg-test");
 }
@@ -2165,6 +2217,7 @@ bool parseArgs(int argc, char **argv) {
       }
       O.cxx = it->second != std::string("rc11");
       O.mca = it->second == std::string("mca");
+      O.rmwPairs = O.model == "x86" ? RmwPairsNone : O.model == "riscv" ? RmwPairsCas : RmwPairsAll;
     }
     else if (a == "--bound") O.bound = atoi(next());
     else if (a == "--random") O.randomRuns = parseNum(next());
@@ -2178,6 +2231,7 @@ bool parseArgs(int argc, char **argv) {
     else if (a == "--timeout") O.timeoutSec = atoi(next());
     else if (a == "--hb") { O.hbA = next(); O.hbB = next(); }
     else if (a == "--json") O.json = next();
+    else if (a == "--graphs") O.graphs = next();
     else if (a == "--coverage") O.coverage = next();
     else if (a == "--quiet") O.quiet = true;
     else if (a == "--ignore") {
@@ -2254,6 +2308,7 @@ void runOne(const Test &t, int outFd) {
   S->certOk = false;
   S->ignoredNow = 0;
   S->ignoredDrop = false;
+  S->obs.n = 0;
   ftruncate(outFd, 0);
   fflush(stdout);
   // Children that signalled done and may still be exiting. Not on the heap
@@ -2346,7 +2401,6 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
     if (S->status != StRedundant || S->ignoredDrop) // count executions each --ignore spec matched
       for (size_t k = 0; k < O.ignore.size(); ++k) S->ignored[k] += S->ignoredNow >> k & 1;
     if (S->status == StRedundant) ++r.redundant; // explored before, or no valid seq_cst order
-
     else ++r.execs;
     if (S->status == StBound) ++r.pruned;
     else if (S->status != StOk && S->status != StRedundant) { r.failed = true; return; }
@@ -2381,6 +2435,8 @@ bool explore(const Test &t, int outFd) {
   memset(S->spawners, 0, sizeof S->spawners);
   memset(S->certs, 0, sizeof S->certs);
   memset(S->ignored, 0, sizeof S->ignored);
+  S->noutcomes = 0;
+  S->outcomesFull = false;
   // With --time, search with bound 0, 1, 2, ... until the budget is spent.
   double deadline = O.timeSec > 0 ? now() + O.timeSec : 0;
   if (deadline) O.bound = 0;
@@ -2426,7 +2482,10 @@ bool explore(const Test &t, int outFd) {
   S->status = StOk;
   S->nevents = 0;
   std::string lim;
-  auto add = [&](bool on, std::string s) { if (on) lim += (lim.empty() ? "" : ", ") + s; };
+  std::vector<std::string> limits;
+  auto add = [&](bool on, std::string s) {
+    if (on) lim += (lim.empty() ? "" : ", ") + s, limits.push_back(s);
+  };
   add(hit, std::to_string(done) + " preemptions");
   add(S->capped & CapStale, std::to_string(O.staleRepeat) + " stale reads in a row (--stale-repeat)");
   add(S->capped & CapSpurious, std::to_string(O.spurious) + " spurious CAS failures or wakeups in a row (--spurious)");
@@ -2452,7 +2511,17 @@ bool explore(const Test &t, int outFd) {
            (unsigned long)S->hbChecks, S->hbChecks ? "" : "  WARNING: B never executed");
   if (S->nondeterministic)
     printf("      WARNING: the test is not deterministic for a fixed schedule; results may be incomplete\n");
-  writeJson(*S, O, t.name, r.execs, r.pruned, complete, "");
+  if (S->noutcomes && !O.quiet) {
+    printf("      %u outcome%s%s:\n", S->noutcomes, S->noutcomes == 1 ? "" : "s",
+           S->outcomesFull ? " (table full, more exist)" : "");
+    for (uint32_t i = 0; i < S->noutcomes; ++i) {
+      const Outcome &o = S->outcomes[i];
+      printf("       ");
+      for (uint32_t k = 0; k < o.n; ++k) printf(" %s=%lld;", o.names[k], (long long)o.vals[k]);
+      printf("\n");
+    }
+  }
+  writeJson(*S, O, t.name, r.execs, r.pruned, complete, "", &limits, &how);
   writeCoverage();
   return true;
 }
@@ -2476,6 +2545,15 @@ void __adbg_reachable(const char *name, int hit, const char *src) {
   // An execution with open promises counts only once they are kept.
   if (hit && !Promises.empty()) heldReach.push_back({name, src});
   markReach(name, src, hit && Promises.empty());
+}
+
+void __adbg_observe(const char *name, long long value) {
+  if (!active() || S->certifying) return;
+  Outcome &o = S->obs;
+  uint32_t k = std::find_if(o.names, o.names + o.n, [&](const char *s) { return !strcmp(s, name); }) - o.names;
+  if (k == kMaxObs) return;
+  if (k == o.n) o.names[o.n++] = name;
+  o.vals[k] = value;
 }
 
 void __adbg_racy(int enter) {
@@ -2643,6 +2721,7 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
     sp = {ok || v != e ? 0 : sp.n + 1, self->curStk, self->nwrites};
     access((uintptr_t)p, n, ok, true, src);
     int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : v, src);
+    S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
     S->events[ev].old = v;
     int pi = readPromise(L, H, j, v, ok ? succ : fail, ev);
     if (ok) insertWrite(L, d, succ, ev, -1, false, pi);
@@ -2656,6 +2735,7 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   sp = {ok || W[w].val != e ? 0 : sp.n + 1, self->curStk, self->nwrites};
   access((uintptr_t)p, n, ok, true, src);
   int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : W[w].val, src);
+  S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
   S->events[ev].old = W[w].val;
   applyRead(L, w, ok ? succ : fail, ev, src);
   if (ok) insertWrite(L, d, succ, ev, w);
@@ -2730,6 +2810,9 @@ void __adbg_free(void *p) {
   if (!active() || !p) return;
   size_t n = malloc_usable_size(p);
   access((uintptr_t)p, n, true, false, self->lastSrc);
+  // --graphs: the storage ends here, and a later allocation of it is a new
+  // object ([new.delete.dataraces]).
+  if (!O.graphs.empty()) logEv(EvFree, Relaxed, nullptr, (uintptr_t)p, n, 0, self->lastSrc);
   eraseRange((uintptr_t)p, n);
 }
 

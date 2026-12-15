@@ -1,0 +1,153 @@
+"""herd7 C litmus tests: parsing and translation to atomicdbg tests.
+
+Supports the C11 subset: atomic_* calls with explicit orders, fences, plain
+int accesses, locals and control flow. Kernel-style tests (READ_ONCE,
+smp_mb, spin_lock, ...) follow the Linux kernel model, not C++, and are
+rejected.
+"""
+import re
+
+KERNEL = re.compile(r"\b(READ_ONCE|WRITE_ONCE|smp_\w+|spin_\w+|rcu_\w+|synchronize_rcu|xchg\w*|cmpxchg\w*|atomic_(add|sub|inc|dec)(_\w+)?\b(?!_explicit))")
+VALUE = re.compile(r"(-?\d+)")
+
+
+class Unsupported(Exception):
+    pass
+
+
+def strip_comments(s):
+    s = re.sub(r"\(\*.*?\*\)", " ", s, flags=re.S)
+    s = re.sub(r"//[^\n]*", " ", s)
+    return re.sub(r"/\*.*?\*/", " ", s, flags=re.S)
+
+
+def match_brace(s, i):
+    """Index just past the brace matching s[i] == '{'."""
+    depth = 0
+    for j in range(i, len(s)):
+        if s[j] == "{": depth += 1
+        elif s[j] == "}":
+            depth -= 1
+            if depth == 0: return j + 1
+    raise Unsupported("unbalanced braces")
+
+
+def parse(text):
+    """Returns dict(name, init{var: (type, value)}, threads[(n, params[(type, var)], body)],
+    kind ('exists' | '~exists' | 'forall'), cond, observed [names herd prints])."""
+    s = strip_comments(text)
+    m = re.match(r'\s*C\s+(\S+)\s*(?:"[^"]*"\s*)?', s)
+    if not m: raise Unsupported("not a C litmus test")
+    name, i = m.group(1), m.end()
+    while (km := re.compile(r"\w+=[^\n]*\n\s*").match(s, i)): i = km.end()  # Generator=..., Orig=...
+    if s[i:i + 1] != "{": raise Unsupported("no initial state")
+    j = match_brace(s, i)
+    init = {}
+    for item in s[i + 1:j - 1].split(";"):
+        item = item.strip()
+        if not item: continue
+        im = re.fullmatch(r"(?:(?P<type>[\w ]+?\*?)\s+)?\[?(?P<var>[\w:]+)\]?\s*(?:=\s*(?P<val>\S+))?", item)
+        if not im: raise Unsupported(f"initial state: {item}")
+        if ":" in im["var"]: raise Unsupported("initial register values")
+        val = im["val"] or "0"
+        if not VALUE.fullmatch(val): raise Unsupported(f"initial value {val}")
+        init[im["var"]] = ((im["type"] or "").strip(), int(val))
+    i = j
+    threads = []
+    while True:
+        m = re.compile(r"\s*(?:void\s+)?P(\d+)\s*\(([^)]*)\)\s*").match(s, i)
+        if not m: break
+        params = []
+        for p in filter(None, (x.strip() for x in m.group(2).split(","))):
+            pm = re.fullmatch(r"(.*?)\*\s*(\w+)", p)
+            if not pm: raise Unsupported(f"parameter {p}")
+            params.append((pm.group(1).strip(), pm.group(2)))
+        b = m.end()
+        if s[b] != "{": raise Unsupported("thread body")
+        e = match_brace(s, b)
+        threads.append((int(m.group(1)), params, s[b + 1:e - 1]))
+        i = e
+    if not threads: raise Unsupported("no threads")
+    rest = s[i:]
+    observed = []
+    lm = re.search(r"locations\s*\[([^\]]*)\]", rest)
+    if lm: observed += [x.strip() for x in lm.group(1).split(";") if x.strip()]
+    if re.search(r"\bfilter\b", rest): raise Unsupported("filter clause")
+    cm = re.search(r"(~\s*exists|exists|forall)\s*(.*)", rest, re.S)
+    if not cm: raise Unsupported("no final condition")
+    kind, cond = re.sub(r"\s", "", cm.group(1)), cm.group(2).strip()
+    for tok in re.findall(r"(\d+:\w+|\[?[A-Za-z_]\w*\]?)\s*!?=", cond):
+        tok = tok.strip("[]")
+        if tok not in observed: observed.append(tok)
+    body = " ".join(t[2] for t in threads)
+    if KERNEL.search(body): raise Unsupported("Linux kernel primitives")
+    if re.search(r"\b(spin|lock|unlock|mutex)\w*\s*\(", body): raise Unsupported("locks")
+    return dict(name=name, init=init, threads=threads, kind=kind, cond=cond, observed=observed)
+
+
+def ident(name):
+    return re.sub(r"\W", "_", name)
+
+
+def thread_body(params, body, regs):
+    """A thread's body, checked, with the registers in `regs` declared at its top."""
+    if re.search(r"\breturn\b", body): raise Unsupported("return in a thread")
+    for ty, var in params:
+        if "atomic" not in ty and re.search(rf"\batomic_\w+\(\s*{var}\b", body):
+            raise Unsupported("atomic operation on a non-atomic location")
+        if re.search(r"\bconst\b", ty) and re.search(rf"\*\s*{var}\s*=[^=]", body):
+            raise Unsupported("write through a const pointer")
+    pre = []
+    for r in regs:  # a register declared in a nested block is 0 when the block does not run
+        m = re.search(rf"\b(?:int|long|long long|intptr_t)\s+{r}\b", body)
+        if m and body[:m.start()].count("{") > body[:m.start()].count("}"):
+            body = body[:m.start()] + r + body[m.end():]
+            pre.append(f"int {r} = 0;")
+    return " ".join(pre) + body
+
+
+def translate(t, tag):
+    """C++ source for litmus test t as ADBG_TEST `tag`, observing what herd prints."""
+    types = {}
+    for _, params, _ in t["threads"]:
+        for ty, var in params: types.setdefault(var, ty)
+    for var, (ty, _) in t["init"].items():
+        if ty: types.setdefault(var, ty.rstrip("*").strip())
+        else: types.setdefault(var, "int")
+    out = [f"namespace ns_{tag} {{"]
+    for var, ty in types.items():
+        if "*" in ty: raise Unsupported("pointer-valued locations")
+        ty = types[var] = re.sub(r"\b(const|volatile)\b", "", ty).strip()  # the threads' parameters keep them
+        out.append(f"{ty} {var};")
+    regs = {}
+    for n, params, body in t["threads"]:
+        rs = [o.split(":")[1] for o in t["observed"] if o.split(":")[0] == str(n) and ":" in o]
+        regs[n] = rs
+        for r in rs: out.append(f"long long out_{n}_{r};")
+        sig = ", ".join(f"{ty} *{var}" for ty, var in params)
+        save = "".join(f" out_{n}_{r} = {r};" for r in rs)
+        body = thread_body(params, body, rs)
+        out.append(f"void P{n}({sig}) {{\n{body}\n{save}\n}}")
+    out.append(f"}}\nADBG_TEST({tag}) {{\n  using namespace ns_{tag};")
+    for var, ty in types.items():
+        v = t["init"].get(var, ("", 0))[1]
+        out.append(f"  atomic_store_explicit(&{var}, {v}, memory_order_relaxed);" if "atomic" in ty else f"  {var} = {v};")
+    for n, params, _ in t["threads"]:
+        out.append(f"  std::thread t{n}(P{n}" + "".join(f", &{var}" for _, var in params) + ");")
+    for n, _, _ in t["threads"]: out.append(f"  t{n}.join();")
+    for o in t["observed"]:
+        if ":" in o:
+            n, r = o.split(":")
+            if r not in regs.get(int(n), []): raise Unsupported(f"register {o}")
+            out.append(f'  ADBG_OBSERVE("{o}", out_{n}_{r});')
+        elif o in types:
+            ty = types[o]
+            val = f"atomic_load_explicit(&{o}, memory_order_relaxed)" if "atomic" in ty else o
+            out.append(f'  ADBG_OBSERVE("{o}", {val});')
+        else:
+            raise Unsupported(f"location {o}")
+    out.append("}")
+    return "\n".join(out)
+
+
+PRELUDE = "#include <stdatomic.h>\n#include <atomicdbg.h>\n#include <thread>\n"

@@ -16,6 +16,7 @@ report, so pass `--test` to choose one.
 | `base_model` | the model it means: `rc11`, `c++` or `mca` |
 | `ignored[]` | `{spec, executions}` per `--ignore` spec: how many executions it matched |
 | `executions`, `pruned`, `complete`, `exhaustive`, `preemption_bound` | search statistics. `complete` is true when the search finished; `exhaustive` when, in addition, no preemption bound, stale-read, spurious-failure, spin or later-write-value cap and no `--max-steps` cut off any execution |
+| `limits[]`, `how` | for a passing test: the caps the search ran into (the same text as the PASS line, e.g. `2 stale reads in a row (--stale-repeat)`), and the summary of how far the search went (`exhaustive`, `exhaustive up to ...`, `stopped at --max-execs, ...`) |
 | `hb_query` | `{a, b, checks}` when `--hb` was given |
 | `fail_src`, `fail_event` | where the failure happened (src object, event id, or -1) |
 | `race` | for `data_race`: `{tid, what, src}` of the earlier conflicting access |
@@ -23,11 +24,13 @@ report, so pass `--test` to choose one.
 | `events[]` | the failing execution in execution order (empty on a pass) |
 | `edges[]` | `{from, to, type}` between event ids |
 | `output` | what the program printed in that execution |
+| `outcomes[]`, `outcomes_complete` | each distinct set of `ADBG_OBSERVE` values over the passing executions, as `{name: value}`; `outcomes_complete` is false if the table filled up |
 
 Fields of each entry in `events[]`:
 - `id`, `tid`
-- `kind`: one of `load store rmw cas_fail fence read write spawn start end join lock unlock wait notify assert`.
-  `read` and `write` are plain accesses.
+- `kind`: one of `load store rmw cas_fail fence read write spawn start end join lock unlock wait notify assert free`.
+  `read` and `write` are plain accesses. `free` (only with `--graphs`) ends
+  the storage at `addr`, `size`: a later access there is to a new object.
 - `order`: `relaxed`, `consume`, `acquire`, `release`, `acq_rel` or `seq_cst`
 - `loc`: index into `locations`, or -1
 - `addr`, `size`
@@ -37,6 +40,10 @@ Fields of each entry in `events[]`:
   the event is not a load.
 - `stale`: true if the load read a value that was not the newest
 - `racy`: true for an access inside a racy scope
+- `pair`: with `--model mca` or a hardware name, true for an RMW the
+  hardware may run as a load-exclusive/store-exclusive pair (every RMW for
+  `aarch64`/`arm64`/`mca`, compare-exchange for `riscv`). Its read and
+  write are then separate points in the single order of operations.
 - `sync`: the release event this event synchronizes with, or -1
 - `mo_next`: the next write to the same location in modification order, or -1
 - `other`: the other thread for spawn and join events
@@ -49,6 +56,13 @@ Edge `type`:
 - `sw`: synchronizes-with, from a release to an acquire, including thread
   spawn/join and mutex unlock/lock
 - `mo`: modification order, between consecutive writes to one location
+
+## `adbg check --graphs FILE`
+
+One JSON object per line, appended for every explored execution that was
+not cut off: `test`, `status`, `model` (the base model), `outcome` (the
+`ADBG_OBSERVE` values), `locations[]` and `events[]` as above. Plain
+accesses are all included, so races can be checked without the runtime.
 
 ## `adbg reorder --json FILE` (`"kind": "reorder"`)
 

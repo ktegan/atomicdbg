@@ -4,6 +4,8 @@
   adbg check   FILE...   build an instrumented test binary and explore it
   adbg reorder FILE      show which operations may be reordered within each function
   adbg weaken  FILE...   find the weakest memory orders for which the tests still pass
+  adbg explain FILE...   explain a failing execution by the C++ rules, and what would forbid it
+  adbg stress  FILE...   run the tests natively, optimized, many times on this machine
   adbg build             build the tool itself (done automatically when needed)
 
 The core commands print text and can write JSON (--json). Graphical views are
@@ -116,6 +118,7 @@ def runtime_args(args):
     if args.test: a += ["--test", args.test]
     if args.random: a += ["--random", str(args.random), "--seed", str(args.seed)]
     if args.json: a += ["--json", args.json]
+    if getattr(args, "graphs", None): a += ["--graphs", args.graphs]
     if args.quiet: a.append("--quiet")
     for spec in ignore_specs(args): a += ["--ignore", spec]
     return a
@@ -128,9 +131,54 @@ def cmd_check(args):
     cache.mkdir(parents=True, exist_ok=True)
     exe = compile_test(files, args, cache)
     extra = []
-    if args.hb:
+    if getattr(args, "hb", None):
         extra = ["--hb", resolve_spec(args.hb[0], files), resolve_spec(args.hb[1], files)]
     return subprocess.run([str(exe), *runtime_args(args), *extra]).returncode
+
+
+def cmd_explain(args):
+    sys.path.insert(0, str(ROOT / "validate"))
+    import explain
+    if len(args.files) == 1 and args.files[0].endswith(".json"):
+        report = pathlib.Path(args.files[0])
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            args.json, args.quiet = str(pathlib.Path(tmp) / "r.json"), True
+            cmd_check(args)
+            report = pathlib.Path(args.json)
+            if not report.exists(): sys.exit("adbg: no report was written")
+            g = json.loads(report.read_text())
+    if args.files[0].endswith(".json"): g = json.loads(report.read_text())
+    if g.get("status", "ok") == "ok":
+        explain.claim(g)
+        return 0
+    g["model"] = g.get("base_model", args.model)  # hardware names are checked as mca
+    explain.explain(g)
+    return 0
+
+
+def cmd_stress(args):
+    """Builds the tests natively (no instrumentation) with runtime/stress.c and runs them."""
+    files = [pathlib.Path(f).resolve() for f in args.files]
+    common = [args.opt, "-g", "-pthread", "-DADBG_STRESS", "-I", str(ROOT / "include")]
+    common += [f"-I{i}" for i in args.include] + [f"-D{d}" for d in args.define]
+    if args.tsan: common.append("-fsanitize=thread")
+    with tempfile.TemporaryDirectory() as tmp:
+        objs = []
+        for f in [*files, ROOT / "runtime/stress.c"]:
+            c = f.suffix == ".c"
+            if f.suffix not in SOURCE:
+                objs.append(str(f))
+                continue
+            objs.append(f"{tmp}/{len(objs)}.o")
+            cmd = [CC if c else CXX, *([] if c else ["-std=" + args.std]), *common, "-c", str(f), "-o", objs[-1]]
+            if subprocess.run(cmd).returncode: sys.exit("adbg: compilation failed")
+        exe = f"{tmp}/stress"
+        if subprocess.run([CXX, *common, *objs, "-ldl", "-o", exe]).returncode: sys.exit("adbg: link failed")
+        a = ["--delay", str(args.delay)]
+        if args.test: a += ["--test", args.test]
+        a += ["--time", str(args.time)] if args.time else ["--iterations", str(args.iterations)]
+        return subprocess.run([exe, *a]).returncode
 
 
 def reorder_json(file, args, extra=()):
@@ -289,7 +337,7 @@ def add_run(p):
                    default="rc11",
                    help="memory model: rc11; c++, which also allows load buffering; mca: c++ where every "
                         "write reaches all other threads at once; or hardware: x86, aarch64/arm64, riscv "
-                        "(= mca), power, armv7 (= c++)")
+                        "(= mca, with that architecture's RMW instructions), power, armv7 (= c++)")
     p.add_argument("--bound", type=int, default=2, help="preemption bound (-1 = unbounded)")
     p.add_argument("--random", type=int, default=0, help="sample N random executions")
     p.add_argument("--seed", type=int, default=1)
@@ -304,6 +352,8 @@ def add_run(p):
     p.add_argument("--opt", default="-O0", help="optimization level for the test build (-O0 keeps source order)")
     p.add_argument("--cxxflags", nargs=argparse.REMAINDER, default=[], help="extra compiler flags (must be last)")
     p.add_argument("--json", help="write a JSON report")
+    p.add_argument("--graphs", metavar="FILE",
+                   help="append each execution's graph to FILE, one JSON object per line (see validate/check.py)")
     p.add_argument("--quiet", action="store_true")
 
 
@@ -332,6 +382,20 @@ def main():
     p.add_argument("--write", action="store_true", help="apply the result to the sources")
     add_run(p)
 
+    p = sub.add_parser("explain", help="explain a failing execution (or a report from check --json)")
+    p.add_argument("files", nargs="+", help="test file(s), or one JSON report")
+    add_run(p)
+
+    p = sub.add_parser("stress", help="run the tests natively, optimized, many times on this machine")
+    p.add_argument("files", nargs="+")
+    p.add_argument("--test", help="run only this test")
+    p.add_argument("--iterations", type=int, default=100000)
+    p.add_argument("--time", type=float, help="run each test for SEC seconds instead")
+    p.add_argument("--delay", type=int, default=40, help="most spins a new thread waits before it starts")
+    p.add_argument("--opt", default="-O2")
+    p.add_argument("--tsan", action="store_true", help="build with ThreadSanitizer to report data races")
+    add_common(p)
+
     sub.add_parser("build", help="build the tool")
     # Values that look like options: --opt -O2
     argv = sys.argv[1:]
@@ -342,7 +406,8 @@ def main():
     if args.cmd == "build":
         build_tool()
         return 0
-    return {"check": cmd_check, "reorder": cmd_reorder, "weaken": cmd_weaken}[args.cmd](args)
+    return {"check": cmd_check, "reorder": cmd_reorder, "weaken": cmd_weaken, "explain": cmd_explain,
+            "stress": cmd_stress}[args.cmd](args)
 
 
 if __name__ == "__main__":

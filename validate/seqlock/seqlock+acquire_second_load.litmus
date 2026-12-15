@@ -1,0 +1,19 @@
+C seqlock+acquire_second_load
+"acquire second counter load instead of a fence. One writer version, one reader attempt; the condition is a torn copy that validates (see examples/seqlock_cases.c)"
+{}
+
+P0 (atomic_int* seq, atomic_int* aa, atomic_int* ab) {
+  atomic_store_explicit(seq,1,memory_order_relaxed);
+  atomic_store_explicit(aa,1,memory_order_relaxed);
+  atomic_store_explicit(ab,1,memory_order_relaxed);
+  atomic_store_explicit(seq,2,memory_order_release);
+}
+
+P1 (atomic_int* seq, atomic_int* aa, atomic_int* ab) {
+  int s0 = atomic_load_explicit(seq,memory_order_acquire);
+  int a = atomic_load_explicit(aa,memory_order_relaxed);
+  int b = atomic_load_explicit(ab,memory_order_relaxed);
+  int s1 = atomic_load_explicit(seq,memory_order_acquire);
+}
+
+exists ((1:s0=0 /\ 1:s1=0 \/ 1:s0=2 /\ 1:s1=2) /\ (1:a=1 /\ 1:b=0 \/ 1:a=0 /\ 1:b=1))

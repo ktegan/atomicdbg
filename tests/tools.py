@@ -100,5 +100,37 @@ def opt_flag():
     return rc == 0 and "PASS" in out, out
 
 
+def py(*args):
+    r = subprocess.run([sys.executable, *map(str, args)], capture_output=True, text=True, timeout=1800)
+    return r.returncode, r.stdout + r.stderr
+
+
+def axioms_selftest():
+    rc, out = py(ROOT / "validate" / "test_axioms.py")
+    return rc == 0, out[-500:]
+
+
+def seqlock_cases():
+    # atomicdbg against the file's expectations, and against GenMC if it is built
+    rc, out = py(ROOT / "validate" / "cases.py", ROOT / "examples" / "seqlock_cases.c")
+    return rc == 0, out[-800:]
+
+
+def explain_claim_limits():
+    rc, out = adbg("explain", ROOT / "examples" / "seqlock_cases.c", "--test", "fences_atomic_data", "--bound", "1")
+    return "Claim:" in out and "within these limits: 1 preemptions" in out, out[-800:]
+
+
+def graphs_consistent_cxx():
+    # load buffering through an exchange: every logged execution satisfies the axioms
+    with tempfile.TemporaryDirectory() as d:
+        g = pathlib.Path(d) / "g.jsonl"
+        adbg("check", FIX / "graphs" / "lb_xchg.cpp", "--model", "c++", "--bound", "-1", "--graphs", g)
+        if not g.exists(): return False, "no graphs written"
+        rc, out = py(ROOT / "validate" / "check.py", g)
+        return rc == 0 and " 0 inconsistent" in out, out[-500:]
+
+
 CASES = [hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
-         weaken_crlf_utf8, uninstrumented_warning, opt_flag]
+         weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
+         explain_claim_limits, graphs_consistent_cxx]

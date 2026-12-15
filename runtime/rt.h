@@ -12,6 +12,8 @@ constexpr uint32_t kMaxEvents = 1 << 16;
 constexpr uint32_t kMaxLocs = 4096;
 constexpr int kMaxReach = 64;
 constexpr int kMaxIgnore = 32;
+constexpr int kMaxObs = 32;          // ADBG_OBSERVE values per execution
+constexpr uint32_t kMaxOutcomes = 4096;
 
 enum Order : uint8_t { Relaxed = 0, Consume = 1, Acquire = 2, Release = 3, AcqRel = 4, SeqCst = 5 };
 inline bool isAcq(int o) { return o == Acquire || o == Consume || o == AcqRel || o == SeqCst; }
@@ -19,7 +21,7 @@ inline bool isRel(int o) { return o == Release || o == AcqRel || o == SeqCst; }
 
 enum EvKind : uint8_t {
   EvLoad, EvStore, EvRmw, EvCasFail, EvFence, EvRead, EvWrite,
-  EvSpawn, EvStart, EvEnd, EvJoin, EvLock, EvUnlock, EvWait, EvNotify, EvAssert,
+  EvSpawn, EvStart, EvEnd, EvJoin, EvLock, EvUnlock, EvWait, EvNotify, EvAssert, EvFree,
 };
 
 enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, CapCert = 16 };
@@ -33,11 +35,14 @@ struct Choice {
   uint8_t kind;
 };
 
+enum { RmwPairsNone, RmwPairsCas, RmwPairsAll };
+
 struct Event {
   int32_t tid;
   uint8_t kind, order;
   uint8_t stale;      // a load returned a value that was not the newest in modification order
   uint8_t racy;       // access inside an adbg::RacyScope
+  uint8_t pair;       // --model mca: an RMW the hardware runs as a load/store-exclusive pair
   int32_t loc;        // index into Shared::locs, -1 if none
   uint64_t addr, size;
   uint64_t value;     // value read or written
@@ -59,6 +64,14 @@ struct LocInfo {
 struct Reach {
   const char *name, *src;
   bool hit;
+};
+
+// A distinct outcome: the ADBG_OBSERVE values of an execution, in the order
+// first observed. Names live in the test binary image.
+struct Outcome {
+  uint32_t n;
+  const char *names[kMaxObs];
+  int64_t vals[kMaxObs];
 };
 
 // --model c++: values written to one atomic location, offered to loads as
@@ -123,11 +136,17 @@ struct Shared {
   uint64_t ignored[kMaxIgnore];         // executions each --ignore spec matched
   uint32_t ignoredNow;                  // specs matched in this execution
   bool ignoredDrop;                     // this execution was dropped by --ignore
+
+  Outcome obs;                          // this execution's ADBG_OBSERVE values
+  uint32_t noutcomes;
+  bool outcomesFull;                    // more than kMaxOutcomes distinct outcomes
+  Outcome outcomes[kMaxOutcomes];
 };
 
 struct Options {
   bool cxx = false;          // --model c++ or mca: loads may read later writes (load buffering)
   bool mca = false;          // --model mca: writes reach all other threads at once
+  int rmwPairs = 0;          // --model mca: which RMWs are exclusive pairs (RmwPairs*)
   int bound = 2;             // preemption bound for the schedule search, -1 = unbounded
   uint64_t maxExecs = 1000000;
   uint64_t maxSteps = 20000; // operations per execution
@@ -140,6 +159,7 @@ struct Options {
   int timeoutSec = 10;
   std::string hbA, hbB;      // happens-before query: every B must be preceded by some A
   std::string json;          // write JSON report here
+  std::string graphs;        // append each kept execution's graph here, one JSON object per line
   std::string coverage;      // write source lines of executed atomic operations here
   std::string test;          // only run this test
   std::string model = "rc11"; // --model as given
@@ -152,9 +172,12 @@ std::string addrName(uint64_t a); // symbol+offset or hex address
 
 // report.cpp
 void printReport(const Shared &S, const Options &O, const char *test, uint64_t execs, const std::string &output);
+// limits/how: a passing test's search limits and summary, as on the PASS line
 void writeJson(const Shared &S, const Options &O, const char *test, uint64_t execs,
-               uint64_t pruned, bool complete, const std::string &output);
+               uint64_t pruned, bool complete, const std::string &output,
+               const std::vector<std::string> *limits = nullptr, const std::string *how = nullptr);
 std::string eventText(const Shared &S, const Event &E);
+std::string graphJson(const Shared &S); // "locations":[...],"events":[...]
 const char *statusName(int s);
 
 } // namespace adbg
