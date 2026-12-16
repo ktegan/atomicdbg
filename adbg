@@ -112,7 +112,7 @@ def ignore_specs(args):
 
 def runtime_args(args):
     a = ["--model", args.model, "--bound", str(args.bound), "--max-execs", str(args.max_execs), "--max-steps", str(args.max_steps),
-         "--stale-repeat", str(args.stale_repeat), "--spurious", str(args.spurious), "--granule", str(args.granule),
+         "--stale-repeat", str(args.stale_repeat), "--spurious", str(args.spurious), "--promise-events", str(args.promise_events), "--granule", str(args.granule),
          "--timeout", str(args.timeout)]
     if args.time: a += ["--time", str(args.time)]
     if args.test: a += ["--test", args.test]
@@ -347,6 +347,9 @@ def add_run(p):
                    help="raise the preemption bound from 0 until SEC seconds are spent (overrides --bound)")
     p.add_argument("--stale-repeat", type=int, default=2, help="stale reads of one location in a row per thread")
     p.add_argument("--spurious", type=int, default=1, help="spurious compare_exchange_weak failures in a row")
+    p.add_argument("--promise-events", type=int, default=0,
+                   help="--model c++: drop executions where a value read from a later write stays unwritten for "
+                        "N events (0: no limit); lets looping programs finish, reported as a limit")
     p.add_argument("--granule", type=int, default=8, help="tearing unit for racy scopes (1,2,4,8)")
     p.add_argument("--timeout", type=int, default=10)
     p.add_argument("--opt", default="-O0", help="optimization level for the test build (-O0 keeps source order)")

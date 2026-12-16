@@ -131,6 +131,15 @@ def graphs_consistent_cxx():
         return rc == 0 and " 0 inconsistent" in out, out[-500:]
 
 
+def promise_events_limit():
+    # the cap is off by default and reported when it cut a search
+    lb = ROOT / "tests" / "litmus" / "lb.cpp"
+    a = ["check", lb, "--test", "lb_acq_rel_cxx", "--model", "c++", "--bound", "-1"]
+    _, off = adbg(*a)
+    _, on = adbg(*a, "--promise-events", "3")
+    return "(exhaustive)" in off and "exhaustive up to 3 events" in on and "(--promise-events)" in on, off + on
+
+
 CASES = [hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
-         explain_claim_limits, graphs_consistent_cxx]
+         explain_claim_limits, graphs_consistent_cxx, promise_events_limit]

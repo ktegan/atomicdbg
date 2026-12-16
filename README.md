@@ -96,6 +96,13 @@ parallel, longest first by the times of the previous run.
 - `--max-steps`, `--max-execs`, `--timeout`: limits on executions.
 - `--stale-repeat N`: how many stale reads of one location a thread may make
   in a row, default 2.
+- `--promise-events N`: with `--model c++` and the models built on it, drop
+  an execution once a value read from a later write has stayed unwritten
+  for N events (default 0, no limit). Looping code otherwise keeps guessing
+  values that no thread can write and stops at `--max-execs`; with
+  `--promise-events 10` the seqlocks in `examples/seqlock_cases.c` finish,
+  exhaustive up to that limit. Load buffering in the litmus corpus needs up
+  to 21 events, counting thread start-up.
 - `--spurious N`: how many times in a row a `compare_exchange_weak` may fail
   spuriously, or a condition variable wait may wake spuriously, default 1.
 - `--granule`: unit size for racy scopes.
@@ -318,7 +325,10 @@ or RISC-V as compiled.
     depth-first search. Each execution runs in a forked child process
     (about 1 ms each); `--max-execs` counts discarded executions too.
   - **Pruning:** interleavings that reach an execution graph already
-    explored, with at least as many preemptions left, are skipped.
+    explored, with at least as many preemptions left, are skipped. The
+    result line counts distinct complete execution graphs (each thread's
+    events, what each read read from, and the modification order of each
+    location), as herd7 and GenMC count executions.
   - **Mixed sizes:** a load that overlaps atomic locations of other sizes
     (as `std::shared_ptr` reads both counts at once) reads the newest value
     of each. Atomic locations never written are dropped when a differently

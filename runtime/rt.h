@@ -24,7 +24,7 @@ enum EvKind : uint8_t {
   EvSpawn, EvStart, EvEnd, EvJoin, EvLock, EvUnlock, EvWait, EvNotify, EvAssert, EvFree,
 };
 
-enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, CapCert = 16 };
+enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, CapCert = 16, CapPromise = 32 };
 enum Status : int32_t { StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang, StBound, StError, StRedundant,
                        StCert }; // StCert: stopped for a certification (Shared::certReq)
 
@@ -153,6 +153,7 @@ struct Options {
   uint64_t randomRuns = 0;   // > 0: random sampling instead of systematic search
   uint64_t seed = 1;
   int staleRepeat = 2;       // stale reads of one location a thread may make in a row
+  int promiseEvents = 0;     // --model c++: events an execution may run while a promise is open (0: any)
   int spurious = 1;          // times in a row a compare_exchange_weak may fail spuriously
   int timeSec = 0;           // > 0: raise the preemption bound from 0 until this budget is spent
   int racyGranule = 8;       // bytes per independently-torn unit in racy scopes

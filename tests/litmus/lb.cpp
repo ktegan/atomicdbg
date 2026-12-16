@@ -50,6 +50,22 @@ ADBG_TEST(lb_acq_fence_cxx) {
   ADBG_ASSERT(!(r1 == 1 && r2 == 1), "load buffering");
 }
 
+// Three threads, acq_rel fences: each fence synchronizes with the previous
+// thread's, so the cycle would make happens-before cyclic. A fence that
+// acquires late has already released through its thread's store.
+// args lb3_fences_cxx: --model c++
+ADBG_TEST(lb3_fences_cxx) {
+  atomic<int> x{0}, y{0}, z{0};
+  int r1 = 0, r2 = 0, r3 = 0;
+  auto f = [] { atomic_thread_fence(memory_order_acq_rel); };
+  thread a([&] { r1 = x.load(RLX); f(); y.store(1, RLX); });
+  thread b([&] { r2 = y.load(RLX); f(); z.store(1, RLX); });
+  thread c([&] { r3 = z.load(RLX); f(); x.store(1, RLX); });
+  a.join(); b.join(); c.join();
+  ADBG_ASSERT(!(r1 == 1 && r2 == 1 && r3 == 1), "load buffering");
+  ADBG_REACHABLE(r1 == 1 && r2 == 1, "two of three");
+}
+
 // Values are not made up: each thread copies the other's value.
 // args no_thin_air_cxx: --model c++
 ADBG_TEST(no_thin_air_cxx) {

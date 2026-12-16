@@ -42,7 +42,7 @@ def check_graphs(path, tests):
 
 
 def herd(path, cat, t=None, arch=None, work=None):
-    """States herd7 allows. With arch, test t is translated to that
+    """States herd7 allows and its number of executions. With arch, test t is translated to that
     architecture first and register names are mapped back."""
     names = {}
     if arch:
@@ -59,7 +59,9 @@ def herd(path, cat, t=None, arch=None, work=None):
         if l.startswith("States "):
             n = int(l.split()[1])
             states = {frozenset((names.get(k, k), v) for k, v in state(x)) for x in lines[i + 1:i + 1 + n]}
-            return dict(states=states, undef=any(x.strip() in ("Undef", "Flag *undef*") for x in lines))
+            pn = re.search(r"Positive: (\d+) Negative: (\d+)", r.stdout)
+            return dict(states=states, undef=any(x.strip() in ("Undef", "Flag *undef*") for x in lines),
+                        execs=pn and int(pn[1]) + int(pn[2]))
     return dict(error=(r.stderr or r.stdout).strip()[-300:])
 
 
@@ -93,7 +95,7 @@ def run_adbg(tests, model, work, check):
     res, cur = {}, None
     for l in r.stdout.splitlines():
         if m := re.match(r"PASS  (\S+)  (\d+) executions \((.*?)\)", l):
-            cur = res[m[1]] = dict(status="ok", states=set(), how=m[3])
+            cur = res[m[1]] = dict(status="ok", states=set(), how=m[3], execs=int(m[2]))
         elif m := re.match(r"FAIL  (\S+)  \((\w+),", l):
             cur = res[m[1]] = dict(status=m[2])
         elif m := re.match(r"INCOMPLETE  (\S+)", l):
@@ -180,6 +182,7 @@ def main():
     for tag, (t, f, _) in tests.items():
         h, d, name = hres[tag], adbg.get(tag, dict(status="missing")), t["name"]
         results[name] = dict(file=str(f), adbg_status=d["status"], adbg_how=d.get("how", ""),
+                             adbg_execs=d.get("execs"), herd_execs=h.get("execs"),
                              adbg=sorted(fmt(x) for x in d.get("states", ())),
                              herd=sorted(fmt(x) for x in h.get("states", ())))
         if h.get("unsupported"): kind, info = "not_translated", h["error"]
@@ -195,6 +198,8 @@ def main():
                 kind = "unsound" if extra else "incomplete" if missing else "match"
             info = "; ".join([f"atomicdbg only: {fmt(s)}" for s in extra] + [f"herd only: {fmt(s)}" for s in missing])
             if kind == "match" and "exhaustive" not in d.get("how", "exhaustive").split(" (")[0]: kind, info = "not_exhaustive", d["how"]
+            if kind == "match" and not a.arch and None not in (d.get("execs"), h.get("execs")) and d["execs"] != h["execs"]:
+                kind, info = "count_differs", f"atomicdbg {d['execs']} executions, herd7 {h['execs']}"
         if d.get("inconsistent") and kind == "match": kind, info = "inconsistent_graph", d["inconsistent"][0]
         counts[kind] = counts.get(kind, 0) + 1
         if kind != "match": diffs.append(dict(test=name, file=str(f), kind=kind, info=info, expected=expected.get(name)))
@@ -203,6 +208,7 @@ def main():
     for k, n in sorted(counts.items()): print(f"  {k}: {n}")
     if adbg.get("_unreadable"): print(f"  execution graphs cut off and not checked: {adbg['_unreadable']}")
     benign = {"not_translated", "allows_more_than_hardware"}
+    if a.arch: benign.add("race_extra")  # a C++ data race stays undefined behaviour; hardware models have no races
     new = [x for x in diffs if not x["expected"] and x["kind"] not in benign]
     for x in new[:40]: print(f"  NEW {x['kind']}  {x['test']}  {x['info'][:300]}")
     if len(new) > 40: print(f"  ... {len(new) - 40} more")

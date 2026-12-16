@@ -514,6 +514,8 @@ void signalDone() {
   if (doneFd[1] >= 0) real_syscall(SYS_write, doneFd[1], &c, 1);
 }
 
+bool foundBefore();
+
 [[noreturn]] void finish(int st, const char *src, const char *fmt, ...) {
   char msg[sizeof S->msg];
   va_list ap;
@@ -539,6 +541,10 @@ void signalDone() {
              "in libstdc++ itself (see README); --ignore %s skips these executions", kIgnoreNotify);
   }
   if (st == StOk && !S->certifying) addOutcome();
+  if (st == StOk && !S->certifying && !S->random && foundBefore()) {
+    st = StRedundant;
+    snprintf(msg, sizeof msg, "an execution found before");
+  }
   S->status = st;
   S->failSrc = src;
   memcpy(S->msg, msg, sizeof msg);
@@ -629,7 +635,12 @@ const char *waitDesc(Thread *t) {
 struct Visited { uint64_t key; uint32_t gen; int32_t preempt; };
 constexpr size_t kVisited = 1 << 22;
 Visited *V;        // shared with the parent
-uint32_t vGen;     // current search
+uint32_t vGen;     // current round of the search
+// Execution graphs found by the current search, across its rounds.
+struct Found { uint64_t key; uint32_t gen; };
+constexpr size_t kFound = 1 << 20;
+Found *F;          // shared with the parent
+uint32_t sGen;     // current search
 std::vector<std::pair<int, uint32_t>> evId; // event -> (thread, index in thread)
 uint32_t folded;   // events already folded into thread hashes
 
@@ -643,14 +654,20 @@ uint64_t mix(uint64_t a, uint64_t b) { return mix(a ^ mix(b)); }
 
 uint64_t ident(int ev) { return ev < 0 ? (uint64_t)(ev + 3) : mix(evId[ev].first + 16, evId[ev].second); }
 
+uint64_t eventHash(const Event &e) {
+  uint64_t k = mix(e.kind | e.order << 8 | e.racy << 16 | (uint64_t)(e.other + 1) << 24, e.addr);
+  k = mix(k, e.size ^ mix(e.value, e.old));
+  return mix(k, ident(e.rf) ^ mix(ident(e.sync)));
+}
+
 void foldEvents() {
-  for (; folded < S->nevents; ++folded) {
-    const Event &e = S->events[folded];
-    uint64_t k = mix(e.kind | e.order << 8 | e.racy << 16 | (uint64_t)(e.other + 1) << 24, e.addr);
-    k = mix(k, e.size ^ mix(e.value, e.old));
-    k = mix(k, ident(e.rf) ^ mix(ident(e.sync)));
-    T[e.tid]->h = mix(T[e.tid]->h, k);
-  }
+  for (; folded < S->nevents; ++folded) T[S->events[folded].tid]->h = mix(T[S->events[folded].tid]->h, eventHash(S->events[folded]));
+}
+
+uint64_t moHash(const Loc &L) {
+  uint64_t m = L.addr;
+  for (int w : L.mo) m = mix(m, W[w].ev >= 0 ? ident(W[w].ev) : mix(W[w].tid + 7, W[w].val));
+  return m;
 }
 
 uint64_t stateHash() {
@@ -672,12 +689,31 @@ uint64_t stateHash() {
     h += mix(ph);
   }
   for (const Deferred &d : deferred) h = mix(h, d.st | (uint64_t)d.failEvent << 8);
-  for (Loc *L : LocById) {
-    uint64_t m = L->addr;
-    for (int w : L->mo) m = mix(m, W[w].ev >= 0 ? ident(W[w].ev) : mix(W[w].tid + 7, W[w].val));
-    h += m;
-  }
+  for (Loc *L : LocById) h += moHash(*L);
   return h;
+}
+
+// True if the search found this execution graph before, e.g. in an earlier round.
+bool foundBefore() {
+  // Hashed afresh: keeping a promise sets a read's rf and sync after the
+  // read was folded into its thread's hash. Plain accesses (logged for
+  // --graphs) and frees are left out: race-free plain reads follow from the
+  // rest, and heap addresses depend on the order threads allocated in.
+  std::vector<uint64_t> th(nthreads);
+  for (uint32_t i = 0; i < S->nevents; ++i) {
+    const Event &e = S->events[i];
+    if (e.kind == EvFree || ((e.kind == EvRead || e.kind == EvWrite) && !e.racy)) continue;
+    th[e.tid] = mix(th[e.tid], eventHash(e));
+  }
+  uint64_t h = 0;
+  for (int i = 0; i < nthreads; ++i) h += mix(th[i], i);
+  for (Loc *L : AllLocs) h += moHash(*L);
+  for (size_t i = h % kFound, probe = 0; probe < 64; ++probe, i = (i + 1) % kFound) {
+    Found &f = F[i];
+    if (f.gen != sGen) { f = {h, sGen}; return false; }
+    if (f.key == h) return true;
+  }
+  return false;
 }
 
 // Records the current state; true if it was explored before with at most
@@ -724,9 +760,14 @@ void markSpread() {
 
 // Discards the execution once no thread can still keep some promise: one
 // that may write and may depend on the first read, now or through what a
-// thread that depends on it passed on, or still may (running, or not joined).
+// thread that depends on it passed on, or still may (running, or not joined);
+// or once a promise stays open for --promise-events events.
 void checkKeepable() {
   for (const Promise &p : Promises) {
+    if (O.promiseEvents && !S->certifying && S->nevents - p.rd[0].ev > (uint32_t)O.promiseEvents) {
+      S->capped |= CapPromise;
+      finish(StRedundant, nullptr, "a promise stayed open for --promise-events events");
+    }
     bool live = p.spread, can = false;
     for (int u = 0; u < nthreads && !live; ++u) live = (T[u]->st != Finished || !T[u]->joined) && mayDepend(u, p);
     for (int u = 0; u < nthreads && live && !can; ++u) can = mayWrite(u, p.rd[0].tid, p.rd[0].clk);
@@ -1472,7 +1513,16 @@ bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
   }
   for (const Deferred &d : deferred)
     if (d.st == StRace && d.raceTid == tid && d.raceEv > at && msg.c[d.tid] >= d.clk) return false;
+  // An acq_rel fence or RMW at `at` also releases msg, through the writes
+  // that carry its release: none may have been read by another thread yet.
+  for (const WriteRec &x : W)
+    if (x.tid == tid && x.relEv == at)
+      for (uint32_t e = x.ev + 1; e < S->nevents; ++e)
+        if (S->events[e].rf == x.ev && S->events[e].tid != tid) return false;
   if (!apply) return true;
+  for (WriteRec &x : W)
+    if (x.tid == tid && x.relEv == at) x.msg.join(msg);
+  if (t.fenceRelEv == at) t.fenceRel.join(msg);
   t.vc.join(msg);
   size_t first = std::lower_bound(Ops.begin(), Ops.end(), at, [](const AOp &o, int ev) { return o.ev < ev; }) - Ops.begin();
   for (size_t i = first; i < Ops.size(); ++i)
@@ -2185,6 +2235,8 @@ void usage() {
           "  --max-execs N       stop after N runs, discarded ones included (default 1000000)\n"
           "  --max-steps N       prune executions longer than N operations (default 20000)\n"
           "  --stale-repeat N    a thread may read stale values of one location N times in a row (default 2)\n"
+          "  --promise-events N  --model c++: drop executions where a load's value from a later write stays\n"
+          "                      unwritten for N events (default 0: no limit)\n"
           "  --spurious N        a compare_exchange_weak may fail spuriously N times in a row (default 1)\n"
           "  --time SEC          raise the preemption bound from 0 until SEC seconds are spent\n"
           "  --granule N         bytes per tearing unit in racy scopes: 1,2,4,8 (default 8)\n"
@@ -2225,6 +2277,7 @@ bool parseArgs(int argc, char **argv) {
     else if (a == "--max-execs") O.maxExecs = parseNum(next());
     else if (a == "--max-steps") O.maxSteps = parseNum(next());
     else if (a == "--stale-repeat") O.staleRepeat = atoi(next());
+    else if (a == "--promise-events") O.promiseEvents = atoi(next());
     else if (a == "--spurious") O.spurious = atoi(next());
     else if (a == "--time") O.timeSec = atoi(next());
     else if (a == "--granule") O.racyGranule = atoi(next());
@@ -2383,7 +2436,7 @@ struct Search {
 // Depth-first search over all choices with the current preemption bound,
 // until a failure, the end of the search, --max-execs or `deadline`.
 void search(const Test &t, int outFd, Search &r, double deadline) {
-  ++vGen;
+  ++vGen, ++sGen;
   S->prefixLen = 0;
   S->boundHit = false;
   r.rounds = 0;
@@ -2492,6 +2545,7 @@ bool explore(const Test &t, int outFd) {
   add(S->capped & CapSpin, std::to_string(kSpinCap) + " continued spin loop iterations");
   add(S->capped & CapFuture, std::to_string(kMaxFutureVals) + " values per location and " + std::to_string(kMaxRounds) +
                                  " rounds for later writes (--model c++)");
+  add(S->capped & CapPromise, std::to_string(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
   add(S->capped & CapCert, std::to_string(kCertRuns) + " executions per certification (--model c++)");
   std::string how = S->random ? "random sample"
                     : exhaustive ? "exhaustive"
@@ -3278,7 +3332,8 @@ int main(int argc, char **argv) {
   S = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   V = (Visited *)mmap(nullptr, sizeof(Visited) * kVisited, PROT_READ | PROT_WRITE,
                       MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (S == MAP_FAILED || V == MAP_FAILED) { perror("mmap"); return 2; }
+  F = (Found *)mmap(nullptr, sizeof(Found) * kFound, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (S == MAP_FAILED || V == MAP_FAILED || F == MAP_FAILED) { perror("mmap"); return 2; }
   int outFd = memfd_create("adbg-output", 0);
   int failed = 0, ran = 0;
   for (const Test &t : tests()) {

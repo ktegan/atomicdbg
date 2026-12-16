@@ -53,9 +53,9 @@ How these were reached:
   loop, and GenMC's are unbounded. For the litmus versions, atomicdbg
   `--model rc11` and `--model c++` (which adds load buffering) produce the
   same outcome sets as herd7 with `rc11-cpp20.cat` and
-  `cpp20-promising.cat`. On the looping C file, `--model c++` gives the
-  same failures but stops at `--max-execs` on the passing variants (see
-  Limits).
+  `cpp20-promising.cat`. On the looping C file, `--model c++
+  --promise-events 10` gives the same verdict on all ten variants, and
+  finds no execution that rc11 does not have (see Limits).
 - **Compiler + hardware.** atomicdbg `--model x86/aarch64/riscv` on the
   litmus tests. On AArch64 and RISC-V its outcome sets equal herd7's on the
   textbook mappings, except that `--model aarch64` also allows what an
@@ -136,11 +136,14 @@ standard leaves the door open for a compiler to break it.
 - The C file's passes are exhaustive only up to `--stale-repeat 2`, and
   only for one writer making two updates. The litmus versions are
   exhaustive, but use one update and one reader attempt.
-- `--model c++` (load buffering) on the looping C file stops at
-  `--max-execs` without being exhaustive. It finds 2419 executions to
-  rc11's 2418 and discards about a million redundant runs. Its verdicts on
-  the passing variants rest on the litmus versions, where it is exhaustive
-  and matches herd7.
+- `--model c++` (load buffering) on the looping C file needs
+  `--promise-events`: without it, the reader's loads keep guessing values
+  that the writer, which never reads what the reader writes, cannot write in
+  response, and the search stops at `--max-execs`. With
+  `--promise-events 10` the passing variants are exhaustive up to that
+  limit too (about an hour each). Load buffering that needs a guessed value
+  to stay unwritten for more than 10 events is not covered there; on the
+  litmus versions `--model c++` has no such limit.
 - No AArch64 or RISC-V hardware was available. Those columns rest on the
   vendors' models as herd7 implements them, not on observation.
 - The compiled-code columns are for one compiler version and these flags.
@@ -150,6 +153,7 @@ standard leaves the door open for a compiler to break it.
 
 ```
 validate/cases.py examples/seqlock_cases.c                 # atomicdbg vs GenMC
+./adbg check examples/seqlock_cases.c --model c++ --bound -1 --promise-events 10 --max-execs 100000000
 ./adbg stress examples/seqlock_cases.c --time 10           # this machine
 validate/herd_diff.py --model rc11 --report r.json validate/seqlock
 validate/herd_diff.py --arch aarch64 --report a.json validate/seqlock

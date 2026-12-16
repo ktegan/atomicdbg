@@ -15,7 +15,7 @@ report, so pass `--test` to choose one.
 | `model` | `--model` as given: `rc11`, `c++`, `mca` or a hardware name (`x86`, `aarch64`, `arm64`, `riscv`, `power`, `armv7`) |
 | `base_model` | the model it means: `rc11`, `c++` or `mca` |
 | `ignored[]` | `{spec, executions}` per `--ignore` spec: how many executions it matched |
-| `executions`, `pruned`, `complete`, `exhaustive`, `preemption_bound` | search statistics. `complete` is true when the search finished; `exhaustive` when, in addition, no preemption bound, stale-read, spurious-failure, spin or later-write-value cap and no `--max-steps` cut off any execution |
+| `executions`, `pruned`, `complete`, `exhaustive`, `preemption_bound` | search statistics. `complete` is true when the search finished; `exhaustive` when, in addition, no preemption bound, stale-read, spurious-failure, spin, later-write-value or `--promise-events` cap and no `--max-steps` cut off any execution |
 | `limits[]`, `how` | for a passing test: the caps the search ran into (the same text as the PASS line, e.g. `2 stale reads in a row (--stale-repeat)`), and the summary of how far the search went (`exhaustive`, `exhaustive up to ...`, `stopped at --max-execs, ...`) |
 | `hb_query` | `{a, b, checks}` when `--hb` was given |
 | `fail_src`, `fail_event` | where the failure happened (src object, event id, or -1) |

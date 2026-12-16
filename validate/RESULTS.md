@@ -47,7 +47,9 @@ the expected verdict on all ten seqlock variants. `docs/seqlock.md` has
 every layer for these variants, including the litmus versions on each
 hardware model, the compiled code, and stress runs on this machine.
 
-`--model c++` and the hardware models do not finish on looping programs:
-they find the rc11 executions, then explore guessed future values that no
-thread can confirm, until `--max-execs`. Their verdicts on loops rest on the
-litmus versions, where they are exhaustive.
+`--model c++ --promise-events 10` gives the same verdicts on all ten
+variants. On the four passing ones it finds the same number of distinct
+executions as `--model rc11` (1634, 1634, 1626, 1626): load buffering adds
+none. Without `--promise-events`, `--model c++` and the hardware models do
+not finish on looping programs: the reader's loads keep guessing values no
+thread can write in response, until `--max-execs`.
