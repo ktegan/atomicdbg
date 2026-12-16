@@ -46,8 +46,14 @@ seqlock writer.
 | check | tests | result |
 |---|---|---|
 | `compiled.py` (clang -O2 assembly on herd7's models), RMW corpus | 2033 × aarch64, riscv, x86 | 0 states outside atomicdbg's |
-| `compiled.py`, MP/SB subset of the main corpus | 60 × aarch64, riscv, x86 | 0 states outside atomicdbg's |
-| `hw_run.py` (litmus7 on this x86 machine), MP/SB subset | 60 tests, 120M iterations | 0 states outside atomicdbg's |
+| `compiled.py`, main corpus | 4768 × aarch64 (v8.0 and v8.1 LSE), riscv, x86; 4745–4748 compiled and run per target | 0 states outside atomicdbg's |
+| `hw_run.py` (litmus7 on this x86 machine), main corpus | 4749 tests, 5374M iterations | 0 states outside atomicdbg's; 2645 tests had allowed states not seen |
+
+`compiled.py` skips about 20 tests per target: atomicdbg has no result for
+them (its own tests are not translated, or herd7 errors), herd7 rejects the
+assembly, or the C is not valid for the compiler (writes through const
+pointers, atomic operations on plain locations). `hw_run.py` could not build
+one test (C05).
 
 ## Programs with loops
 
@@ -57,9 +63,11 @@ the expected verdict on all ten seqlock variants. `docs/seqlock.md` has
 every layer for these variants, including the litmus versions on each
 hardware model, the compiled code, and stress runs on this machine.
 
-`--model c++ --promise-events 10` gives the same verdicts on all ten
-variants. On the four passing ones it finds the same number of distinct
-executions as `--model rc11` (1634, 1634, 1626, 1626): load buffering adds
-none. Without `--promise-events`, `--model c++` and the hardware models do
-not finish on looping programs: the reader's loads keep guessing values no
-thread can write in response, until `--max-execs`.
+`--model c++` gives the same verdicts on all ten variants, exhaustively (up
+to 2 stale reads in a row) in about 15 minutes for all ten: the promise
+analysis clears the reader's loads. On the four passing ones it finds the
+same number of distinct executions as `--model rc11` (1634, 1634, 1626,
+1626): load buffering adds none. Where the analysis cannot clear a looping
+reader's loads (the reader's own writes reach the writer, as with
+`fetch_add(0)` in `read_dont_modify_write`), a search that passes does not
+finish without `--promise-events`.
