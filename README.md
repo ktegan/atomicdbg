@@ -248,7 +248,10 @@ or RISC-V as compiled.
     means the analysis covered every read; `--no-promise-analysis` offers
     promises everywhere. At run time each cleared read is checked: if
     another thread reads a later write of its thread, or the thread starts
-    one, the run fails with "the promise analysis is wrong".
+    one, the run fails with "the promise analysis is wrong". Under a
+    preemption bound the analysis can change which executions fit in the
+    bound (a value from a later write can stand in for a preemption); the
+    executions found without a bound are the same.
     `validate/fuzz.py` compares the results with and without the analysis
     on generated programs and the litmus corpus, and checks that planted
     analysis bugs are caught. Without the analysis a seqlock reader's retry

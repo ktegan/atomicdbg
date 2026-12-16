@@ -299,6 +299,11 @@ def differential(src, extra, env, timeout=RUN_TIMEOUT):
         if limited:
             results[t] = dict(fast=f, slow=s, inconclusive="--max-execs")
             continue
+        # Which executions fit in a preemption bound depends on where values
+        # from later writes are offered: they stand in for preemptions.
+        if " preemptions" in f.get("how", "") + s.get("how", ""):
+            results[t] = dict(fast=f, slow=s, inconclusive="preemption bound")
+            continue
         # Caps on promises that only the search without the analysis hit can
         # only have hidden executions from it.
         capped = [c for c in PROMISE_CAPS if c in s.get("how", "") and c not in f.get("how", "")]
@@ -408,7 +413,7 @@ class Fuzz:
     def configs(self, seed):
         """Search settings for a generated test: exhaustive, plus one variation."""
         r = random.Random(seed * 7 + 1)
-        alt = r.choice([["--stale-repeat", "1"], ["--stale-repeat", "3"], ["--bound", "1"], ["--model", "power"]])
+        alt = r.choice([["--stale-repeat", "1"], ["--stale-repeat", "3"], ["--model", "power"]])
         return [["--bound", "-1", "--max-execs", "50000"], ["--bound", "-1", "--max-execs", "50000", *alt]]
 
     def run_generated(self, phase, seed, env=None):
