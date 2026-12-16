@@ -1,0 +1,765 @@
+// Which atomic reads need promises under --model c++.
+//
+// A read r of thread R takes a value from a later write only if that write
+// depends on r: R writes something after r that another thread reads, and
+// that thread (or one it passes it on to) then makes the write. So r needs
+// no promises if nothing R may write after r -- in program order, through
+// calls and returns -- may be read by another thread, and R starts no thread
+// after r. Promises at such reads stay open until every thread that could
+// keep them finishes, which in loops (a seqlock reader) is most of the cost.
+//
+// Points-to is inclusion-based (Andersen), context-insensitive and
+// field-sensitive by byte offset, over abstract objects: globals, stack
+// slots, allocation sites and functions. Whatever the analysis cannot follow
+// -- calls to external functions it does not know, integers turned into
+// pointers, inline assembly -- yields an unknown object that may be any
+// object, and a verdict that depends on one is Unknown, with the reason.
+// Assumes the module is the whole instrumented program (the runtime checks
+// that only one module registered) and that uninstrumented code calls back
+// into it only through function pointers it was given.
+//
+// ADBG_ANALYSIS_MUTANT=n plants bug n, for checking that the differential
+// tests (validate/fuzz.py) catch analysis bugs: 1 stores through loaded
+// pointers lost, 2 a thread's own reads ignored, 3 memcpy lost, 4 indirect
+// calls lost, 5 callees' effects lost, 6 branches and loops after the read
+// ignored, 7 callers' rest ignored, 8 every read pruned.
+
+#include "PromiseAnalysis.h"
+#include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Demangle/Demangle.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Operator.h"
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <set>
+
+using namespace llvm;
+
+namespace adbg {
+namespace {
+
+constexpr int64_t Any = INT64_MIN; // an unknown offset into the object
+
+struct Cell {
+  int obj;
+  int64_t off;
+  bool operator<(const Cell &o) const { return obj != o.obj ? obj < o.obj : off < o.off; }
+};
+using Pts = std::set<Cell>;
+
+struct Object {
+  enum Kind { Global, Stack, Heap, Func, Unknown } kind;
+  const Value *v;                                    // global, alloca, allocating call or function
+  std::string why;                                   // Unknown: what the analysis could not follow
+  std::map<int64_t, std::pair<uint64_t, Pts>> mem;   // contents: offset -> (bytes, pointers)
+  std::string escaped;                               // reason, if code the analysis cannot see may reach it
+  bool shared = true;                                // false for stack slots whose address is never captured
+};
+
+struct Effects {
+  std::set<int> rd, wr; // objects read and written
+  bool spawn = false;   // starts a thread
+  int unknown = -1;     // an Unknown object: calls code the analysis cannot see (also in rd and wr)
+  bool add(const Effects &o) {
+    size_t n = rd.size() + wr.size();
+    rd.insert(o.rd.begin(), o.rd.end());
+    wr.insert(o.wr.begin(), o.wr.end());
+    bool grew = rd.size() + wr.size() != n || (o.spawn && !spawn) || (o.unknown >= 0 && unknown < 0);
+    spawn |= o.spawn;
+    if (unknown < 0) unknown = o.unknown;
+    return grew;
+  }
+};
+
+bool named(StringRef N, std::initializer_list<const char *> L) {
+  for (const char *s : L)
+    if (N == s) return true;
+  return false;
+}
+
+// External functions with no effect on the test's memory that matters here.
+bool noEffect(StringRef N) {
+  return N.starts_with("__adbg_") || (N.starts_with("_ZSt") && N.contains("__throw_")) || N.starts_with("_ZdlPv") ||
+         N.starts_with("_ZdaPv") || N.starts_with("__cxa_") ||
+         named(N, {"free", "printf", "puts", "putchar", "fprintf", "fputs", "fflush", "abort", "exit", "_exit",
+                   "__assert_fail", "__gxx_personality_v0", "_ZSt9terminatev", "_ZSt21__glibcxx_assert_failPKciS0_S0_",
+                   "_ZNSt6thread6_StateD2Ev", "_ZNSt6thread4joinEv",
+                   "_ZNSt6thread6detachEv", "pthread_self", "pthread_equal", "sched_yield", "usleep",
+                   "nanosleep", "sleep"});
+}
+bool allocates(StringRef N) {
+  return N.starts_with("_Znwm") || N.starts_with("_Znam") ||
+         named(N, {"malloc", "calloc", "aligned_alloc", "__cxa_allocate_exception"});
+}
+// Read their pointer arguments.
+bool readsArgs(StringRef N) {
+  return named(N, {"strlen", "strnlen", "strcmp", "strncmp", "memcmp", "bcmp", "memchr", "strchr", "nanosleep",
+                   "pthread_join", "printf", "puts", "fprintf", "fputs"});
+}
+// Read and write the object their first argument points to (locks).
+bool locks(StringRef N) {
+  return N.starts_with("pthread_mutex_") || N.starts_with("pthread_cond_") || N.starts_with("pthread_rwlock_") ||
+         N.starts_with("pthread_spin_") || N.starts_with("sem_") || N.starts_with("__cxa_guard_");
+}
+
+struct Analysis {
+  Module &M;
+  const DataLayout &DL;
+  std::function<std::string(const Instruction *)> where;
+  int mutant = 0;
+
+  std::vector<Object> Objs;
+  DenseMap<const Value *, int> ObjOf;
+  std::map<std::string, int> UnknownOf;
+  DenseMap<const Value *, Pts> P;
+  DenseMap<const Function *, Pts> Ret;
+  std::string giveUp; // set if the module as a whole is beyond the analysis
+  bool changed = false;
+  int excObj; // all exception objects
+
+  Analysis(Module &M, std::function<std::string(const Instruction *)> where)
+      : M(M), DL(M.getDataLayout()), where(where) {
+    if (const char *s = getenv("ADBG_ANALYSIS_MUTANT")) mutant = atoi(s);
+    excObj = newObj(Object::Heap, nullptr);
+  }
+
+  int newObj(Object::Kind k, const Value *v) {
+    Objs.push_back({k, v, "", {}, "", true});
+    return Objs.size() - 1;
+  }
+  int obj(Object::Kind k, const Value *v) {
+    auto [it, fresh] = ObjOf.try_emplace(v, 0);
+    if (fresh) it->second = newObj(k, v);
+    return it->second;
+  }
+  int unknown(const std::string &why) {
+    auto [it, fresh] = UnknownOf.try_emplace(why, 0);
+    if (fresh) {
+      it->second = newObj(Object::Unknown, nullptr);
+      Objs[it->second].why = why;
+    }
+    return it->second;
+  }
+  Pts unknownPts(const std::string &why) { return {{unknown(why), 0}}; }
+
+  std::string name(int o) {
+    const Object &x = Objs[o];
+    switch (x.kind) {
+    case Object::Global: return x.v->getName().str();
+    case Object::Func: return demangle(x.v->getName().str());
+    case Object::Stack: {
+      auto *A = cast<AllocaInst>(x.v);
+      StringRef N = A->getName();
+      return (N.empty() ? "a local" : N.str()) + " in " + demangle(A->getFunction()->getName().str());
+    }
+    case Object::Heap: return x.v ? "heap object allocated at " + where(cast<Instruction>(x.v)) : "an exception";
+    case Object::Unknown: return x.why;
+    }
+    return "?";
+  }
+
+  static Pts shift(const Pts &p, int64_t d) {
+    Pts r;
+    for (Cell c : p) r.insert({c.obj, c.off == Any || d == Any ? Any : c.off + d});
+    return r;
+  }
+  static void merge(Pts &d, const Pts &s) { d.insert(s.begin(), s.end()); }
+
+  void add(const Value *V, const Pts &p) {
+    if (p.empty()) return;
+    Pts &d = P[V];
+    size_t n = d.size();
+    d.insert(p.begin(), p.end());
+    changed |= d.size() != n;
+  }
+
+  Pts constPts(const Constant *C) {
+    if (auto *F = dyn_cast<Function>(C)) return {{obj(Object::Func, F), 0}};
+    if (auto *G = dyn_cast<GlobalVariable>(C)) return {{obj(Object::Global, G), 0}};
+    if (auto *GA = dyn_cast<GlobalAlias>(C)) return constPts(GA->getAliasee());
+    if (isa<ConstantData>(C) || isa<BlockAddress>(C)) return {};
+    if (auto *CE = dyn_cast<ConstantExpr>(C)) {
+      if (auto *G = dyn_cast<GEPOperator>(CE)) {
+        APInt Off(DL.getIndexTypeSizeInBits(G->getType()), 0);
+        return shift(constPts(cast<Constant>(G->getPointerOperand())), G->accumulateConstantOffset(DL, Off) ? Off.getSExtValue() : Any);
+      }
+      if (CE->getOpcode() == Instruction::IntToPtr && isa<ConstantInt>(CE->getOperand(0)))
+        return cast<ConstantInt>(CE->getOperand(0))->isZero() ? Pts{} : unknownPts("a constant integer used as a pointer");
+      if (CE->isCast()) return constPts(CE->getOperand(0));
+    }
+    Pts r;
+    for (const Use &U : C->operands()) merge(r, shift(constPts(cast<Constant>(U.get())), Any));
+    return r;
+  }
+
+  Pts pts(const Value *V) {
+    if (auto *C = dyn_cast<Constant>(V)) return constPts(C);
+    auto it = P.find(V);
+    return it == P.end() ? Pts{} : it->second;
+  }
+
+  // What a load of `bytes` bytes at c may yield.
+  Pts load(Cell c, uint64_t bytes) {
+    Object &o = Objs[c.obj];
+    if (o.kind == Object::Unknown) return {c};
+    Pts r;
+    for (auto &[off, e] : o.mem)
+      if (off == Any || c.off == Any || (off < c.off + (int64_t)bytes && off + (int64_t)e.first > c.off))
+        merge(r, e.second);
+    return r;
+  }
+
+  void store(Cell c, uint64_t bytes, const Pts &p) {
+    Object &o = Objs[c.obj];
+    if (o.kind == Object::Unknown) return escape(p, o.why);
+    if (o.kind == Object::Func || p.empty()) return;
+    auto &e = o.mem[c.off];
+    size_t n = e.second.size();
+    e.first = std::max(e.first, bytes);
+    e.second.insert(p.begin(), p.end());
+    changed |= e.second.size() != n;
+  }
+
+  // Code the analysis cannot see may reach the objects p points to.
+  void escape(const Pts &p, const std::string &why) {
+    for (Cell c : p) {
+      Object &o = Objs[c.obj];
+      if (o.kind == Object::Unknown || !o.escaped.empty()) continue;
+      o.escaped = why;
+      changed = true;
+    }
+  }
+
+  // Escaped objects may hold anything, and what they point to escapes too.
+  void spreadEscapes() {
+    for (size_t i = 0; i < Objs.size(); ++i) {
+      if (Objs[i].escaped.empty() || Objs[i].kind == Object::Unknown) continue;
+      std::string why = Objs[i].escaped;
+      if (Objs[i].kind == Object::Func) {
+        for (const Argument &A : cast<Function>(Objs[i].v)->args()) add(&A, unknownPts(why));
+        continue;
+      }
+      store({(int)i, Any}, 1, unknownPts(why));
+      Pts all = load({(int)i, Any}, 1);
+      escape(all, why);
+    }
+  }
+
+  // Copies `bytes` bytes (0: unknown) from src to dst.
+  void copy(const Value *Dst, const Value *Src, const Value *Len) {
+    auto *CI = dyn_cast<ConstantInt>(Len);
+    uint64_t n = CI ? CI->getZExtValue() : 0;
+    for (Cell s : pts(Src)) {
+      Object &so = Objs[s.obj];
+      std::vector<std::pair<int64_t, std::pair<uint64_t, Pts>>> parts;
+      if (so.kind == Object::Unknown) parts.push_back({Any, {1, {s}}});
+      else
+        for (auto &[off, e] : so.mem)
+          if (off == Any || s.off == Any || !n || (off < s.off + (int64_t)n && off + (int64_t)e.first > s.off))
+            parts.push_back({off, e});
+      for (Cell d : pts(Dst))
+        for (auto &[off, e] : parts) {
+          bool exact = n && off != Any && s.off != Any && d.off != Any && off >= s.off;
+          store({d.obj, exact ? d.off + off - s.off : Any}, e.first, e.second);
+        }
+    }
+  }
+
+  std::vector<const Function *> targets(const CallBase &CB, int *unknownTarget = nullptr) {
+    const Value *C = CB.getCalledOperand()->stripPointerCasts();
+    if (auto *F = dyn_cast<Function>(C)) return {F};
+    std::vector<const Function *> r;
+    if (mutant == 4) return r;
+    for (Cell c : pts(C)) {
+      if (Objs[c.obj].kind == Object::Func) r.push_back(cast<Function>(Objs[c.obj].v));
+      else if (Objs[c.obj].kind == Object::Unknown && unknownTarget) *unknownTarget = c.obj;
+    }
+    return r;
+  }
+
+  // Threads spawn call CB may start, binding their argument: per thread,
+  // the entries it runs one after another.
+  std::vector<std::set<const Function *>> spawned(const CallBase &CB) {
+    const Function *F = CB.getCalledFunction();
+    if (!F) return {};
+    std::vector<std::set<const Function *>> r;
+    if (F->getName() == "pthread_create") {
+      for (Cell c : pts(CB.getArgOperand(2)))
+        if (Objs[c.obj].kind == Object::Func) {
+          auto *E = cast<Function>(Objs[c.obj].v);
+          r.push_back({E});
+          if (E->arg_size()) add(E->getArg(0), pts(CB.getArgOperand(3)));
+        }
+    } else if (F->getName().starts_with("_ZNSt6thread15_M_start_thread")) {
+      // std::thread runs the virtual _M_run of the state its unique_ptr
+      // argument owns, then deletes it: every function of the state's vtable
+      // is taken as an entry. libstdc++ allocates the state in the function
+      // that calls _M_start_thread; states allocated there are the ones it
+      // passes, if pointers merged in shared helpers (unique_ptr<_State>)
+      // offer others too.
+      Pts states;
+      for (Cell u : pts(CB.getArgOperand(1))) merge(states, load(u, 8));
+      Pts here;
+      for (Cell s : states)
+        if (auto *A = dyn_cast_or_null<Instruction>(Objs[s.obj].v); A && A->getFunction() == CB.getFunction())
+          here.insert(s);
+      for (Cell s : here.empty() ? states : here) {
+        std::set<const Function *> run;
+        for (Cell vp : load(s, 8))
+          for (Cell f : load({vp.obj, Any}, 8))
+            if (Objs[f.obj].kind == Object::Func) {
+              auto *E = cast<Function>(Objs[f.obj].v);
+              run.insert(E);
+              if (E->arg_size()) add(E->getArg(0), {s});
+            }
+        if (!run.empty()) r.push_back(run);
+      }
+    }
+    return r;
+  }
+  static bool isSpawn(const Function *F) {
+    return F && (F->getName() == "pthread_create" || F->getName().starts_with("_ZNSt6thread15_M_start_thread"));
+  }
+
+  void unknownCall(const CallBase &CB, const std::string &what) {
+    std::string why = what + " at " + where(&CB);
+    if (!CB.getType()->isVoidTy()) add(&CB, unknownPts(why));
+    for (const Use &A : CB.args()) escape(pts(A.get()), why);
+  }
+
+  void intrinsic(const CallBase &CB, const Function *F) {
+    switch (F->getIntrinsicID()) {
+    case Intrinsic::memcpy:
+    case Intrinsic::memmove:
+    case Intrinsic::memcpy_inline:
+      if (mutant != 3) copy(CB.getArgOperand(0), CB.getArgOperand(1), CB.getArgOperand(2));
+      return;
+    case Intrinsic::threadlocal_address:
+    case Intrinsic::launder_invariant_group:
+    case Intrinsic::strip_invariant_group:
+    case Intrinsic::ptrmask:
+      return add(&CB, pts(CB.getArgOperand(0)));
+    case Intrinsic::vastart:
+    case Intrinsic::vacopy:
+      if (giveUp.empty()) giveUp = "variadic function " + demangle(CB.getFunction()->getName().str());
+      return;
+    default:
+      break;
+    }
+    if (CB.getType()->isPointerTy())
+      return unknownCall(CB, "intrinsic " + F->getName().str());
+    // Intrinsics without pointer results (lifetime, dbg, memset, assume...)
+    // create no pointers.
+  }
+
+  void call(const CallBase &CB) {
+    const Value *Callee = CB.getCalledOperand()->stripPointerCasts();
+    if (auto *IA = dyn_cast<InlineAsm>(Callee)) {
+      StringRef S = IA->getAsmString();
+      if (!S.trim().empty() && !S.contains("mfence") && !S.contains("lock") && giveUp.empty())
+        giveUp = "inline assembly at " + where(&CB);
+      return;
+    }
+    int unknownTarget = -1;
+    for (const Function *F : targets(CB, &unknownTarget)) {
+      if (!F->isDeclaration()) {
+        for (unsigned i = 0; i < CB.arg_size(); ++i) {
+          if (i < F->arg_size()) add(F->getArg(i), pts(CB.getArgOperand(i)));
+          else escape(pts(CB.getArgOperand(i)), "passed to variadic function " + demangle(F->getName().str()));
+        }
+        if (!CB.getType()->isVoidTy()) add(&CB, Ret.lookup(F));
+        continue;
+      }
+      if (F->isIntrinsic()) {
+        intrinsic(CB, F);
+        continue;
+      }
+      StringRef N = F->getName();
+      if (allocates(N)) add(&CB, {{N == "__cxa_allocate_exception" ? excObj : obj(Object::Heap, &CB), 0}});
+      else if (N == "realloc") {
+        Cell h{obj(Object::Heap, &CB), 0};
+        add(&CB, {h});
+        for (Cell c : pts(CB.getArgOperand(0))) store(h, 1, load({c.obj, Any}, 1));
+      } else if (N == "__cxa_begin_catch" || N == "memchr" || N == "strchr")
+        add(&CB, shift(pts(CB.getArgOperand(0)), Any));
+      else if (N == "pthread_create" || N.starts_with("_ZNSt6thread15_M_start_thread")) spawned(CB);
+      else if (N == "pthread_join" || N == "__adbg_register_test" || noEffect(N) || readsArgs(N) || locks(N)) {
+        if (CB.getType()->isPointerTy()) unknownCall(CB, "call to " + demangle(N.str()));
+      } else if (std::any_of(CB.arg_begin(), CB.arg_end(), [](const Use &U) { return U->getType()->isPointerTy(); }) ||
+                 CB.getType()->isPointerTy())
+        unknownCall(CB, "call to " + demangle(N.str()));
+    }
+    if (unknownTarget >= 0) unknownCall(CB, "call through " + Objs[unknownTarget].why);
+  }
+
+  void step(const Instruction &I) {
+    if (auto *A = dyn_cast<AllocaInst>(&I)) return add(&I, {{obj(Object::Stack, A), 0}});
+    if (auto *G = dyn_cast<GetElementPtrInst>(&I)) {
+      APInt Off(DL.getIndexTypeSizeInBits(G->getType()), 0);
+      bool ok = G->accumulateConstantOffset(DL, Off);
+      add(&I, shift(pts(G->getPointerOperand()), ok ? Off.getSExtValue() : Any));
+      for (const Use &Idx : G->indices()) add(&I, shift(pts(Idx.get()), Any));
+      return;
+    }
+    if (auto *C = dyn_cast<CastInst>(&I)) {
+      Pts p = pts(C->getOperand(0));
+      if (isa<IntToPtrInst>(C) && p.empty() && !isa<ConstantInt>(C->getOperand(0)))
+        p = unknownPts("an integer converted to a pointer at " + where(&I));
+      return add(&I, p);
+    }
+    if (auto *Ph = dyn_cast<PHINode>(&I)) {
+      for (const Use &U : Ph->incoming_values()) add(&I, pts(U.get()));
+      return;
+    }
+    if (auto *S = dyn_cast<SelectInst>(&I)) {
+      add(&I, pts(S->getTrueValue()));
+      return add(&I, pts(S->getFalseValue()));
+    }
+    if (auto *L = dyn_cast<LoadInst>(&I)) {
+      for (Cell c : pts(L->getPointerOperand())) add(&I, load(c, DL.getTypeStoreSize(L->getType())));
+      return;
+    }
+    if (auto *S = dyn_cast<StoreInst>(&I)) {
+      if (mutant == 1 && isa<LoadInst>(S->getPointerOperand())) return;
+      Pts v = pts(S->getValueOperand());
+      for (Cell c : pts(S->getPointerOperand())) store(c, DL.getTypeStoreSize(S->getValueOperand()->getType()), v);
+      return;
+    }
+    if (auto *R = dyn_cast<AtomicRMWInst>(&I)) {
+      uint64_t n = DL.getTypeStoreSize(R->getType());
+      Pts v = pts(R->getValOperand());
+      for (Cell c : pts(R->getPointerOperand())) {
+        add(&I, load(c, n));
+        store(c, n, v);
+      }
+      return;
+    }
+    if (auto *X = dyn_cast<AtomicCmpXchgInst>(&I)) {
+      uint64_t n = DL.getTypeStoreSize(X->getCompareOperand()->getType());
+      Pts v = pts(X->getNewValOperand());
+      for (Cell c : pts(X->getPointerOperand())) {
+        add(&I, load(c, n));
+        store(c, n, v);
+      }
+      return;
+    }
+    if (auto *CB = dyn_cast<CallBase>(&I)) return call(*CB);
+    if (auto *R = dyn_cast<ReturnInst>(&I)) {
+      if (Value *V = R->getReturnValue()) {
+        Pts &d = Ret[I.getFunction()];
+        size_t n = d.size();
+        merge(d, pts(V));
+        changed |= d.size() != n;
+      }
+      return;
+    }
+    if (isa<LandingPadInst>(&I)) return add(&I, {{excObj, Any}});
+    if (isa<VAArgInst>(&I)) {
+      if (giveUp.empty()) giveUp = "variadic function " + demangle(I.getFunction()->getName().str());
+      return;
+    }
+    if (isa<CmpInst>(&I) || I.getType()->isVoidTy()) return;
+    bool keep = isa<ExtractValueInst>(&I) || isa<InsertValueInst>(&I) || isa<ExtractElementInst>(&I) ||
+                isa<InsertElementInst>(&I) || isa<ShuffleVectorInst>(&I) || isa<FreezeInst>(&I);
+    for (const Use &U : I.operands()) add(&I, keep ? pts(U.get()) : shift(pts(U.get()), Any));
+  }
+
+  void initGlobal(int o, const Constant *C, int64_t off) {
+    if (auto *S = dyn_cast<ConstantStruct>(C)) {
+      const StructLayout *SL = DL.getStructLayout(S->getType());
+      for (unsigned i = 0; i < S->getNumOperands(); ++i)
+        initGlobal(o, S->getOperand(i), off + SL->getElementOffset(i));
+      return;
+    }
+    if (isa<ConstantArray>(C) || isa<ConstantVector>(C)) {
+      for (unsigned i = 0; i < C->getNumOperands(); ++i) {
+        auto *E = cast<Constant>(C->getOperand(i));
+        initGlobal(o, E, off + i * DL.getTypeAllocSize(E->getType()));
+      }
+      return;
+    }
+    store({o, off}, DL.getTypeStoreSize(C->getType()), constPts(C));
+  }
+
+  void solve() {
+    for (GlobalVariable &G : M.globals()) {
+      int o = obj(Object::Global, &G);
+      if (G.hasInitializer()) initGlobal(o, G.getInitializer(), 0);
+      // std::thread::_State's vtable (libstdc++) holds its destructor, which
+      // has no effect here, and the pure virtual _M_run: no call targets.
+      else if (G.getName() != "_ZTVNSt6thread6_StateE") escape({{o, 0}}, "external variable " + G.getName().str());
+    }
+    for (bool first = true; first || changed; first = false) {
+      changed = false;
+      for (const Function &F : M)
+        for (const Instruction &I : instructions(F)) step(I);
+      spreadEscapes();
+    }
+    for (Object &o : Objs)
+      if (o.kind == Object::Stack) o.shared = !o.escaped.empty() || PointerMayBeCaptured(o.v, true);
+  }
+
+  // --- effects ---
+
+  std::set<int> objs(const Value *Ptr) {
+    std::set<int> r;
+    for (Cell c : pts(Ptr))
+      if (Objs[c.obj].shared && Objs[c.obj].kind != Object::Func) r.insert(c.obj);
+    return r;
+  }
+
+  // Effects of I itself, without those of the functions it calls.
+  Effects local(const Instruction &I) {
+    Effects e;
+    auto rd = [&](const Value *P) { auto s = objs(P); e.rd.insert(s.begin(), s.end()); };
+    auto wr = [&](const Value *P) { auto s = objs(P); e.wr.insert(s.begin(), s.end()); };
+    auto unk = [&](int u) {
+      e.unknown = u;
+      e.rd.insert(u);
+      e.wr.insert(u);
+    };
+    if (auto *L = dyn_cast<LoadInst>(&I)) rd(L->getPointerOperand());
+    else if (auto *S = dyn_cast<StoreInst>(&I)) {
+      wr(S->getPointerOperand());
+    } else if (auto *R = dyn_cast<AtomicRMWInst>(&I)) rd(R->getPointerOperand()), wr(R->getPointerOperand());
+    else if (auto *X = dyn_cast<AtomicCmpXchgInst>(&I)) rd(X->getPointerOperand()), wr(X->getPointerOperand());
+    else if (auto *CB = dyn_cast<CallBase>(&I)) {
+      int unknownTarget = -1;
+      for (const Function *F : targets(*CB, &unknownTarget)) {
+        if (!F->isDeclaration()) continue;
+        StringRef N = F->getName();
+        if (auto *MT = dyn_cast<MemTransferInst>(&I)) rd(MT->getRawSource()), wr(MT->getRawDest());
+        else if (auto *MS = dyn_cast<MemSetInst>(&I)) wr(MS->getRawDest());
+        else if (F->isIntrinsic()) continue;
+        else if (isSpawn(F)) {
+          e.spawn = true;
+          wr(CB->getArgOperand(0));
+        } else if (locks(N)) {
+          for (const Use &A : CB->args())
+            if (A->getType()->isPointerTy()) rd(A.get()), wr(A.get());
+        } else if (readsArgs(N) || N == "realloc") {
+          for (const Use &A : CB->args())
+            if (A->getType()->isPointerTy()) rd(A.get());
+        } else if (!noEffect(N) && !allocates(N) && N != "__adbg_register_test" &&
+                   (CB->getType()->isPointerTy() ||
+                    std::any_of(CB->arg_begin(), CB->arg_end(), [](const Use &U) { return U->getType()->isPointerTy(); })))
+          unk(unknown("call to " + demangle(N.str()) + " at " + where(&I)));
+      }
+      if (unknownTarget >= 0) unk(unknownTarget);
+    }
+    return e;
+  }
+
+  DenseMap<const Function *, Effects> Summary; // F and everything it calls
+  std::map<const Instruction *, Effects> Local;
+
+  std::vector<const Function *> callees(const Instruction &I) {
+    std::vector<const Function *> r;
+    if (auto *CB = dyn_cast<CallBase>(&I))
+      if (!isa<InlineAsm>(CB->getCalledOperand()))
+        for (const Function *F : targets(*CB))
+          if (!F->isDeclaration()) r.push_back(F);
+    return r;
+  }
+
+  // Effects of running I, including the functions it calls.
+  Effects run(const Instruction &I) {
+    Effects e = Local[&I];
+    if (mutant != 5)
+      for (const Function *F : callees(I)) e.add(Summary[F]);
+    return e;
+  }
+
+  void summarise() {
+    for (const Function &F : M)
+      for (const Instruction &I : instructions(F)) Local[&I] = local(I);
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (const Function &F : M)
+        for (const Instruction &I : instructions(F)) grew |= Summary[&F].add(run(I));
+    }
+  }
+
+  // Effects of the instructions that may run after `from` in its function
+  // (strictly after it, unless a loop brings it round again).
+  Effects after(const Instruction *from) {
+    Effects e;
+    for (const Instruction *I = from->getNextNode(); I; I = I->getNextNode()) e.add(run(*I));
+    std::set<const BasicBlock *> seen;
+    std::vector<const BasicBlock *> work(succ_begin(from->getParent()), succ_end(from->getParent()));
+    if (mutant == 6) work.clear();
+    while (!work.empty()) {
+      const BasicBlock *B = work.back();
+      work.pop_back();
+      if (!seen.insert(B).second) continue;
+      for (const Instruction &I : *B) e.add(run(I));
+      work.insert(work.end(), succ_begin(B), succ_end(B));
+    }
+    return e;
+  }
+
+  // Effects of what runs after F returns: the rest of every caller.
+  DenseMap<const Function *, Effects> Cont;
+  void continuations() {
+    std::vector<std::pair<const Instruction *, const Function *>> calls; // call site, callee
+    for (const Function &F : M)
+      for (const Instruction &I : instructions(F))
+        for (const Function *C : callees(I)) calls.push_back({&I, C});
+    std::map<const Instruction *, Effects> rest;
+    for (auto &[I, C] : calls)
+      if (!rest.count(I)) rest[I] = after(I);
+    for (const Function &F : M) {
+      int o = ObjOf.lookup(&F);
+      if (ObjOf.count(&F) && !Objs[o].escaped.empty()) {
+        Effects &c = Cont[&F];
+        c.unknown = unknown("called back by " + Objs[o].escaped);
+        c.rd.insert(c.unknown);
+        c.wr.insert(c.unknown);
+      }
+    }
+    // A thread runs its entries in turn (std::thread: _M_run, then the
+    // state's destructor).
+    for (auto &Es : Runs)
+      for (const Function *E : Es)
+        for (const Function *E2 : Es) Cont[E].add(Summary[E2]);
+    if (mutant == 7) return;
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (auto &[I, C] : calls) {
+        Effects e = rest[I];
+        e.add(Cont[I->getFunction()]);
+        grew |= Cont[C].add(e);
+      }
+    }
+  }
+
+  // --- threads ---
+
+  std::vector<const Function *> roots;
+  std::map<const Function *, std::set<const Function *>> Reach;  // functions an entry runs, through calls
+  std::map<const Function *, std::set<const Function *>> Spawns; // entries a function's spawn calls start
+  std::vector<std::set<const Function *>> Runs;                  // entries one thread runs in turn
+
+  void threads() {
+    for (const Function &F : M) {
+      if (F.getName() == "main" && !F.isDeclaration()) roots.push_back(&F);
+      for (const Instruction &I : instructions(F))
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          const Function *C = CB->getCalledFunction();
+          if (C && C->getName() == "__adbg_register_test" && CB->arg_size() == 2)
+            for (Cell c : pts(CB->getArgOperand(1)))
+              if (Objs[c.obj].kind == Object::Func) roots.push_back(cast<Function>(Objs[c.obj].v));
+          if (isSpawn(C))
+            for (auto &run : spawned(*CB)) {
+              Spawns[&F].insert(run.begin(), run.end());
+              Runs.push_back(run);
+            }
+        }
+    }
+  }
+
+  const std::set<const Function *> &reach(const Function *E) {
+    auto [it, fresh] = Reach.try_emplace(E);
+    if (fresh) {
+      std::vector<const Function *> work{E};
+      while (!work.empty()) {
+        const Function *F = work.back();
+        work.pop_back();
+        if (F->isDeclaration() || !it->second.insert(F).second) continue;
+        for (const Instruction &I : instructions(*F))
+          for (const Function *C : callees(I)) work.push_back(C);
+      }
+    }
+    return it->second;
+  }
+
+  // Thread entries of a test with root X (X first), and whether each may run
+  // in more than one thread at once.
+  std::vector<std::pair<const Function *, bool>> kinds(const Function *X) {
+    std::map<const Function *, bool> multi{{X, false}};
+    std::vector<const Function *> order{X}, work{X};
+    while (!work.empty()) {
+      const Function *E = work.back();
+      work.pop_back();
+      for (const Function *F : reach(E))
+        for (const Function *S : Spawns[F]) {
+          bool fresh = !multi.count(S);
+          multi[S] = true; // spawned threads: taken as possibly several at once
+          if (fresh) order.push_back(S), work.push_back(S);
+        }
+    }
+    std::vector<std::pair<const Function *, bool>> r;
+    for (const Function *E : order) r.push_back({E, multi[E]});
+    return r;
+  }
+
+  ReadVerdict verdict(const Instruction &I) {
+    if (!giveUp.empty()) return {Verdict::Unknown, giveUp};
+    const Function *F = I.getFunction();
+    Effects a = run(I);
+    a.rd.clear();
+    a.add(after(&I));
+    a.add(Cont[F]);
+    if (a.unknown >= 0) return {Verdict::Unknown, Objs[a.unknown].why};
+    bool reached = false;
+    std::string why;
+    for (const Function *X : roots) {
+      auto ks = kinds(X);
+      for (auto &[E, multiE] : ks) {
+        if (!reach(E).count(F)) continue;
+        reached = true;
+        if (a.spawn) return {Verdict::Keep, "a thread starts after the read"};
+        for (auto &[E2, multi2] : ks) {
+          if (E2 == E && (!multiE || mutant == 2)) continue;
+          const Effects &o = Summary[E2];
+          for (int w : a.wr) {
+            if (Objs[w].kind == Object::Unknown) {
+              if (!o.rd.empty() && why.empty()) why = Objs[w].why;
+            } else if (o.rd.count(w))
+              return {Verdict::Keep, "writes " + name(w) + ", which " + demangle(E2->getName().str()) + " reads"};
+          }
+          for (int r : o.rd)
+            if (Objs[r].kind == Object::Unknown && !a.wr.empty() && why.empty()) why = Objs[r].why;
+        }
+      }
+    }
+    if (!reached) return {Verdict::Unknown, "not reached from a test function"};
+    if (!why.empty()) return {Verdict::Unknown, why};
+    return {Verdict::Prune, ""};
+  }
+};
+
+} // namespace
+
+DenseMap<const Instruction *, ReadVerdict>
+analysePromises(Module &M, std::function<std::string(const Instruction *)> where) {
+  Analysis A(M, where);
+  A.solve();
+  A.summarise();
+  A.threads();
+  A.continuations();
+  DenseMap<const Instruction *, ReadVerdict> r;
+  const char *logPath = getenv("ADBG_ANALYSIS_LOG"); // appends "source verdict reason" per read
+  FILE *log = logPath ? fopen(logPath, "a") : nullptr;
+  for (const Function &F : M)
+    for (const Instruction &I : instructions(F)) {
+      bool read = (isa<LoadInst>(I) && cast<LoadInst>(I).isAtomic()) || isa<AtomicRMWInst>(I) ||
+                  isa<AtomicCmpXchgInst>(I);
+      if (!read) continue;
+      ReadVerdict v = A.verdict(I);
+      if (A.mutant == 8 && v.v == Verdict::Keep) v = {Verdict::Prune, ""};
+      r[&I] = v;
+      if (log)
+        fprintf(log, "%s %s %s\n", where(&I).c_str(),
+                v.v == Verdict::Prune ? "prune" : v.v == Verdict::Keep ? "keep" : "unknown", v.why.c_str());
+    }
+  if (log) fclose(log);
+  return r;
+}
+
+} // namespace adbg

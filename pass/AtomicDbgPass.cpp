@@ -16,6 +16,9 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Passes/PassPlugin.h"
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
+#include "PromiseAnalysis.h"
 #include <set>
 
 using namespace llvm;
@@ -75,8 +78,10 @@ struct Instrument : PassInfoMixin<Instrument> {
   Type *PtrTy, *I64, *I32, *VoidTy;
   StringMap<Constant *> SrcStrings;
   FunctionCallee FLoad, FStore, FRmw, FCas, FFence, FRead, FWrite, FMemcpy,
-      FMemset, FFree, FName, FAccess;
+      FMemset, FFree, FName, FAccess, FAlloc;
   DominatorTree DT;
+  DenseMap<const Instruction *, adbg::ReadVerdict> Verdicts;
+  std::vector<Constant *> Unanalysed; // (source, reason) pairs of reads the analysis does not cover
   DenseMap<std::pair<Type *, uint64_t>, StringRef> FieldNames;
 
   // LLVM uniquifies value names per function ("mWritePos3"); the shortest
@@ -223,6 +228,18 @@ struct Instrument : PassInfoMixin<Instrument> {
 
   Value *size(Type *T) { return ConstantInt::get(I64, DL->getTypeStoreSize(T)); }
 
+  // An atomic read's order, with the promise analysis's verdict above it
+  // (runtime: NoPromises 1, NotAnalysed 2).
+  Value *readOrder(IRBuilder<> &B, Instruction *I, AtomicOrdering O) {
+    auto it = Verdicts.find(I);
+    int v = it == Verdicts.end() ? 2 : it->second.v == adbg::Verdict::Prune ? 1 : it->second.v == adbg::Verdict::Unknown ? 2 : 0;
+    if (v == 2) {
+      Unanalysed.push_back(src(I));
+      Unanalysed.push_back(str(it == Verdicts.end() ? "not analysed" : it->second.why));
+    }
+    return B.getInt32(order(O) | v << 8);
+  }
+
   void handle(Instruction *I) {
     Function &F = *I->getFunction();
     IRBuilder<> B(I);
@@ -236,8 +253,7 @@ struct Instrument : PassInfoMixin<Instrument> {
       Type *T = L->getType();
       Value *Tmp = temp(F, T);
       if (L->isAtomic())
-        B.CreateCall(FLoad, {L->getPointerOperand(), size(T),
-                             B.getInt32(order(L->getOrdering())), Tmp, src(I)});
+        B.CreateCall(FLoad, {L->getPointerOperand(), size(T), readOrder(B, I, L->getOrdering()), Tmp, src(I)});
       else
         B.CreateCall(FRead, {L->getPointerOperand(), size(T), Tmp, src(I)});
       L->replaceAllUsesWith(B.CreateLoad(T, Tmp));
@@ -257,8 +273,7 @@ struct Instrument : PassInfoMixin<Instrument> {
       Value *In = temp(F, T), *Out = temp(F, T);
       B.CreateStore(R->getValOperand(), In);
       B.CreateCall(FRmw, {R->getPointerOperand(), size(T),
-                          B.getInt32(R->getOperation()),
-                          B.getInt32(order(R->getOrdering())), In, Out, src(I)});
+                          B.getInt32(R->getOperation()), readOrder(B, I, R->getOrdering()), In, Out, src(I)});
       R->replaceAllUsesWith(B.CreateLoad(T, Out));
       R->eraseFromParent();
     } else if (auto *C = dyn_cast<AtomicCmpXchgInst>(I)) {
@@ -268,7 +283,7 @@ struct Instrument : PassInfoMixin<Instrument> {
       B.CreateStore(C->getNewValOperand(), Des);
       Value *Ok = B.CreateCall(
           FCas, {C->getPointerOperand(), size(T),
-                 B.getInt32(order(C->getSuccessOrdering())),
+                 readOrder(B, I, C->getSuccessOrdering()),
                  B.getInt32(order(C->getFailureOrdering())),
                  B.getInt32(C->isWeak()), Exp, Des, Out, src(I)});
       Value *Res = PoisonValue::get(C->getType());
@@ -292,7 +307,10 @@ struct Instrument : PassInfoMixin<Instrument> {
                              B.CreateZExtOrTrunc(MS->getLength(), I64), src(I)});
       MS->eraseFromParent();
     } else if (auto *CB = dyn_cast<CallBase>(I)) {
-      if (isFree(*CB)) B.CreateCall(FFree, {CB->getArgOperand(0)});
+      if (Value *Size = allocSize(*CB)) {
+        if (isFree(*CB)) B.CreateCall(FFree, {CB->getArgOperand(0)});
+        noteAlloc(CB, Size);
+      } else if (isFree(*CB)) B.CreateCall(FFree, {CB->getArgOperand(0)});
       else if (isFence(*CB)) B.CreateCall(FFence, {B.getInt32(5), src(I)});
       else if (isGenericAtomic(*CB)) handleGeneric(CB, B);
       else handleString(CB, B);
@@ -374,6 +392,37 @@ struct Instrument : PassInfoMixin<Instrument> {
     return C && C->getName() == "llvm.x86.sse2.mfence";
   }
 
+  // Bytes allocated by an allocation call, or null if CB is not one.
+  Value *allocSize(CallBase &CB) {
+    const Function *C = CB.getCalledFunction();
+    if (!C || CB.arg_size() == 0 || !CB.getType()->isPointerTy()) return nullptr;
+    StringRef N = C->getName();
+    if (N == "malloc" || N.starts_with("_Znwm") || N.starts_with("_Znam")) return CB.getArgOperand(0);
+    if ((N == "realloc" || N == "aligned_alloc") && CB.arg_size() == 2) return CB.getArgOperand(1);
+    if (N == "calloc" && CB.arg_size() == 2) {
+      IRBuilder<> B(&CB);
+      return B.CreateMul(B.CreateZExtOrTrunc(CB.getArgOperand(0), I64), B.CreateZExtOrTrunc(CB.getArgOperand(1), I64));
+    }
+    return nullptr;
+  }
+
+  // Tells the runtime about the block an allocation call returned.
+  void noteAlloc(CallBase *CB, Value *Size) {
+    Instruction *At = CB->getNextNode();
+    if (auto *II = dyn_cast<InvokeInst>(CB))
+      At = &*SplitEdge(II->getParent(), II->getNormalDest())->getFirstInsertionPt();
+    IRBuilder<> A(At);
+    A.CreateCall(FAlloc, {CB, A.CreateZExtOrTrunc(Size, I64)});
+  }
+
+  static bool isAlloc(const CallBase &CB) {
+    const Function *C = CB.getCalledFunction();
+    if (!C) return false;
+    StringRef N = C->getName();
+    return N == "malloc" || N == "calloc" || N == "realloc" || N == "aligned_alloc" || N.starts_with("_Znwm") ||
+           N.starts_with("_Znam");
+  }
+
   static bool isFree(const CallBase &CB) {
     const Function *C = CB.getCalledFunction();
     if (!C || CB.arg_size() == 0) return false;
@@ -401,11 +450,24 @@ struct Instrument : PassInfoMixin<Instrument> {
       return mayBeShared(MT->getRawDest()) || mayBeShared(MT->getRawSource());
     if (auto *MS = dyn_cast<MemSetInst>(&I)) return mayBeShared(MS->getRawDest());
     if (auto *CB = dyn_cast<CallBase>(&I))
-      return isFree(*CB) || isFence(*CB) || isGenericAtomic(*CB) ||
+      return isFree(*CB) || isAlloc(*CB) || isFence(*CB) || isGenericAtomic(*CB) ||
              (isString(*CB) && std::any_of(CB->arg_begin(), CB->arg_end(), [&](Value *A) {
                 return A->getType()->isPointerTy() && mayBeShared(A);
               }));
     return false;
+  }
+
+  // A constructor that gives the runtime the reads the analysis does not
+  // cover; the runtime also counts the modules that register.
+  void registerAnalysis() {
+    LLVMContext &C = M->getContext();
+    auto *AT = ArrayType::get(PtrTy, Unanalysed.size());
+    auto *Tab = new GlobalVariable(*M, AT, true, GlobalValue::PrivateLinkage, ConstantArray::get(AT, Unanalysed), "adbg.unanalysed");
+    Function *Ctor = Function::Create(FunctionType::get(VoidTy, false), GlobalValue::InternalLinkage, "adbg.analysis", M);
+    IRBuilder<> B(BasicBlock::Create(C, "", Ctor));
+    B.CreateCall(M->getOrInsertFunction("__adbg_analysis", VoidTy, PtrTy, I32), {Tab, B.getInt32(Unanalysed.size() / 2)});
+    B.CreateRetVoid();
+    appendToGlobalCtors(*M, Ctor, 65535);
   }
 
   PreservedAnalyses run(Module &Mod, ModuleAnalysisManager &) {
@@ -429,7 +491,12 @@ struct Instrument : PassInfoMixin<Instrument> {
     FFree = Mod.getOrInsertFunction("__adbg_free", VoidTy, PtrTy);
     FName = Mod.getOrInsertFunction("__adbg_name", VoidTy, PtrTy, I64, PtrTy);
     FAccess = Mod.getOrInsertFunction("__adbg_access", VoidTy, PtrTy, I64, I32, PtrTy);
+    FAlloc = Mod.getOrInsertFunction("__adbg_alloc", VoidTy, PtrTy, I64);
     collectFieldNames(Mod);
+    Verdicts = adbg::analysePromises(Mod, [&](const Instruction *I) {
+      auto *S = cast<GlobalVariable>(src(const_cast<Instruction *>(I)));
+      return cast<ConstantDataArray>(S->getInitializer())->getAsCString().str();
+    });
 
     for (Function &F : Mod) {
       if (F.isDeclaration() || F.getName().starts_with("__adbg")) continue;
@@ -440,6 +507,7 @@ struct Instrument : PassInfoMixin<Instrument> {
       nameLocals(F);
       for (Instruction *I : Work) handle(I);
     }
+    registerAnalysis();
     return PreservedAnalyses::none();
   }
 };

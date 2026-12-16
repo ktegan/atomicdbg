@@ -2,7 +2,7 @@
 
 Each case returns (ok, detail). Run through tests/run.py.
 """
-import pathlib, re, shutil, subprocess, sys, tempfile
+import os, pathlib, re, shutil, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADBG = ROOT / "adbg"
@@ -140,6 +140,50 @@ def promise_events_limit():
     return "(exhaustive)" in off and "exhaustive up to 3 events" in on and "(--promise-events)" in on, off + on
 
 
+def analysis(test, *extra, env=None):
+    f = ROOT / "tests" / "tools" / "analysis" / "analysis.cpp"
+    r = subprocess.run([sys.executable, str(ADBG), "check", str(f), "--test", test, "--model", "c++", "--bound", "-1", *extra],
+                       capture_output=True, text=True, timeout=1200, env={**os.environ, **(env or {})})
+    return r.stdout + r.stderr
+
+
+def analysis_seqlock():
+    # the reader's loops need no promises, so the search is exhaustive without --promise-events
+    out = analysis("seqlock_reader")
+    return "(exhaustive" in out and "4 reads need no later writes' values, 1 may, 0 not covered" in out, out
+
+
+def analysis_load_buffering():
+    out = analysis("load_buffering")
+    return "(exhaustive)" in out and "0 reads need no later writes' values, 2 may" in out, out
+
+
+def analysis_fail_if_not_safe():
+    out = analysis("unknown_call") + analysis("unknown_call", "--fail-if-not-safe")
+    return ("PASS  unknown_call" in out and "1 not covered" in out and "FAIL  unknown_call  (error" in out
+            and "does not cover this read (call to snprintf" in out), out
+
+
+def analysis_checked_at_run_time():
+    # a planted analysis bug (every read cleared) is caught by the run-time check
+    out = analysis("load_buffering", env={"ADBG_ANALYSIS_MUTANT": "8"})
+    return "the promise analysis is wrong" in out, out
+
+
+def analysis_several_units():
+    d = ROOT / "tests" / "tools" / "analysis"
+    rc, out = adbg("check", d / "unit_a.c", d / "unit_b.c", "--model", "c++", "--fail-if-not-safe")
+    return rc == 1 and "several instrumented translation units" in out, out
+
+
+def heap_identity():
+    # executions are counted alike whichever thread allocated the atomics
+    a, b = analysis("heap_in_threads"), analysis("heap_in_main")
+    return "heap_in_threads  2 executions" in a and "heap_in_main  2 executions" in b, a + b
+
+
 CASES = [hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
-         explain_claim_limits, graphs_consistent_cxx, promise_events_limit]
+         explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
+         analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
+         heap_identity]

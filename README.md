@@ -98,11 +98,12 @@ parallel, longest first by the times of the previous run.
   in a row, default 2.
 - `--promise-events N`: with `--model c++` and the models built on it, drop
   an execution once a value read from a later write has stayed unwritten
-  for N events (default 0, no limit). Looping code otherwise keeps guessing
-  values that no thread can write and stops at `--max-execs`; with
-  `--promise-events 10` the seqlocks in `examples/seqlock_cases.c` finish,
-  exhaustive up to that limit. Load buffering in the litmus corpus needs up
-  to 21 events, counting thread start-up.
+  for N events (default 0, no limit). Looping code whose reads the promise
+  analysis (below) cannot clear may otherwise keep guessing values that no
+  thread can write and stop at `--max-execs`. Load buffering in the litmus
+  corpus needs up to 21 events, counting thread start-up.
+- `--no-promise-analysis`, `--fail-if-not-safe`: see the promise analysis
+  under How it works.
 - `--spurious N`: how many times in a row a `compare_exchange_weak` may fail
   spuriously, or a condition variable wait may wake spuriously, default 1.
 - `--granule`: unit size for racy scopes.
@@ -234,6 +235,25 @@ or RISC-V as compiled.
     happens-before allow. The runtime tracks this with vector clocks, release
     sequences and fences. An RMW reads a write no other RMW has read and is
     placed right after it in modification order.
+  - **Promise analysis** (`pass/PromiseAnalysis.cpp`): a read needs no
+    promised values if nothing its thread may do after it (in program
+    order, through calls and returns) writes what another thread reads, and
+    the thread starts no thread after it: no later write can then depend on
+    the read. A whole-program points-to analysis decides this per read at
+    compile time; where it cannot follow the code (calls to unknown
+    external functions, integers turned into pointers, inline assembly,
+    several instrumented translation units) the read keeps promises, and
+    the PASS line counts such reads as "not covered", with the reason.
+    `--fail-if-not-safe` instead fails at the first such read, so a pass
+    means the analysis covered every read; `--no-promise-analysis` offers
+    promises everywhere. At run time each cleared read is checked: if
+    another thread reads a later write of its thread, or the thread starts
+    one, the run fails with "the promise analysis is wrong".
+    `validate/fuzz.py` compares the results with and without the analysis
+    on generated programs and the litmus corpus, and checks that planted
+    analysis bugs are caught. Without the analysis a seqlock reader's retry
+    loop keeps guesses open until the writer finishes, and the search does
+    not end.
   - **Load buffering** (`--model c++`): a load, RMW or CAS may also read a
     promised value: one that a write executed later must provide. An
     execution with promises counts only if:
@@ -328,7 +348,10 @@ or RISC-V as compiled.
     explored, with at least as many preemptions left, are skipped. The
     result line counts distinct complete execution graphs (each thread's
     events, what each read read from, and the modification order of each
-    location), as herd7 and GenMC count executions.
+    location), as herd7 and GenMC count executions. A location in heap memory
+    the test allocated is named by the allocating thread, its count of
+    allocations and the offset, not by its address, which depends on the
+    order in which threads allocated.
   - **Mixed sizes:** a load that overlaps atomic locations of other sizes
     (as `std::shared_ptr` reads both counts at once) reads the newest value
     of each. Atomic locations never written are dropped when a differently

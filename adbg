@@ -56,7 +56,8 @@ def compile_test(files, args, out_dir):
             print(f"adbg: warning: {pathlib.Path(f).name} is not compiled by adbg, so it is uninstrumented: "
                   "its atomics and memory accesses are invisible to the checker", file=sys.stderr)
     # The binary is reused while the sources, the headers they include and the tool are unchanged.
-    h = hashlib.sha1(repr((CXX, CC, flags, [str(f) for f in files])).encode())
+    mutant = os.environ.get("ADBG_ANALYSIS_MUTANT", "")  # planted analysis bug (pass/PromiseAnalysis.cpp)
+    h = hashlib.sha1(repr((CXX, CC, flags, [str(f) for f in files], mutant)).encode())
     srcs = [f for f in files if pathlib.Path(f).suffix in SOURCE]
     r = subprocess.run([CXX, *flags, "-M", *srcs], capture_output=True, text=True) if srcs else None
     deps = r.stdout if r and r.returncode == 0 else ""
@@ -120,6 +121,8 @@ def runtime_args(args):
     if args.json: a += ["--json", args.json]
     if getattr(args, "graphs", None): a += ["--graphs", args.graphs]
     if args.quiet: a.append("--quiet")
+    if getattr(args, "no_promise_analysis", False): a.append("--no-promise-analysis")
+    if getattr(args, "fail_if_not_safe", False): a.append("--fail-if-not-safe")
     for spec in ignore_specs(args): a += ["--ignore", spec]
     return a
 
@@ -350,6 +353,12 @@ def add_run(p):
     p.add_argument("--promise-events", type=int, default=0,
                    help="--model c++: drop executions where a value read from a later write stays unwritten for "
                         "N events (0: no limit); lets looping programs finish, reported as a limit")
+    p.add_argument("--no-promise-analysis", action="store_true",
+                   help="--model c++: offer later writes' values at every read, also where the static analysis "
+                        "found that no later write can depend on the read (the slower search it is checked against)")
+    p.add_argument("--fail-if-not-safe", action="store_true",
+                   help="--model c++: fail at a read the static analysis does not cover, rather than using the "
+                        "slower search there")
     p.add_argument("--granule", type=int, default=8, help="tearing unit for racy scopes (1,2,4,8)")
     p.add_argument("--timeout", type=int, default=10)
     p.add_argument("--opt", default="-O0", help="optimization level for the test build (-O0 keeps source order)")

@@ -99,6 +99,11 @@ struct CertReq {
 constexpr uint32_t kMaxCerts = 1 << 16;
 struct CertEntry { uint64_t key; uint8_t res; }; // res: 0 empty, 1 fails, 2 holds
 
+// --model c++: an atomic read executed, with the promise analysis's verdict
+// bits (NoPromises, NotAnalysed in runtime.cpp).
+constexpr uint32_t kMaxAnalysed = 1024;
+struct AnalysedRead { const char *src; uint8_t bits; };
+
 struct Shared {
   // Choices to replay (prefix) and choices made by the last execution.
   uint32_t prefixLen, nchoices;
@@ -137,6 +142,7 @@ struct Shared {
   uint32_t ignoredNow;                  // specs matched in this execution
   bool ignoredDrop;                     // this execution was dropped by --ignore
 
+  AnalysedRead analysed[kMaxAnalysed];  // hash set by src
   Outcome obs;                          // this execution's ADBG_OBSERVE values
   uint32_t noutcomes;
   bool outcomesFull;                    // more than kMaxOutcomes distinct outcomes
@@ -154,6 +160,8 @@ struct Options {
   uint64_t seed = 1;
   int staleRepeat = 2;       // stale reads of one location a thread may make in a row
   int promiseEvents = 0;     // --model c++: events an execution may run while a promise is open (0: any)
+  bool promiseAnalysis = true; // --model c++: no promises at reads the analysis clears
+  bool failIfNotSafe = false;  // --model c++: fail at a read the analysis does not cover
   int spurious = 1;          // times in a row a compare_exchange_weak may fail spuriously
   int timeSec = 0;           // > 0: raise the preemption bound from 0 until this budget is spent
   int racyGranule = 8;       // bytes per independently-torn unit in racy scopes

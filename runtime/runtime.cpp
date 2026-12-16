@@ -95,6 +95,7 @@ struct Loc {
   int id;                     // index in LocById
   int uid;                    // index in AllLocs, for events
   uintptr_t addr;
+  uint64_t key;               // identity in execution graphs (heapKey)
   int size;
   bool racy;
   std::vector<int> mo;        // write ids, oldest first
@@ -152,6 +153,8 @@ struct Thread {
   void *arg = nullptr;
   int spawnEv = -1, endEv = -1;
   int inEv = -1;       // last event that may have brought in other threads' values (a read, lock, join...)
+  int prunedEv = -1;   // first read the promise analysis cleared: no later write of this thread is read by others
+  uint32_t nallocs = 0; // heap blocks allocated so far (see heapKey)
   VC dep;              // per thread j, 1 + last event of j this thread's events may depend on through
                        // sb and rf (promised reads aside); locks and waits count as depending on all
   const char *lastSrc = nullptr;
@@ -664,8 +667,7 @@ void foldEvents() {
   for (; folded < S->nevents; ++folded) T[S->events[folded].tid]->h = mix(T[S->events[folded].tid]->h, eventHash(S->events[folded]));
 }
 
-uint64_t moHash(const Loc &L) {
-  uint64_t m = L.addr;
+uint64_t moHash(const Loc &L, uint64_t m) {
   for (int w : L.mo) m = mix(m, W[w].ev >= 0 ? ident(W[w].ev) : mix(W[w].tid + 7, W[w].val));
   return m;
 }
@@ -689,25 +691,28 @@ uint64_t stateHash() {
     h += mix(ph);
   }
   for (const Deferred &d : deferred) h = mix(h, d.st | (uint64_t)d.failEvent << 8);
-  for (Loc *L : LocById) h += moHash(*L);
+  for (Loc *L : LocById) h += moHash(*L, L->addr);
   return h;
 }
 
 // True if the search found this execution graph before, e.g. in an earlier round.
 bool foundBefore() {
   // Hashed afresh: keeping a promise sets a read's rf and sync after the
-  // read was folded into its thread's hash. Plain accesses (logged for
-  // --graphs) and frees are left out: race-free plain reads follow from the
-  // rest, and heap addresses depend on the order threads allocated in.
+  // read was folded into its thread's hash, and locations are named by
+  // heapKey. Plain accesses (logged for --graphs) and frees are left out:
+  // race-free plain reads follow from the rest, and frees and the threads'
+  // own heap bookkeeping depend on the order threads allocated in.
   std::vector<uint64_t> th(nthreads);
   for (uint32_t i = 0; i < S->nevents; ++i) {
     const Event &e = S->events[i];
     if (e.kind == EvFree || ((e.kind == EvRead || e.kind == EvWrite) && !e.racy)) continue;
-    th[e.tid] = mix(th[e.tid], eventHash(e));
+    Event k = e;
+    if (e.loc >= 0) k.addr = AllLocs[e.loc]->key;
+    th[e.tid] = mix(th[e.tid], eventHash(k));
   }
   uint64_t h = 0;
   for (int i = 0; i < nthreads; ++i) h += mix(th[i], i);
-  for (Loc *L : AllLocs) h += moHash(*L);
+  for (Loc *L : AllLocs) h += moHash(*L, L->key);
   for (size_t i = h % kFound, probe = 0; probe < 64; ++probe, i = (i + 1) % kFound) {
     Found &f = F[i];
     if (f.gen != sGen) { f = {h, sGen}; return false; }
@@ -752,6 +757,53 @@ bool mayWrite(int u, int tid, uint32_t clk) {
 }
 
 bool mayDepend(int u, const Promise &p);
+
+// The promise analysis (pass/PromiseAnalysis.cpp) puts its verdict above an
+// atomic read's order: no later write may depend on the read, or the
+// analysis does not cover it (unanalysedWhy has the reason). It holds only
+// for a whole program in one instrumented module.
+enum { NoPromises = 1, NotAnalysed = 2 };
+int analysedModules;
+std::map<const char *, const char *> &unanalysedWhy() { // filled by constructors
+  static std::map<const char *, const char *> m;
+  return m;
+}
+bool readNoPromises; // the current read takes no promised values
+
+const char *whyUnanalysed(const char *src) {
+  if (analysedModules != 1) return analysedModules ? "the program has several instrumented translation units" : "built without the analysis";
+  auto it = unanalysedWhy().find(src);
+  return it == unanalysedWhy().end() ? "not analysed" : it->second;
+}
+
+void noteRead(const char *src, int bits) {
+  for (uint32_t i = (uintptr_t)src % kMaxAnalysed, k = 0; k < kMaxAnalysed; ++k, i = (i + 1) % kMaxAnalysed) {
+    AnalysedRead &a = S->analysed[i];
+    if (a.src == src) return;
+    if (!a.src) { a = {src, (uint8_t)bits}; return; }
+  }
+}
+
+// Applies the analysis bits of the current read, after sched().
+void analysedRead(int bits, const char *src) {
+  if (analysedModules != 1) bits = NotAnalysed;
+  readNoPromises = O.cxx && O.promiseAnalysis && bits & NoPromises;
+  if (bits & NoPromises && self->prunedEv < 0) self->prunedEv = S->nevents;
+  if (!O.cxx || S->certifying) return;
+  noteRead(src, bits);
+  if (bits & NotAnalysed && O.failIfNotSafe && O.promiseAnalysis)
+    finish(StError, src, "--fail-if-not-safe: the promise analysis does not cover this read (%s); without the option such reads take the slower search",
+           whyUnanalysed(src));
+}
+
+// Run-time check of the analysis: a read of thread u's write wev by another
+// thread, or a thread u starts, must not follow u's cleared read.
+void checkAnalysis(int u, int wev, const char *src, const char *what) {
+  int pe = T[u]->prunedEv;
+  if (pe >= 0 && wev >= pe)
+    finish(StError, src, "the promise analysis is wrong: it found that nothing thread %d does after its read at %s reaches another thread, but %s",
+           u, pe < (int)S->nevents && S->events[pe].src ? S->events[pe].src : "?", what);
+}
 
 // The current thread passes on what it may depend on.
 void markSpread() {
@@ -1110,12 +1162,26 @@ Loc *findOverlap(uintptr_t a, uint64_t n) {
   return nullptr;
 }
 
+// Heap blocks the test allocated, by start. An address in one is named, in
+// execution graphs, by the allocating thread, its count of allocations and
+// the offset: unlike the address, these do not depend on the order in which
+// threads allocated.
+struct Block { uintptr_t end; int tid; uint32_t n; };
+std::map<uintptr_t, Block> Blocks;
+
+uint64_t heapKey(uintptr_t a) {
+  auto it = Blocks.upper_bound(a);
+  if (it == Blocks.begin() || (--it)->second.end <= a) return a;
+  return mix(mix(it->second.tid + 1, it->second.n), a - it->first);
+}
+
 Loc &newLoc(uintptr_t a, int n, bool racy) {
   Loc &L = *(Locs[a] = new Loc);
   L.uid = AllLocs.size();
   AllLocs.push_back(&L);
   L.id = LocById.size();
   L.addr = a;
+  L.key = heapKey(a);
   L.size = n;
   L.racy = racy;
   LocById.push_back(&L);
@@ -1223,6 +1289,7 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
   Event &e = S->events[ev];
   Ops.back().rw = w;
   e.rf = wr.ev;
+  if (wr.tid >= 0 && wr.tid != t.id) checkAnalysis(wr.tid, wr.ev, src, "this read reads a later write of it");
   t.dep.join(wr.dep);
   e.stale = w != L.mo.back();
   if (isAcq(order)) {
@@ -1372,7 +1439,7 @@ bool promiseBudget(const Loc &L) {
 std::vector<uint64_t> futureVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
                                  const std::vector<int> &J) {
   std::vector<uint64_t> r;
-  if (!O.cxx || soloMask || L.racy || L.size > 8) return r;
+  if (!O.cxx || readNoPromises || soloMask || L.racy || L.size > 8) return r;
   if (!promiseBudget(L) || (int)H.size() >= O.staleRepeat) {
     if (findSet(S->futures, L.addr, L.size, false)) S->capped |= CapStale;
     return r;
@@ -1405,6 +1472,7 @@ bool precedes(int b, const Promise &a) {
 template <class F>
 std::vector<int> joinable(const Loc &L, const std::vector<int> &H, F rmw) {
   std::vector<int> J;
+  if (readNoPromises) return J;
   for (int k : H) {
     const Promise &p = Promises[k];
     if ((rmw(k) && p.adj) || (p.high >= 0 && lowBound(L, *self) >= pos(L, p.high))) continue;
@@ -1634,6 +1702,7 @@ void fulfill(Loc &L, int id) {
       S->events[r.ev].rf = w.ev;
       Ops[r.op].rw = id;
       Kept.push_back({r.tid, r.ev, id});
+      if (r.tid != w.tid) checkAnalysis(w.tid, w.ev, S->events[r.ev].src, "a promised read reads a later write of it");
       scRecheck |= Ops[r.op].sc;
       mcaRecheck = true;
       L.reads.push_back({r.tid, r.clk, id});
@@ -2237,6 +2306,9 @@ void usage() {
           "  --stale-repeat N    a thread may read stale values of one location N times in a row (default 2)\n"
           "  --promise-events N  --model c++: drop executions where a load's value from a later write stays\n"
           "                      unwritten for N events (default 0: no limit)\n"
+          "  --no-promise-analysis  --model c++: offer later writes' values at every read, also where the\n"
+          "                      static analysis found that no later write can depend on the read\n"
+          "  --fail-if-not-safe  --model c++: fail at a read the static analysis does not cover\n"
           "  --spurious N        a compare_exchange_weak may fail spuriously N times in a row (default 1)\n"
           "  --time SEC          raise the preemption bound from 0 until SEC seconds are spent\n"
           "  --granule N         bytes per tearing unit in racy scopes: 1,2,4,8 (default 8)\n"
@@ -2278,6 +2350,8 @@ bool parseArgs(int argc, char **argv) {
     else if (a == "--max-steps") O.maxSteps = parseNum(next());
     else if (a == "--stale-repeat") O.staleRepeat = atoi(next());
     else if (a == "--promise-events") O.promiseEvents = atoi(next());
+    else if (a == "--no-promise-analysis") O.promiseAnalysis = false;
+    else if (a == "--fail-if-not-safe") O.failIfNotSafe = true;
     else if (a == "--spurious") O.spurious = atoi(next());
     else if (a == "--time") O.timeSec = atoi(next());
     else if (a == "--granule") O.racyGranule = atoi(next());
@@ -2479,6 +2553,7 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
 // Returns true if the test passed.
 bool explore(const Test &t, int outFd) {
   memset(S->covered, 0, sizeof S->covered);
+  memset(S->analysed, 0, sizeof S->analysed);
   S->nreach = 0;
   S->hbChecks = 0;
   S->nondeterministic = false;
@@ -2575,6 +2650,14 @@ bool explore(const Test &t, int outFd) {
       printf("\n");
     }
   }
+  if (O.cxx && O.promiseAnalysis && !O.quiet) {
+    int n[3] = {};
+    for (const AnalysedRead &a : S->analysed)
+      if (a.src) ++n[a.bits & NotAnalysed ? 2 : a.bits & NoPromises];
+    printf("      promise analysis: %d reads need no later writes' values, %d may, %d not covered\n", n[1], n[0], n[2]);
+    for (const AnalysedRead &a : S->analysed)
+      if (a.src && a.bits & NotAnalysed) printf("        not covered: %s: %s\n", a.src, whyUnanalysed(a.src));
+  }
   writeJson(*S, O, t.name, r.execs, r.pruned, complete, "", &limits, &how);
   writeCoverage();
   return true;
@@ -2587,6 +2670,11 @@ bool explore(const Test &t, int outFd) {
 extern "C" {
 
 void __adbg_register_test(const char *name, void (*fn)()) { tests().push_back({name, fn}); }
+
+void __adbg_analysis(const char *const *tab, int n) {
+  ++analysedModules;
+  for (int i = 0; i < n; ++i) unanalysedWhy()[tab[2 * i]] = tab[2 * i + 1];
+}
 
 void __adbg_assert_fail(const char *msg, const char *src) {
   if (!active()) { fprintf(stderr, "assertion failed: %s at %s\n", msg, src); abort(); }
@@ -2615,8 +2703,11 @@ void __adbg_racy(int enter) {
 }
 
 void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
+  int bits = order >> 8;
+  order &= 0xff;
   if (!active()) { memcpy(out, p, n); return; }
   sched();
+  analysedRead(bits, src);
   hbPre(src);
   if (mixedLoad((uintptr_t)p, n, order, out, src)) return hbPost(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
@@ -2688,6 +2779,8 @@ static uint64_t rmwApply(int op, uint64_t old, uint64_t v, int n) {
 }
 
 void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, const char *src) {
+  int bits = order >> 8;
+  order &= 0xff;
   if (n > 8 && op != 0) finish(StError, src, "unsupported %lu-byte atomic read-modify-write", (unsigned long)n);
   if (!active()) {
     if (n > 8) { memcpy(out, p, n); memcpy(p, in, n); return; }
@@ -2701,6 +2794,7 @@ void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, con
   }
   uint64_t v = toVal(in, n), old;
   sched();
+  analysedRead(bits, src);
   hbPre(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
   access((uintptr_t)p, n, true, true, src);
@@ -2732,6 +2826,8 @@ void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, con
 }
 
 int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, void *desp, void *out, const char *src) {
+  int bits = succ >> 8;
+  succ &= 0xff;
   if (!active()) {
     bool ok = !memcmp(p, expp, n);
     memmove(out, p, n);
@@ -2740,6 +2836,7 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   }
   uint64_t e = toVal(expp, n), d = toVal(desp, n);
   sched();
+  analysedRead(bits, src);
   hbPre(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
   // A matching write no other RMW has read: success, or for a weak CAS a
@@ -2860,8 +2957,13 @@ void __adbg_access(void *p, uint64_t n, int write, const char *src) {
   hbPost(src);
 }
 
+void __adbg_alloc(void *p, uint64_t n) {
+  if (active() && p) Blocks[(uintptr_t)p] = {(uintptr_t)p + n, self->id, self->nallocs++};
+}
+
 void __adbg_free(void *p) {
   if (!active() || !p) return;
+  Blocks.erase((uintptr_t)p);
   size_t n = malloc_usable_size(p);
   access((uintptr_t)p, n, true, false, self->lastSrc);
   // --graphs: the storage ends here, and a later allocation of it is a new
@@ -2876,6 +2978,7 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
   if (!active()) return real_create(th, attr, fn, arg);
   sched();
   if (nthreads >= kMaxThreads) finish(StError, self->lastSrc, "more than %d threads", kMaxThreads);
+  checkAnalysis(self->id, S->nevents, self->lastSrc, "it starts a thread");
   Thread *n = new Thread;
   n->id = nthreads;
   n->vc = self->vc;
