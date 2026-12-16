@@ -1,6 +1,6 @@
 # Results
 
-From the last full run (2026-12-15, herdtools7 7.59, clang 21.1, GenMC v0.20.0,
+From the last full run (2026-12-16, herdtools7 7.59, clang 21.1, GenMC v0.20.0,
 AMD Ryzen 7 5800H). The tables come from `validate/results.py` over the
 reports; see `README.md` for the commands.
 
@@ -14,6 +14,10 @@ seqlock writer.
 | report | reference | tests | result | passing searches exhaustive | not translated |
 |---|---|---|---|---|---|
 | `rc11.json` | herd7 `rc11-cpp20.cat` vs `--model rc11` | 4768 | match 4765, herd_error 3 | 4750/4750 | 3 |
+| `c++.json` | herd7 `cpp20-promising.cat` vs `--model c++` | 4768 | match 4765, herd_error 3 | 4750/4750 | 3 |
+| `x86.json` | herd7 x86 model, standard mappings vs `--model x86` | 4768 | match 2731, allows_more_than_hardware 2012, race_extra 13, not_translated 12 | 4750/4750 | 3 |
+| `aarch64.json` | herd7 aarch64 model, standard mappings vs `--model aarch64` | 4768 | match 4516, allows_more_than_hardware 227, race_extra 13, not_translated 12 | 4750/4750 | 3 |
+| `riscv.json` | herd7 riscv model, standard mappings vs `--model riscv` | 4768 | match 4407, allows_more_than_hardware 336, race_extra 13, not_translated 12 | 4750/4750 | 3 |
 | `rmw-rc11.json` | herd7 `rc11-cpp20.cat` vs `--model rc11` | 2033 | match 2033 | 2033/2033 | 0 |
 | `rmw-c++.json` | herd7 `cpp20-promising.cat` vs `--model c++` | 2033 | match 2033 | 2033/2033 | 0 |
 | `rmw-x86.json` | herd7 x86 model, standard mappings vs `--model x86` | 2033 | match 1433, allows_more_than_hardware 600 | 2033/2033 | 0 |
@@ -21,8 +25,14 @@ seqlock writer.
 | `rmw-riscv.json` | herd7 riscv model, standard mappings vs `--model riscv` | 2033 | match 1918, allows_more_than_hardware 115 | 2033/2033 | 0 |
 
 - `match`: the same set of final states (or both report the data race).
+  Against the C++ models (`rc11`, `c++`) also the same number of distinct
+  executions: every test's count equals herd7's.
 - `herd_error`: herd7 cannot run the test (128-bit values); listed in
   `expected-rc11.txt`.
+- `race_extra`, `not_translated` (hardware models): atomicdbg reports the
+  data race a C++ test has, which stays undefined behaviour whatever the
+  hardware does; 12 tests have branches, address arithmetic or 128-bit
+  values, which `asm.py`'s textbook mappings do not translate to assembly.
 - `allows_more_than_hardware`: atomicdbg allows states the hardware model
   forbids. Expected: `--model x86|aarch64|riscv` allows every reordering
   the compiler may make, and the hardware model sees one fixed compilation.
