@@ -334,17 +334,26 @@ class Fuzz:
         self.rep = dict(started=time.strftime("%Y-%m-%d %H:%M:%S"), hours=a.hours, seed=a.seed, jobs=a.jobs,
                         mutants={}, phases={}, differences=[], features={}, verdicts=[0, 0, 0], tests_pruning=0,
                         executions_compared=0, inconclusive={}, errors=[])
+        self.failed_builds = 0
         self.log = open(self.out / "log.txt", "a")
         threading.Thread(target=self.saver, daemon=True).start()
 
     def saver(self):
-        while not self.stop.wait(300):
-            self.save()
+        while not self.stop.wait(60):
             for b in (ROOT / "build" / "tests").glob("test-*"):  # built tests are not reused
                 try:
-                    if b.stat().st_mtime < time.time() - 3600: b.unlink()
+                    if b.stat().st_mtime < time.time() - 900: b.unlink()
                 except OSError:
                     pass
+            try:
+                self.save()
+            except OSError as e:
+                self.halt(f"cannot save the report: {e}")
+
+    def halt(self, why):
+        self.rep["stopped"] = why
+        self.note("STOPPED: " + why)
+        self.stop.set()
 
     def note(self, msg):
         with self.lock:
@@ -371,7 +380,12 @@ class Fuzz:
                 return
             if not results:
                 self.rep["errors"].append(dict(file=src.name, output=outs[0][-600:]))
+                self.failed_builds += 1
+                if self.failed_builds >= 20:  # e.g. the disk is full: nothing is being tested
+                    self.rep["stopped"] = "20 builds in a row failed: " + outs[0][-300:]
+                    self.stop.set()
                 return
+            self.failed_builds = 0
             for f in features: self.rep["features"][f] = self.rep["features"].get(f, 0) + 1
             if features: p["programs"] = p.get("programs", 0) + 1
             for t, r in results.items():
@@ -493,6 +507,7 @@ def summary(rep):
     out = [f"# Promise analysis: differential testing", "",
            f"Started {rep['started']}, ran {rep.get('elapsed_hours', 0)} hours with {rep['jobs']} jobs "
            f"(seed {rep['seed']}).", ""]
+    if rep.get("stopped"): out += [f"**Stopped early: {rep['stopped']}**", ""]
     d = rep["differences"]
     out += [f"**Differences: {len(d)}.**" + ("" if not d else " First: " + json.dumps(d[0]["diffs"]) + f" ({d[0]['dir']})"), ""]
     out += ["Each run pair builds a file and checks it twice, with and without the analysis.", "",
