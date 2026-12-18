@@ -301,9 +301,9 @@ def render_file(probes):
     """(source, {line of target: probe index})."""
     lines = HEADER.splitlines()
     targets = {}
-    for i, p in enumerate(probes):
+    for p in probes:
         decls, body = p.render()
-        lines.append(f"// probe {i}: {json.dumps(p.f, sort_keys=True)}")
+        lines.append(f"// probe {p.K}: {json.dumps(p.f, sort_keys=True)}")
         lines.append(f"namespace p{p.K} {{")
         for d in decls: lines += d.split("\n")
         lines.append(f"ADBG_TEST(probe{p.K}) {{")
@@ -511,16 +511,18 @@ def run_dynamic(a):
             if diffs:
                 stats["diffs"].append({"index": i, "factors": fs[i], "diff": diffs})
                 (out / f"diff_{i}.txt").write_text(str(outs[0])[-6000:] + "\n----\n" + str(outs[1])[-6000:])
+            keep = bool(diffs)
             for t, r in res.items():
                 if r.get("inconclusive"): stats["inconclusive"] += 1; continue
                 s = r["slow"]
                 if s["status"] != "ok":
-                    stats["fail"][s["status"]] = stats["fail"].get(s["status"], 0) + 1
+                    stats["fail"].setdefault(s["status"], []).append(i)
+                    keep = True
                     continue
                 if not diffs: stats["same"] += 1
                 if any(re.search(r"\bbt?=[12]\b", o) for o in s["outcomes"]): stats["flow_seen"] += 1
                 else: stats["no_flow"].append({"index": i, "factors": fs[i], "outcomes": s["outcomes"]})
-            if path.exists() and not diffs: path.unlink()
+            if path.exists() and not keep: path.unlink()
             (out / "dynamic.json").write_text(json.dumps(dict(stats, elapsed_s=round(time.time() - t0)), indent=1))
             print(f"{time.time() - t0:7.0f}s probes {stats['probes']} same {stats['same']} flow {stats['flow_seen']} "
                   f"diffs {len(stats['diffs'])} noflow {len(stats['no_flow'])} errors {stats['errors']}", flush=True)
