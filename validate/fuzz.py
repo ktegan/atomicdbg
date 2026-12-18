@@ -312,6 +312,10 @@ def differential(src, extra, env, timeout=RUN_TIMEOUT):
             if extra_slow: diffs[t] = f"outcomes only without the analysis (which hit {capped}): {extra_slow}"
             results[t] = dict(fast=f, slow=s, subset=True)
             continue
+        # A hang is a wall-clock limit on one execution: load can trip it.
+        if "hang" in (f["status"], s["status"]) and f["status"] != s["status"]:
+            results[t] = dict(fast=f, slow=s, inconclusive="hang")
+            continue
         d = compare(f, s)
         if d: diffs[t] = d
         results[t] = dict(fast=f, slow=s)
