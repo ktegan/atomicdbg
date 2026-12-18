@@ -72,3 +72,56 @@ ADBG_TEST(reused_stack) {
   t1.join();
   t2.join();
 }
+
+// libstdc++ frees exception objects without instrumentation; glibc may give
+// that memory to an allocation (std::thread's state) by a thread that does
+// not happen after the free. It is new memory all the same. (From
+// validate/hard.py; the heap and thread_local use set glibc's arenas up.)
+namespace reuse {
+static atomic<int> X, *gp;
+struct Holder {
+  long pad[3];
+  atomic<int> *q;
+};
+static Holder *hh;
+struct AtExit {
+  int on = 0;
+  ~AtExit() {
+    if (on) (void)hh->q->load(memory_order_relaxed);
+  }
+};
+static thread_local AtExit atExit;
+static int one = 1;
+static int rd() { return X.exchange(0, memory_order_relaxed); }
+static int (*rdp)() = rd;
+} // namespace reuse
+ADBG_TEST(reused_heap) {
+  using namespace reuse;
+  X.store(0, memory_order_relaxed);
+  atomic<int> y{0};
+  gp = &y;
+  hh = new Holder{};
+  hh->q = &y;
+  thread tr([&] {
+    int a = rdp();
+    try {
+      if (one) throw one;
+    } catch (int) {
+      gp->fetch_add(a + 1, memory_order_relaxed);
+    }
+  });
+  thread tw([&] {
+    thread in([&] {
+      try {
+        if (one) throw one;
+      } catch (int) {
+        atExit.on = 1;
+      }
+      X.store(1, memory_order_relaxed);
+    });
+    in.join();
+  });
+  tw.join();
+  tr.join();
+  delete hh;
+}

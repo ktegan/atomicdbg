@@ -2980,13 +2980,19 @@ void __adbg_access(void *p, uint64_t n, int write, const char *src) {
 }
 
 void __adbg_alloc(void *p, uint64_t n) {
-  if (active() && p) Blocks[(uintptr_t)p] = {(uintptr_t)p + n, self->id, self->nallocs++};
+  if (!active() || !p) return;
+  Blocks[(uintptr_t)p] = {(uintptr_t)p + n, self->id, self->nallocs++};
+  // New memory, though it may have been freed where nothing is instrumented
+  // (libstdc++ frees exception objects).
+  eraseRange((uintptr_t)p, n);
 }
 
 void __adbg_free(void *p) {
   if (!active() || !p) return;
-  Blocks.erase((uintptr_t)p);
-  size_t n = malloc_usable_size(p);
+  // The bytes allocated; malloc's usable size for blocks from elsewhere.
+  auto it = Blocks.find((uintptr_t)p);
+  size_t n = it != Blocks.end() ? it->second.end - it->first : malloc_usable_size(p);
+  if (it != Blocks.end()) Blocks.erase(it);
   access((uintptr_t)p, n, true, false, self->lastSrc);
   // --graphs: the storage ends here, and a later allocation of it is a new
   // object ([new.delete.dataraces]).

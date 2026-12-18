@@ -397,7 +397,8 @@ struct Instrument : PassInfoMixin<Instrument> {
     const Function *C = CB.getCalledFunction();
     if (!C || CB.arg_size() == 0 || !CB.getType()->isPointerTy()) return nullptr;
     StringRef N = C->getName();
-    if (N == "malloc" || N.starts_with("_Znwm") || N.starts_with("_Znam")) return CB.getArgOperand(0);
+    if (N == "malloc" || N.starts_with("_Znwm") || N.starts_with("_Znam") || N == "__cxa_allocate_exception")
+      return CB.getArgOperand(0);
     if ((N == "realloc" || N == "aligned_alloc") && CB.arg_size() == 2) return CB.getArgOperand(1);
     if (N == "calloc" && CB.arg_size() == 2) {
       IRBuilder<> B(&CB);
@@ -420,7 +421,7 @@ struct Instrument : PassInfoMixin<Instrument> {
     if (!C) return false;
     StringRef N = C->getName();
     return N == "malloc" || N == "calloc" || N == "realloc" || N == "aligned_alloc" || N.starts_with("_Znwm") ||
-           N.starts_with("_Znam");
+           N.starts_with("_Znam") || N == "__cxa_allocate_exception";
   }
 
   static bool isFree(const CallBase &CB) {
