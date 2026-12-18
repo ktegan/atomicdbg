@@ -482,8 +482,11 @@ void addOutcome() {
   if (!a.n) return;
   for (uint32_t i = 0; i < S->noutcomes; ++i) {
     const Outcome &b = S->outcomes[i];
-    bool same = a.n == b.n;
-    for (uint32_t k = 0; same && k < a.n; ++k) same = a.vals[k] == b.vals[k] && !strcmp(a.names[k], b.names[k]);
+    bool same = a.n == b.n; // the same values by name, observed in any order
+    for (uint32_t k = 0; same && k < a.n; ++k) {
+      same = false;
+      for (uint32_t j = 0; j < b.n && !same; ++j) same = !strcmp(a.names[k], b.names[j]) && a.vals[k] == b.vals[j];
+    }
     if (same) return;
   }
   if (S->noutcomes == kMaxOutcomes) S->outcomesFull = true;
@@ -2194,6 +2197,9 @@ void threadExit() {
   pickNext(false);
 }
 
+extern "C" int __cxa_thread_atexit_impl(void (*)(void *), void *, void *);
+extern "C" void *__dso_handle;
+
 void *trampoline(void *p) {
   Thread *t = (Thread *)p;
   self = t;
@@ -2201,9 +2207,10 @@ void *trampoline(void *p) {
   waitTurn(t->id);
   int ev = logEv(EvStart, Relaxed, nullptr, 0, 0, 0, nullptr);
   S->events[ev].sync = t->spawnEv;
-  void *r = t->fn(t->arg);
-  threadExit();
-  return r;
+  // Registered first, so it runs last of the thread's thread_local
+  // destructors: their effects come before the thread ends.
+  __cxa_thread_atexit_impl([](void *) { threadExit(); }, nullptr, &__dso_handle);
+  return t->fn(t->arg);
 }
 
 // Newest first: handles of joined threads are reused.
@@ -2264,8 +2271,10 @@ void onSignal(int sig) {
   for (int s : {SIGSEGV, SIGBUS, SIGFPE, SIGABRT, SIGILL, SIGALRM}) signal(s, onSignal);
   alarm(O.timeoutSec);
   rng.seed(S->seed);
-  hbA = parseSpec(O.hbA);
-  hbB = parseSpec(O.hbB);
+  if (!O.hbA.empty()) {
+    hbA = parseSpec(O.hbA);
+    hbB = parseSpec(O.hbB);
+  }
   Thread *t0 = new Thread;
   t0->id = 0;
   t0->vc.c[0] = 1;
@@ -3444,6 +3453,9 @@ int main(int argc, char **argv) {
     ++ran;
     failed += !explore(t, outFd);
   }
-  if (!ran) { fprintf(stderr, "no tests found%s%s\n", O.test.empty() ? "" : " named ", O.test.c_str()); return 2; }
-  return failed ? 1 : 0;
+  if (!ran) fprintf(stderr, "no tests found%s%s\n", O.test.empty() ? "" : " named ", O.test.c_str());
+  // Not exit(): the tests' global destructors would run instrumented code
+  // after the runtime's own globals are gone.
+  fflush(nullptr);
+  _exit(!ran ? 2 : failed ? 1 : 0);
 }
