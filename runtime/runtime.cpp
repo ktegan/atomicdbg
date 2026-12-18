@@ -482,8 +482,11 @@ void addOutcome() {
   if (!a.n) return;
   for (uint32_t i = 0; i < S->noutcomes; ++i) {
     const Outcome &b = S->outcomes[i];
-    bool same = a.n == b.n;
-    for (uint32_t k = 0; same && k < a.n; ++k) same = a.vals[k] == b.vals[k] && !strcmp(a.names[k], b.names[k]);
+    bool same = a.n == b.n; // the same values by name, observed in any order
+    for (uint32_t k = 0; same && k < a.n; ++k) {
+      same = false;
+      for (uint32_t j = 0; j < b.n && !same; ++j) same = !strcmp(a.names[k], b.names[j]) && a.vals[k] == b.vals[j];
+    }
     if (same) return;
   }
   if (S->noutcomes == kMaxOutcomes) S->outcomesFull = true;
@@ -2083,7 +2086,11 @@ void eraseLocs(uintptr_t a, uint64_t n) {
 }
 
 void eraseRange(uintptr_t a, uint64_t n) {
-  for (uintptr_t b = a; b < a + n; ++b) Sh.erase(b);
+  if (n > Sh.size()) {
+    for (auto it = Sh.begin(); it != Sh.end();) it = it->first - a < n ? Sh.erase(it) : std::next(it);
+  } else {
+    for (uintptr_t b = a; b < a + n; ++b) Sh.erase(b);
+  }
   eraseLocs(a, n);
 }
 
@@ -2194,16 +2201,29 @@ void threadExit() {
   pickNext(false);
 }
 
+extern "C" int __cxa_thread_atexit_impl(void (*)(void *), void *, void *);
+extern "C" void *__dso_handle;
+
 void *trampoline(void *p) {
   Thread *t = (Thread *)p;
   self = t;
   t->stackTop = (char *)__builtin_frame_address(0);
   waitTurn(t->id);
+  // glibc reuses the stacks (with their static TLS) of threads that have
+  // ended, after they have exited: to this thread they are new memory.
+  pthread_attr_t at;
+  if (!pthread_getattr_np(pthread_self(), &at)) {
+    void *lo;
+    size_t n;
+    if (!pthread_attr_getstack(&at, &lo, &n)) eraseRange((uintptr_t)lo, n);
+    pthread_attr_destroy(&at);
+  }
   int ev = logEv(EvStart, Relaxed, nullptr, 0, 0, 0, nullptr);
   S->events[ev].sync = t->spawnEv;
-  void *r = t->fn(t->arg);
-  threadExit();
-  return r;
+  // Registered first, so it runs last of the thread's thread_local
+  // destructors: their effects come before the thread ends.
+  __cxa_thread_atexit_impl([](void *) { threadExit(); }, nullptr, &__dso_handle);
+  return t->fn(t->arg);
 }
 
 // Newest first: handles of joined threads are reused.
@@ -2264,8 +2284,10 @@ void onSignal(int sig) {
   for (int s : {SIGSEGV, SIGBUS, SIGFPE, SIGABRT, SIGILL, SIGALRM}) signal(s, onSignal);
   alarm(O.timeoutSec);
   rng.seed(S->seed);
-  hbA = parseSpec(O.hbA);
-  hbB = parseSpec(O.hbB);
+  if (!O.hbA.empty()) {
+    hbA = parseSpec(O.hbA);
+    hbB = parseSpec(O.hbB);
+  }
   Thread *t0 = new Thread;
   t0->id = 0;
   t0->vc.c[0] = 1;
@@ -2958,13 +2980,19 @@ void __adbg_access(void *p, uint64_t n, int write, const char *src) {
 }
 
 void __adbg_alloc(void *p, uint64_t n) {
-  if (active() && p) Blocks[(uintptr_t)p] = {(uintptr_t)p + n, self->id, self->nallocs++};
+  if (!active() || !p) return;
+  Blocks[(uintptr_t)p] = {(uintptr_t)p + n, self->id, self->nallocs++};
+  // New memory, though it may have been freed where nothing is instrumented
+  // (libstdc++ frees exception objects).
+  eraseRange((uintptr_t)p, n);
 }
 
 void __adbg_free(void *p) {
   if (!active() || !p) return;
-  Blocks.erase((uintptr_t)p);
-  size_t n = malloc_usable_size(p);
+  // The bytes allocated; malloc's usable size for blocks from elsewhere.
+  auto it = Blocks.find((uintptr_t)p);
+  size_t n = it != Blocks.end() ? it->second.end - it->first : malloc_usable_size(p);
+  if (it != Blocks.end()) Blocks.erase(it);
   access((uintptr_t)p, n, true, false, self->lastSrc);
   // --graphs: the storage ends here, and a later allocation of it is a new
   // object ([new.delete.dataraces]).
@@ -3444,6 +3472,9 @@ int main(int argc, char **argv) {
     ++ran;
     failed += !explore(t, outFd);
   }
-  if (!ran) { fprintf(stderr, "no tests found%s%s\n", O.test.empty() ? "" : " named ", O.test.c_str()); return 2; }
-  return failed ? 1 : 0;
+  if (!ran) fprintf(stderr, "no tests found%s%s\n", O.test.empty() ? "" : " named ", O.test.c_str());
+  // Not exit(): the tests' global destructors would run instrumented code
+  // after the runtime's own globals are gone.
+  fflush(nullptr);
+  _exit(!ran ? 2 : failed ? 1 : 0);
 }

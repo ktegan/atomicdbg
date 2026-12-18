@@ -176,6 +176,19 @@ def analysis_several_units():
     return rc == 1 and "several instrumented translation units" in out, out
 
 
+def analysis_thread_exit():
+    # pointers from pthread_join and thread_local destructors are followed
+    a, b = analysis("join_result"), analysis("thread_local_dtor")
+    return ("PASS  join_result" in a and "0 reads need no later writes' values" in a and "PASS  thread_local_dtor" in b
+            and "a=1; b=2;" in b.replace("b=2; a=1;", "a=1; b=2;")), a + b
+
+
+def analysis_containers_and_exit():
+    # terminates on pointer arithmetic in loops; global destructors do not crash the exit
+    a, b = analysis("vector_of_pointers"), analysis("observe_order")
+    return "PASS  vector_of_pointers" in a and "2 outcomes" in a and "PASS  observe_order" in b and "1 outcome:" in b, a + b
+
+
 def heap_identity():
     # executions are counted alike whichever thread allocated the atomics
     a, b = analysis("heap_in_threads"), analysis("heap_in_main")
@@ -186,4 +199,4 @@ CASES = [hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, wea
          weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
-         heap_identity]
+         analysis_thread_exit, analysis_containers_and_exit, heap_identity]
