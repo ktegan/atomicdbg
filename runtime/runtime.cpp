@@ -2086,7 +2086,11 @@ void eraseLocs(uintptr_t a, uint64_t n) {
 }
 
 void eraseRange(uintptr_t a, uint64_t n) {
-  for (uintptr_t b = a; b < a + n; ++b) Sh.erase(b);
+  if (n > Sh.size()) {
+    for (auto it = Sh.begin(); it != Sh.end();) it = it->first - a < n ? Sh.erase(it) : std::next(it);
+  } else {
+    for (uintptr_t b = a; b < a + n; ++b) Sh.erase(b);
+  }
   eraseLocs(a, n);
 }
 
@@ -2205,6 +2209,15 @@ void *trampoline(void *p) {
   self = t;
   t->stackTop = (char *)__builtin_frame_address(0);
   waitTurn(t->id);
+  // glibc reuses the stacks (with their static TLS) of threads that have
+  // ended, after they have exited: to this thread they are new memory.
+  pthread_attr_t at;
+  if (!pthread_getattr_np(pthread_self(), &at)) {
+    void *lo;
+    size_t n;
+    if (!pthread_attr_getstack(&at, &lo, &n)) eraseRange((uintptr_t)lo, n);
+    pthread_attr_destroy(&at);
+  }
   int ev = logEv(EvStart, Relaxed, nullptr, 0, 0, 0, nullptr);
   S->events[ev].sync = t->spawnEv;
   // Registered first, so it runs last of the thread's thread_local

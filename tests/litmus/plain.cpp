@@ -52,3 +52,23 @@ ADBG_TEST(sb_mfence) {
   a.join();
   ADBG_ASSERT(!(r1 == 0 && r2 == 0), "(0, 0) despite mfence");
 }
+
+// glibc gives a later thread the stack (and static TLS) of one that has
+// ended; neither happens before the other, but the memory is new.
+struct TlsDtor {
+  int v = 0;
+  ~TlsDtor() {}
+};
+static thread_local TlsDtor tl_dtor;
+static void touch_stack() {
+  int x = 1;
+  int *volatile p = &x;
+  *p = 2;
+  tl_dtor.v = *p;
+}
+ADBG_TEST(reused_stack) {
+  thread t1([] { thread a(touch_stack); a.join(); });
+  thread t2([] { thread b(touch_stack); b.join(); });
+  t1.join();
+  t2.join();
+}
