@@ -2,7 +2,9 @@
 #include <atomicdbg.h>
 #include <atomic>
 #include <cstdio>
+#include <pthread.h>
 #include <thread>
+#include <vector>
 
 using namespace std;
 constexpr auto RLX = memory_order_relaxed;
@@ -81,4 +83,65 @@ ADBG_TEST(heap_in_main) {
   delete p;
   delete q;
   ADBG_OBSERVE("r", r);
+}
+
+static atomic<int> gx, gy;
+
+// Main writes gy through the pointer pthread_join hands back; w reads gy.
+static void *give_gy(void *) { return &gy; }
+static void *read_gy(void *) {
+  int b = gy.load(RLX);
+  gx.store(1, RLX);
+  ADBG_OBSERVE("b", b);
+  return nullptr;
+}
+ADBG_TEST(join_result) {
+  gx.store(0, RLX);
+  gy.store(0, RLX);
+  pthread_t t1, t2;
+  pthread_create(&t1, nullptr, give_gy, nullptr);
+  pthread_create(&t2, nullptr, read_gy, nullptr);
+  void *rv;
+  pthread_join(t1, &rv);
+  int a = gx.load(RLX);
+  static_cast<atomic<int> *>(rv)->store(a + 1, RLX);
+  pthread_join(t2, nullptr);
+  ADBG_OBSERVE("a", a);
+}
+
+// A thread_local's destructor writes gy = a + 1 when the thread ends, before
+// it is joined.
+struct WriteAtExit {
+  int v = 0;
+  ~WriteAtExit() { gy.store(v, RLX); }
+};
+static thread_local WriteAtExit atExit;
+ADBG_TEST(thread_local_dtor) {
+  gx.store(0, RLX);
+  gy.store(0, RLX);
+  thread r([] { WriteAtExit &e = atExit; int a = gx.load(RLX); e.v = a + 1; ADBG_OBSERVE("a", a); });
+  thread w([] { int b = gy.load(RLX); gx.store(1, RLX); ADBG_OBSERVE("b", b); });
+  r.join();
+  w.join();
+  ADBG_ASSERT(gy.load(RLX) != 0, "the destructor ran before the join");
+}
+
+// Pointer arithmetic in std::vector's loops; the global's destructor runs at
+// exit, after the runtime's own globals are gone.
+static vector<atomic<int> *> vec;
+ADBG_TEST(vector_of_pointers) {
+  gx.store(0, RLX);
+  vec.clear();
+  for (int i = 0; i < 3; ++i) vec.push_back(&gx);
+  thread t([] { vec[2]->store(1, RLX); });
+  int r = vec[1]->load(RLX);
+  t.join();
+  ADBG_OBSERVE("r", r);
+}
+
+// The same values observed in either order are one outcome.
+ADBG_TEST(observe_order) {
+  thread t([] { ADBG_OBSERVE("a", 1); });
+  ADBG_OBSERVE("b", 2);
+  t.join();
 }

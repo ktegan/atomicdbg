@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <unordered_map>
 #include <set>
 
 using namespace llvm;
@@ -116,11 +117,13 @@ struct Analysis {
   std::vector<Object> Objs;
   DenseMap<const Value *, int> ObjOf;
   std::map<std::string, int> UnknownOf;
-  DenseMap<const Value *, Pts> P;
+  std::unordered_map<const Value *, Pts> P; // node-based: pts() references stay valid
+  std::unordered_map<const Constant *, Pts> ConstP;
   DenseMap<const Function *, Pts> Ret;
   std::string giveUp; // set if the module as a whole is beyond the analysis
   bool changed = false;
   int excObj; // all exception objects
+  Pts ThreadRets; // what pthread entries return or pass to pthread_exit
 
   Analysis(Module &M, std::function<std::string(const Instruction *)> where)
       : M(M), DL(M.getDataLayout()), where(where) {
@@ -170,12 +173,27 @@ struct Analysis {
   }
   static void merge(Pts &d, const Pts &s) { d.insert(s.begin(), s.end()); }
 
+  // Adds p to d; true if d grew. An object's cells in d become one cell at an
+  // unknown offset once there are more than kMaxOffsets of them: pointer
+  // arithmetic in a loop would otherwise make new offsets without end.
+  static constexpr int kMaxOffsets = 8;
+  static bool insert(Pts &d, const Pts &p) {
+    bool grew = false;
+    if (&d == &p) return false;
+    for (Cell c : p) {
+      if (d.count({c.obj, Any}) || !d.insert(c).second) continue;
+      grew = true;
+      auto lo = d.lower_bound({c.obj, Any}), hi = d.lower_bound({c.obj + 1, Any});
+      if (c.off == Any || std::distance(lo, hi) > kMaxOffsets) {
+        d.erase(lo, hi);
+        d.insert({c.obj, Any});
+      }
+    }
+    return grew;
+  }
+
   void add(const Value *V, const Pts &p) {
-    if (p.empty()) return;
-    Pts &d = P[V];
-    size_t n = d.size();
-    d.insert(p.begin(), p.end());
-    changed |= d.size() != n;
+    if (!p.empty()) changed |= insert(P[V], p);
   }
 
   Pts constPts(const Constant *C) {
@@ -197,10 +215,14 @@ struct Analysis {
     return r;
   }
 
-  Pts pts(const Value *V) {
-    if (auto *C = dyn_cast<Constant>(V)) return constPts(C);
+  const Pts &pts(const Value *V) {
+    static const Pts None;
+    if (auto *C = dyn_cast<Constant>(V)) {
+      auto it = ConstP.find(C);
+      return it != ConstP.end() ? it->second : ConstP.emplace(C, constPts(C)).first->second;
+    }
     auto it = P.find(V);
-    return it == P.end() ? Pts{} : it->second;
+    return it == P.end() ? None : it->second;
   }
 
   // What a load of `bytes` bytes at c may yield.
@@ -219,10 +241,8 @@ struct Analysis {
     if (o.kind == Object::Unknown) return escape(p, o.why);
     if (o.kind == Object::Func || p.empty()) return;
     auto &e = o.mem[c.off];
-    size_t n = e.second.size();
     e.first = std::max(e.first, bytes);
-    e.second.insert(p.begin(), p.end());
-    changed |= e.second.size() != n;
+    changed |= insert(e.second, p);
   }
 
   // Code the analysis cannot see may reach the objects p points to.
@@ -294,6 +314,7 @@ struct Analysis {
           auto *E = cast<Function>(Objs[c.obj].v);
           r.push_back({E});
           if (E->arg_size()) add(E->getArg(0), pts(CB.getArgOperand(3)));
+          insert(ThreadRets, Ret.lookup(E));
         }
     } else if (F->getName().starts_with("_ZNSt6thread15_M_start_thread")) {
       // std::thread runs the virtual _M_run of the state its unique_ptr
@@ -320,6 +341,16 @@ struct Analysis {
         if (!run.empty()) r.push_back(run);
       }
     }
+    return r;
+  }
+  // Destructors of thread_locals that call CB registers: they run when the
+  // calling thread ends.
+  std::vector<const Function *> atExit(const CallBase &CB) {
+    std::vector<const Function *> r;
+    const Function *F = CB.getCalledFunction();
+    if (F && F->getName() == "__cxa_thread_atexit" && CB.arg_size())
+      for (Cell c : pts(CB.getArgOperand(0)))
+        if (Objs[c.obj].kind == Object::Func) r.push_back(cast<Function>(Objs[c.obj].v));
     return r;
   }
   static bool isSpawn(const Function *F) {
@@ -388,6 +419,12 @@ struct Analysis {
       } else if (N == "__cxa_begin_catch" || N == "memchr" || N == "strchr")
         add(&CB, shift(pts(CB.getArgOperand(0)), Any));
       else if (N == "pthread_create" || N.starts_with("_ZNSt6thread15_M_start_thread")) spawned(CB);
+      else if (N == "pthread_exit") insert(ThreadRets, pts(CB.getArgOperand(0)));
+      else if (N == "pthread_join" && CB.arg_size() == 2)
+        for (Cell c : pts(CB.getArgOperand(1))) store(c, 8, ThreadRets);
+      else if (N == "__cxa_thread_atexit")
+        for (const Function *D : atExit(CB))
+          if (D->arg_size()) add(D->getArg(0), pts(CB.getArgOperand(1)));
       else if (N == "pthread_join" || N == "__adbg_register_test" || noEffect(N) || readsArgs(N) || locks(N)) {
         if (CB.getType()->isPointerTy()) unknownCall(CB, "call to " + demangle(N.str()));
       } else if (std::any_of(CB.arg_begin(), CB.arg_end(), [](const Use &U) { return U->getType()->isPointerTy(); }) ||
@@ -451,10 +488,7 @@ struct Analysis {
     if (auto *CB = dyn_cast<CallBase>(&I)) return call(*CB);
     if (auto *R = dyn_cast<ReturnInst>(&I)) {
       if (Value *V = R->getReturnValue()) {
-        Pts &d = Ret[I.getFunction()];
-        size_t n = d.size();
-        merge(d, pts(V));
-        changed |= d.size() != n;
+        changed |= insert(Ret[I.getFunction()], pts(V));
       }
       return;
     }
@@ -494,11 +528,21 @@ struct Analysis {
       // has no effect here, and the pure virtual _M_run: no call targets.
       else if (G.getName() != "_ZTVNSt6thread6_StateE") escape({{o, 0}}, "external variable " + G.getName().str());
     }
+    size_t insts = 0;
+    for (const Function &F : M) insts += F.getInstructionCount();
     for (bool first = true; first || changed; first = false) {
       changed = false;
       for (const Function &F : M)
         for (const Instruction &I : instructions(F)) step(I);
       spreadEscapes();
+      // Imprecision feeds on itself (one function's pointers merged for all
+      // its callers): past this the analysis would cost more than it saves.
+      size_t cells = 0;
+      for (auto &[v, p] : P) cells += p.size();
+      if (cells > 20 * insts + 100000) {
+        giveUp = "the program is too large for the pointer analysis";
+        return;
+      }
     }
     for (Object &o : Objs)
       if (o.kind == Object::Stack) o.shared = !o.escaped.empty() || PointerMayBeCaptured(o.v, true);
@@ -542,6 +586,8 @@ struct Analysis {
         } else if (locks(N)) {
           for (const Use &A : CB->args())
             if (A->getType()->isPointerTy()) rd(A.get()), wr(A.get());
+        } else if (N == "pthread_join" && CB->arg_size() == 2) {
+          wr(CB->getArgOperand(1));
         } else if (readsArgs(N) || N == "realloc") {
           for (const Use &A : CB->args())
             if (A->getType()->isPointerTy()) rd(A.get());
@@ -564,6 +610,9 @@ struct Analysis {
       if (!isa<InlineAsm>(CB->getCalledOperand()))
         for (const Function *F : targets(*CB))
           if (!F->isDeclaration()) r.push_back(F);
+          else
+            for (const Function *D : atExit(*CB))
+              if (!D->isDeclaration()) r.push_back(D);
     return r;
   }
 
@@ -627,6 +676,15 @@ struct Analysis {
     for (auto &Es : Runs)
       for (const Function *E : Es)
         for (const Function *E2 : Es) Cont[E].add(Summary[E2]);
+    // Thread-local destructors run after everything else in their thread.
+    std::vector<const Function *> entries = roots;
+    for (auto &Es : Runs) entries.insert(entries.end(), Es.begin(), Es.end());
+    for (const Function &F : M)
+      for (const Instruction &I : instructions(F))
+        if (auto *CB = dyn_cast<CallBase>(&I))
+          for (const Function *D : atExit(*CB))
+            for (const Function *E : entries)
+              if (reach(E).count(&F)) Cont[E].add(Summary[D]);
     if (mutant == 7) return;
     for (bool grew = true; grew;) {
       grew = false;
@@ -740,9 +798,11 @@ DenseMap<const Instruction *, ReadVerdict>
 analysePromises(Module &M, std::function<std::string(const Instruction *)> where) {
   Analysis A(M, where);
   A.solve();
-  A.summarise();
-  A.threads();
-  A.continuations();
+  if (A.giveUp.empty()) {
+    A.summarise();
+    A.threads();
+    A.continuations();
+  }
   DenseMap<const Instruction *, ReadVerdict> r;
   const char *logPath = getenv("ADBG_ANALYSIS_LOG"); // appends "source verdict reason" per read
   FILE *log = logPath ? fopen(logPath, "a") : nullptr;
