@@ -48,12 +48,18 @@ seqlock writer.
 | `compiled.py` (clang -O2 assembly on herd7's models), RMW corpus | 2033 × aarch64, riscv, x86 | 0 states outside atomicdbg's |
 | `compiled.py`, main corpus | 4768 × aarch64 (v8.0 and v8.1 LSE), riscv, x86; 4745–4748 compiled and run per target | 0 states outside atomicdbg's |
 | `hw_run.py` (litmus7 on this x86 machine), main corpus | 4749 tests, 5374M iterations | 0 states outside atomicdbg's; 2645 tests had allowed states not seen |
+| `nt_stress.cpp` (seqlock, non-temporal payload stores) | no SFENCE; SFENCE; plain stores | 20.9M torn and 72K stale of 26.4M accepted reads; 0 of 18.3M; 0 of 11.3M. atomicdbg fails the first and passes the others (`tests/litmus/nontemporal.cpp`) |
 
 `compiled.py` skips about 20 tests per target: atomicdbg has no result for
 them (its own tests are not translated, or herd7 errors), herd7 rejects the
 assembly, or the C is not valid for the compiler (writes through const
 pointers, atomic operations on plain locations). `hw_run.py` could not build
 one test (C05).
+
+`adbg stress` on `tests/litmus/nontemporal.cpp` shows no failure (11M runs of
+`seqlock_release` in 20 s): each run starts new threads, so a late
+non-temporal store rarely meets a read. `nt_stress.cpp` keeps both threads
+running.
 
 ## Programs with loops
 
