@@ -149,6 +149,9 @@ struct Thread {
   int joining = -1;                     // at the scheduling point of a join of this thread
   bool joined = false;
   pthread_t handle{};
+  // Non-temporal stores not yet performed, oldest first (ntPerform).
+  struct NtStore { uintptr_t a; std::vector<uint8_t> bytes; const char *src; bool racy; };
+  std::vector<NtStore> nt;
   void *(*fn)(void *) = nullptr;
   void *arg = nullptr;
   int spawnEv = -1, endEv = -1;
@@ -927,7 +930,11 @@ void opStart() {
 int futexTid = -1; // this thread is in a futex wait's locked section: no other thread runs
 std::unordered_map<uintptr_t, int> futexSeen; // per futex word: newest write a wake saw
 
-[[gnu::always_inline]] inline void sched() {
+void ntDrain();
+// A scheduling point. Unless `drain` is false, the thread's non-temporal
+// stores land first (fences, RMWs and synchronisation calls drain them).
+[[gnu::always_inline]] inline void sched(bool drain = true) {
+  if (drain && self && !self->nt.empty()) ntDrain();
   if (self) self->frame = (char *)__builtin_frame_address(0) + 2 * sizeof(void *);
   if (!self || self->id != futexTid) pickNext(true);
   if (self) opStart();
@@ -2121,7 +2128,7 @@ bool mixedLoad(uintptr_t a, uint64_t n, int order, void *out, const char *src) {
 
 void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
   for (uintptr_t b = a; b < a + n;) {
-    sched();
+    sched(false);
     Loc &L = racyUnit(b, src);
     access(b, std::min<uint64_t>(L.addr + L.size, a + n) - b, false, true, src);
     auto c = candidates(L, src, [](int) { return true; });
@@ -2137,7 +2144,7 @@ void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
 
 void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src) {
   for (uintptr_t b = a; b < a + n;) {
-    sched();
+    sched(false);
     Loc &L = racyUnit(b, src);
     uintptr_t e = std::min<uint64_t>(L.addr + L.size, a + n);
     access(b, e - b, true, true, src);
@@ -2157,6 +2164,47 @@ void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src) {
 }
 
 bool active() { return g_active && self; }
+
+// ---------------------------------------------------------------- non-temporal stores
+
+void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src);
+
+// x86 orders non-temporal stores (MOVNT*) only by SFENCE, MFENCE and locked
+// instructions, and keeps their order only against accesses to the same
+// bytes (SDM 3A §11.2.2, APM 2 Table 7-4). A thread's non-temporal store is
+// performed at any later point up to its next fence, RMW, seq_cst store,
+// synchronisation call or end, and before its next access to those bytes.
+// The non-x86 hardware models order them as plain stores (O.ntPlain).
+void ntPerform(size_t i) {
+  Thread &t = *self;
+  auto hits = [](const Thread::NtStore &x, uintptr_t a, uint64_t n) { return x.a < a + n && a < x.a + x.bytes.size(); };
+  for (size_t j = 0; j < i; ++j)
+    if (hits(t.nt[j], t.nt[i].a, t.nt[i].bytes.size())) { ntPerform(j); return ntPerform(i - 1); }
+  Thread::NtStore x = std::move(t.nt[i]);
+  t.nt.erase(t.nt.begin() + i);
+  int racy = t.racy;
+  t.racy = x.racy;
+  if (x.racy) racyWrite(x.a, x.bytes.size(), x.bytes.data(), x.src);
+  else plainWrite(x.a, x.bytes.size(), x.bytes.data(), x.src);
+  t.racy = racy;
+}
+
+void ntDrain() {
+  while (!self->nt.empty()) ntPerform(choose(self->nt.size(), ChNt));
+}
+
+// Before the thread accesses [a, a+n) (n = 0: no bytes): its stores to those
+// bytes land, and any others may.
+void ntBefore(uintptr_t a, uint64_t n, uintptr_t a2 = 0, uint64_t n2 = 0) {
+  Thread &t = *self;
+  for (size_t i = 0; i < t.nt.size();) {
+    const auto &x = t.nt[i];
+    uintptr_t e = x.a + x.bytes.size();
+    if ((x.a < a + n && a < e) || (x.a < a2 + n2 && a2 < e)) ntPerform(i);
+    else ++i;
+  }
+  for (uint32_t k; !t.nt.empty() && (k = choose(t.nt.size() + 1, ChNt));) ntPerform(k - 1);
+}
 
 void plainRead(uintptr_t a, uint64_t n, void *out, const char *src) {
   hbPre(src);
@@ -2187,6 +2235,7 @@ void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src) {
 // ---------------------------------------------------------------- threads
 
 void threadExit() {
+  ntDrain();
   Thread *t = self;
   t->st = Finished;
   t->endEv = logEv(EvEnd, Relaxed, nullptr, 0, 0, 0, nullptr);
@@ -2298,6 +2347,7 @@ void onSignal(int sig) {
   g_active = true;
   logEv(EvStart, Relaxed, nullptr, 0, 0, 0, nullptr);
   t.fn();
+  ntDrain();
   bool allDone;
   while (true) {
     allDone = true;
@@ -2364,6 +2414,7 @@ bool parseArgs(int argc, char **argv) {
       O.cxx = it->second != std::string("rc11");
       O.mca = it->second == std::string("mca");
       O.rmwPairs = O.model == "x86" ? RmwPairsNone : O.model == "riscv" ? RmwPairsCas : RmwPairsAll;
+      O.ntPlain = O.model != it->second && O.model != "x86"; // the non-x86 hardware
     }
     else if (a == "--bound") O.bound = atoi(next());
     else if (a == "--random") O.randomRuns = parseNum(next());
@@ -2728,7 +2779,8 @@ void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
   int bits = order >> 8;
   order &= 0xff;
   if (!active()) { memcpy(out, p, n); return; }
-  sched();
+  ntBefore((uintptr_t)p, n);
+  sched(false);
   analysedRead(bits, src);
   hbPre(src);
   if (mixedLoad((uintptr_t)p, n, order, out, src)) return hbPost(src);
@@ -2763,7 +2815,8 @@ void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
 
 void __adbg_store(void *p, uint64_t n, int order, void *in, const char *src) {
   if (!active()) { memcpy(p, in, n); return; }
-  sched();
+  if (order != SeqCst) ntBefore((uintptr_t)p, n); // x86: seq_cst stores are XCHG
+  sched(order == SeqCst);
   hbPre(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
   access((uintptr_t)p, n, true, true, src);
@@ -2922,7 +2975,8 @@ void __adbg_name(void *p, uint64_t n, const char *name) { nameObject((uintptr_t)
 
 void __adbg_fence(int order, const char *src) {
   if (!active()) { __atomic_thread_fence(__ATOMIC_SEQ_CST); return; }
-  sched();
+  if (order != SeqCst) ntBefore(0, 0);
+  sched(order == SeqCst);
   hbPre(src);
   Thread &t = *self;
   int ev = logEv(EvFence, order, nullptr, 0, 0, 0, src);
@@ -2943,18 +2997,33 @@ void __adbg_fence(int order, const char *src) {
 
 void __adbg_read(void *p, uint64_t n, void *out, const char *src) {
   if (!active()) { memcpy(out, p, n); return; }
+  ntBefore((uintptr_t)p, n);
   if (self->racy) racyRead((uintptr_t)p, n, (uint8_t *)out, src);
   else plainRead((uintptr_t)p, n, out, src);
 }
 
 void __adbg_write(void *p, uint64_t n, void *in, const char *src) {
   if (!active()) { memcpy(p, in, n); return; }
+  ntBefore((uintptr_t)p, n);
   if (self->racy) racyWrite((uintptr_t)p, n, (const uint8_t *)in, src);
   else plainWrite((uintptr_t)p, n, in, src);
 }
 
+// A non-temporal store (MOVNT*): see ntPerform.
+void __adbg_write_nt(void *p, uint64_t n, void *in, const char *src) {
+  if (!active() || O.ntPlain) return __adbg_write(p, n, in, src);
+  self->nt.push_back({(uintptr_t)p, std::vector<uint8_t>((uint8_t *)in, (uint8_t *)in + n), src, self->racy > 0});
+}
+
+// SFENCE: the thread's non-temporal stores land.
+void __adbg_sfence(const char *) {
+  if (!active()) { __builtin_ia32_sfence(); return; }
+  ntDrain();
+}
+
 void __adbg_memcpy(void *dst, void *srcp, uint64_t n, int shared, const char *src) {
   if (!active() || n == 0) { memmove(dst, srcp, n); return; }
+  ntBefore((uintptr_t)srcp, n, (uintptr_t)dst, n);
   std::vector<uint8_t> buf(n);
   if (!(shared & 2)) memcpy(buf.data(), srcp, n);
   else if (self->racy) racyRead((uintptr_t)srcp, n, buf.data(), src);
@@ -2966,6 +3035,7 @@ void __adbg_memcpy(void *dst, void *srcp, uint64_t n, int shared, const char *sr
 
 void __adbg_memset(void *dst, int v, uint64_t n, const char *src) {
   if (!active() || n == 0) { memset(dst, v, n); return; }
+  ntBefore((uintptr_t)dst, n);
   std::vector<uint8_t> buf(n, (uint8_t)v);
   if (self->racy) racyWrite((uintptr_t)dst, n, buf.data(), src);
   else plainWrite((uintptr_t)dst, n, buf.data(), src);
@@ -2974,6 +3044,7 @@ void __adbg_memset(void *dst, int v, uint64_t n, const char *src) {
 // A plain read or write of a range, without the data (e.g. by strlen).
 void __adbg_access(void *p, uint64_t n, int write, const char *src) {
   if (!active() || !n || self->racy) return;
+  ntBefore((uintptr_t)p, n);
   hbPre(src);
   access((uintptr_t)p, n, write, false, src);
   hbPost(src);

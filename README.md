@@ -328,6 +328,16 @@ or RISC-V as compiled.
     of two writes (IRIW) when they load with acquire. x86, AArch64 and
     RISC-V show each write to all other threads at once; POWER and 32-bit
     Arm do not, and `--model c++` covers them.
+  - **Non-temporal stores** (`__builtin_nontemporal_store`, `_mm_stream_*`):
+    x86 orders a `MOVNT*` store only by `SFENCE`, `MFENCE` and locked
+    instructions. A thread's non-temporal store is performed at any later
+    point up to its next RMW, seq_cst store or fence, `_mm_sfence`,
+    synchronisation call or end, and before its next access to the same
+    bytes; a release store or fence does not publish it. `rc11`, `c++`,
+    `mca` and `x86` use these rules, as C++ gives the builtins no meaning
+    of its own (Rust's is stricter: only `_mm_sfence` orders them). The
+    other hardware models treat them as plain stores, which is how those
+    architectures order them. Non-temporal loads are plain loads.
   - **Blocking:** pthread mutexes (also recursive and timed), rwlocks,
     spinlocks, `pthread_once`, function-local statics, condition variables,
     `sem_t`, and futex calls (`std::atomic::wait/notify`, `std::latch`,
