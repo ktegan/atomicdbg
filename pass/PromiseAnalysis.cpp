@@ -735,7 +735,10 @@ struct Analysis {
     for (bool grew = true; grew;) {
       grew = false;
       for (const Function &F : M)
-        for (const Instruction &I : instructions(F)) grew |= Summary[&F].add(run(I));
+        for (const Instruction &I : instructions(F)) {
+          Effects e = run(I); // before Summary[&F]: run may grow Summary
+          grew |= Summary[&F].add(e);
+        }
     }
   }
 
