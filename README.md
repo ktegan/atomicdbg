@@ -452,8 +452,24 @@ or RISC-V as compiled.
   which assumes locals live in memory as they do at `-O0`; at higher `--opt`
   levels a loop that keeps its state in registers can be taken for a pure
   spinner.
-- **Racy scopes:** a racy write that covers only part of a unit is placed
-  last in modification order, after all other writes to the unit.
+- **Racy scopes:**
+  - a racy write that covers only part of a unit is placed last in
+    modification order, after all other writes to the unit.
+  - units are `--granule` bytes, default 8, because aligned scalar moves of
+    up to 8 bytes are single-copy atomic on x86, AArch64 and RISC-V. A
+    `memcpy` or `memset` may instead run as a string instruction (glibc
+    uses `REP MOVSB` for larger copies), whose bytes may be stored in any
+    order. Code that relies on a racy copy being whole per word needs
+    `--granule 1`.
+  - racy accesses are coherent. x86 lets a string store to a byte be
+    repeated after another processor's store to it, so a racy `memset` or
+    `memcpy` whose target another thread writes at the same time can end
+    with a value no single store order gives.
+- **Progress:** every write is assumed to reach the other threads
+  eventually, and every thread that can run to run eventually (see
+  Spinning). AMD's manual, read literally, lets a store be delayed for any
+  length of time; Rattle's x86 model makes the same assumption as
+  atomicdbg.
 - **Large atomics:** atomics of more than 8 bytes support load, store,
   exchange and compare-exchange, as libatomic does; up to 256 bytes.
 - **Uninstrumented code:** object files and libraries linked into a test are
