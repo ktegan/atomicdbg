@@ -2545,8 +2545,18 @@ void runOne(const Test &t, int outFd) {
   char c;
   if (int pfd = doneFd[0] < 0 ? -1 : (int)syscall(SYS_pidfd_open, pid, 0); pfd >= 0) {
     pollfd p[2] = {{doneFd[0], POLLIN, 0}, {pfd, POLLIN, 0}};
-    while (poll(p, 2, -1) < 0 && errno == EINTR) {}
+    // The child's alarm normally ends it; this catches a child stuck where
+    // the alarm cannot (its handler is not async-signal-safe).
+    int ms = O.timeoutSec > 0 ? (O.timeoutSec + 10) * 1000 : -1, n;
+    while ((n = poll(p, 2, ms)) < 0 && errno == EINTR) {}
     close(pfd);
+    if (n == 0) {
+      kill(pid, SIGKILL);
+      waitpid(pid, nullptr, 0);
+      S->status = StHang;
+      snprintf(S->msg, sizeof S->msg, "execution did not finish within the timeout and was killed");
+      return;
+    }
     if (read(doneFd[0], &c, 1) == 1) { exiting[nexiting++] = pid; return; }
   }
   int ws = 0;

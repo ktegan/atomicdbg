@@ -95,6 +95,12 @@ def uninstrumented_warning():
         shutil.rmtree(tmp)
 
 
+def stuck_child_killed():
+    # the child blocks SIGALRM, so the parent must end it
+    rc, out = adbg("check", FIX / "timeout" / "stuck.cpp", "--timeout", "1", "--quiet")
+    return rc == 1 and "(hang" in out, out
+
+
 def opt_flag():
     rc, out = adbg("check", ROOT / "tests" / "litmus" / "mp.cpp", "--test", "mp_release_acquire", "--opt", "-O1", "--quiet")
     return rc == 0 and "PASS" in out, out
@@ -219,4 +225,4 @@ CASES = [hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, wea
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_keep_before_unknown_code,
-         analysis_containers_and_exit, heap_identity]
+         analysis_containers_and_exit, heap_identity, stuck_child_killed]
