@@ -460,7 +460,12 @@ or RISC-V as compiled.
     `memcpy` or `memset` may instead run as a string instruction (glibc
     uses `REP MOVSB` for larger copies), whose bytes may be stored in any
     order. Code that relies on a racy copy being whole per word needs
-    `--granule 1`.
+    `--granule 1`. Smaller units multiply the executions: for
+    `examples/seqlock_test.cpp` the search is exhaustive at `--granule 4`
+    (3420 executions) and reaches `--max-execs 100000` at 2 and 1. At
+    `--granule 1` those 100,000 depth-first executions miss the unfenced
+    version's bug, which `--random 100000 --seed 1` finds at execution
+    223: prefer `--random` when the search cannot finish.
   - x86 lets a string store to a byte be repeated after another
     processor's store to it. So a racy `memset` or `memcpy` may store a
     unit again, after another thread's write to it, until the thread's
