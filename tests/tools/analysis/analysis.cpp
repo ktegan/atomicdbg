@@ -2,6 +2,7 @@
 #include <atomicdbg.h>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <pthread.h>
 #include <thread>
 #include <vector>
@@ -124,6 +125,36 @@ ADBG_TEST(thread_local_dtor) {
   r.join();
   w.join();
   ADBG_ASSERT(gy.load(RLX) != 0, "the destructor ran before the join");
+}
+
+// A caught exception's destructor, run by __cxa_end_catch, writes gy = a + 1.
+struct WriteWhenCaught {
+  int v;
+  ~WriteWhenCaught() { gy.store(v, RLX); }
+};
+ADBG_TEST(exception_dtor) {
+  gx.store(0, RLX);
+  gy.store(0, RLX);
+  thread r([] {
+    int a = gx.load(RLX);
+    try { throw WriteWhenCaught{a + 1}; } catch (WriteWhenCaught &) {}
+    ADBG_OBSERVE("a", a);
+  });
+  thread w([] { int b = gy.load(RLX); gx.store(1, RLX); ADBG_OBSERVE("b", b); });
+  r.join();
+  w.join();
+}
+
+// A pointer from the C library (strstr(s, "") is s) writes gy = a + 1.
+static atomic<int> *fromLibc;
+ADBG_TEST(external_pointer) {
+  gx.store(0, RLX);
+  gy.store(0, RLX);
+  fromLibc = reinterpret_cast<atomic<int> *>(strstr(reinterpret_cast<char *>(&gy), ""));
+  thread r([] { int a = gx.load(RLX); fromLibc->store(a + 1, RLX); ADBG_OBSERVE("a", a); });
+  thread w([] { int b = gy.load(RLX); gx.store(1, RLX); ADBG_OBSERVE("b", b); });
+  r.join();
+  w.join();
 }
 
 // Pointer arithmetic in std::vector's loops; the global's destructor runs at

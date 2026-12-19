@@ -26,16 +26,22 @@
 
 #include "PromiseAnalysis.h"
 #include "llvm/Analysis/CaptureTracking.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/Transforms/Utils/BuildLibCalls.h"
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <memory>
+#include <optional>
 #include <unordered_map>
 #include <set>
 
@@ -83,29 +89,60 @@ bool named(StringRef N, std::initializer_list<const char *> L) {
   return false;
 }
 
-// External functions with no effect on the test's memory that matters here.
+// External functions are unknown code unless modelled: by name here and in
+// the analysis below, or by LLVM's model of the C library (libEffects).
+
+// No effect on the test's memory. (Destructors that __cxa_end_catch may run:
+// throwDtors; __cxa_thread_atexit's: atExit. __cxa_atexit's run at process
+// exit, after the tests.)
 bool noEffect(StringRef N) {
   return N.starts_with("__adbg_") || (N.starts_with("_ZSt") && N.contains("__throw_")) || N.starts_with("_ZdlPv") ||
-         N.starts_with("_ZdaPv") || N.starts_with("__cxa_") ||
-         named(N, {"free", "printf", "puts", "putchar", "fprintf", "fputs", "fflush", "abort", "exit", "_exit",
-                   "__assert_fail", "__gxx_personality_v0", "_ZSt9terminatev", "_ZSt21__glibcxx_assert_failPKciS0_S0_",
-                   "_ZNSt6thread6_StateD2Ev", "_ZNSt6thread4joinEv",
-                   "_ZNSt6thread6detachEv", "pthread_self", "pthread_equal", "sched_yield", "usleep",
-                   "nanosleep", "sleep"});
+         N.starts_with("_ZdaPv") ||
+         named(N, {"free", "putchar", "abort", "_exit", "__assert_fail", "_ZSt9terminatev",
+                   "_ZSt21__glibcxx_assert_failPKciS0_S0_", "_ZNSt6thread6_StateD2Ev", "_ZNSt6thread4joinEv",
+                   "_ZNSt6thread6detachEv", "pthread_self", "pthread_equal", "sched_yield", "usleep", "sleep", "rand",
+                   "__cxa_throw", "__cxa_rethrow", "__cxa_begin_catch", "__cxa_end_catch", "__cxa_free_exception",
+                   "__cxa_get_exception_ptr", "__cxa_current_exception_type", "__cxa_pure_virtual",
+                   "__cxa_deleted_virtual", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length",
+                   "__cxa_call_terminate", "__cxa_atexit", "__cxa_thread_atexit"});
 }
 bool allocates(StringRef N) {
   return N.starts_with("_Znwm") || N.starts_with("_Znam") ||
          named(N, {"malloc", "calloc", "aligned_alloc", "__cxa_allocate_exception"});
 }
-// Read their pointer arguments.
-bool readsArgs(StringRef N) {
-  return named(N, {"strlen", "strnlen", "strcmp", "strncmp", "memcmp", "bcmp", "memchr", "strchr", "nanosleep",
-                   "pthread_join", "printf", "puts", "fprintf", "fputs"});
+// The format's position for printf and fprintf; -1 for puts and fputs.
+int printsFormat(StringRef N) {
+  return N == "printf" ? 0 : N == "fprintf" ? 1 : N == "puts" || N == "fputs" ? -1 : -2;
 }
-// Read and write the object their first argument points to (locks).
+// Only read what their pointer arguments point to: puts, fputs, and printf
+// and fprintf with a constant format without %n.
+bool readsArgs(const CallBase &CB, StringRef N) {
+  int f = printsFormat(N);
+  if (f == -1) return true;
+  if (f < 0 || (unsigned)f >= CB.arg_size()) return false;
+  StringRef S;
+  if (!getConstantStringInfo(CB.getArgOperand(f), S)) return false;
+  for (size_t i = S.find('%'); i != StringRef::npos; i = S.find('%', i + 1)) {
+    i = S.find_first_of("diouxXeEfFgGaAcspnm%", i + 1); // the conversion
+    if (i == StringRef::npos || S[i] == 'n') return false;
+  }
+  return true;
+}
+// libatomic's generic calls for atomics that are not lock-free, as the
+// copies (destination, source argument) they make; arg 0 is the size.
+std::vector<std::pair<unsigned, unsigned>> atomicCopies(StringRef N) {
+  if (N == "__atomic_load") return {{2, 1}};
+  if (N == "__atomic_store") return {{1, 2}};
+  if (N == "__atomic_exchange") return {{3, 1}, {1, 2}};
+  if (N == "__atomic_compare_exchange") return {{2, 1}, {1, 3}};
+  return {};
+}
+// Read and write what their pointer arguments point to (locks; nanosleep's
+// remaining time).
 bool locks(StringRef N) {
   return N.starts_with("pthread_mutex_") || N.starts_with("pthread_cond_") || N.starts_with("pthread_rwlock_") ||
-         N.starts_with("pthread_spin_") || N.starts_with("sem_") || N.starts_with("__cxa_guard_");
+         N.starts_with("pthread_spin_") || N.starts_with("sem_") || N.starts_with("__cxa_guard_") ||
+         N == "nanosleep";
 }
 
 struct Analysis {
@@ -124,9 +161,16 @@ struct Analysis {
   bool changed = false;
   int excObj; // all exception objects
   Pts ThreadRets; // what pthread entries return or pass to pthread_exit
+  Pts ThrowDtors; // destructors of thrown objects, which __cxa_end_catch may run
+  TargetLibraryInfoImpl TLII;
+  std::unique_ptr<Module> LibM; // declarations for LLVM's library model
+  DenseMap<const Function *, std::optional<MemoryEffects>> LibME;
 
   Analysis(Module &M, std::function<std::string(const Instruction *)> where)
-      : M(M), DL(M.getDataLayout()), where(where) {
+      : M(M), DL(M.getDataLayout()), where(where), TLII(M.getTargetTriple()),
+        LibM(std::make_unique<Module>("adbg-libfuncs", M.getContext())) {
+    LibM->setTargetTriple(M.getTargetTriple());
+    LibM->setDataLayout(M.getDataLayout());
     if (const char *s = getenv("ADBG_ANALYSIS_MUTANT")) mutant = atoi(s);
     excObj = newObj(Object::Heap, nullptr);
   }
@@ -314,7 +358,7 @@ struct Analysis {
           auto *E = cast<Function>(Objs[c.obj].v);
           r.push_back({E});
           if (E->arg_size()) add(E->getArg(0), pts(CB.getArgOperand(3)));
-          insert(ThreadRets, Ret.lookup(E));
+          changed |= insert(ThreadRets, Ret.lookup(E));
         }
     } else if (F->getName().starts_with("_ZNSt6thread15_M_start_thread")) {
       // std::thread runs the virtual _M_run of the state its unique_ptr
@@ -353,6 +397,48 @@ struct Analysis {
         if (Objs[c.obj].kind == Object::Func) r.push_back(cast<Function>(Objs[c.obj].v));
     return r;
   }
+  // LLVM's model of the C library: the attributes -O1 gives the declaration,
+  // unless the caller turned the builtin off. errno (thread-local) and memory
+  // the module cannot reach are not the test's.
+  std::optional<MemoryEffects> libEffects(const CallBase &CB, const Function *F) {
+    const Function *C = CB.getFunction();
+    if (C->hasFnAttribute("no-builtins") || C->hasFnAttribute(("no-builtin-" + F->getName()).str())) return {};
+    auto [it, fresh] = LibME.try_emplace(F);
+    if (fresh) {
+      Function *G = Function::Create(F->getFunctionType(), GlobalValue::ExternalLinkage, F->getName(), *LibM);
+      TargetLibraryInfo TLI(TLII);
+      LibFunc LF;
+      if (TLI.getLibFunc(*G, LF) && inferNonMandatoryLibFuncAttrs(*G, TLI)) it->second = argsOnly(G->getMemoryEffects());
+    }
+    return it->second;
+  }
+  // Effects that are none, or on what the arguments point to, once errno
+  // and memory the module cannot reach are set aside.
+  static std::optional<MemoryEffects> argsOnly(MemoryEffects ME) {
+    ME = ME.getWithoutLoc(IRMemLocation::ErrnoMem).getWithoutLoc(IRMemLocation::InaccessibleMem);
+    if (ME.doesNotAccessMemory() || ME.onlyAccessesArgPointees()) return ME;
+    return {};
+  }
+  static std::optional<MemoryEffects> intrinsicEffects(const Function *F) {
+    switch (F->getIntrinsicID()) {
+    case Intrinsic::lifetime_start:
+    case Intrinsic::lifetime_end:
+    case Intrinsic::stacksave:
+    case Intrinsic::stackrestore:
+    case Intrinsic::prefetch:
+      return MemoryEffects::none();
+    default:
+      // Hints and fences (fences are instrumented as such) touch no memory.
+      if (named(F->getName(), {"llvm.x86.sse2.pause", "llvm.x86.sse2.mfence"})) return MemoryEffects::none();
+      return argsOnly(F->getMemoryEffects());
+    }
+  }
+  std::vector<const Function *> throwDtors() {
+    std::vector<const Function *> r;
+    for (Cell c : ThrowDtors)
+      if (Objs[c.obj].kind == Object::Func) r.push_back(cast<Function>(Objs[c.obj].v));
+    return r;
+  }
   static bool isSpawn(const Function *F) {
     return F && (F->getName() == "pthread_create" || F->getName().starts_with("_ZNSt6thread15_M_start_thread"));
   }
@@ -382,10 +468,11 @@ struct Analysis {
     default:
       break;
     }
-    if (CB.getType()->isPointerTy())
-      return unknownCall(CB, "intrinsic " + F->getName().str());
-    // Intrinsics without pointer results (lifetime, dbg, memset, assume...)
-    // create no pointers.
+    // Others create pointers only by returning them or writing memory
+    // (memset writes bytes).
+    auto ME = intrinsicEffects(F);
+    if (CB.getType()->isPointerTy() || !ME || (isModSet(ME->getModRef()) && !isa<MemSetInst>(CB)))
+      unknownCall(CB, "intrinsic " + F->getName().str());
   }
 
   void call(const CallBase &CB) {
@@ -419,13 +506,20 @@ struct Analysis {
       } else if (N == "__cxa_begin_catch" || N == "memchr" || N == "strchr")
         add(&CB, shift(pts(CB.getArgOperand(0)), Any));
       else if (N == "pthread_create" || N.starts_with("_ZNSt6thread15_M_start_thread")) spawned(CB);
-      else if (N == "pthread_exit") insert(ThreadRets, pts(CB.getArgOperand(0)));
+      else if (N == "pthread_exit") changed |= insert(ThreadRets, pts(CB.getArgOperand(0)));
       else if (N == "pthread_join" && CB.arg_size() == 2)
         for (Cell c : pts(CB.getArgOperand(1))) store(c, 8, ThreadRets);
-      else if (N == "__cxa_thread_atexit")
+      else if (N == "__cxa_thread_atexit") {
         for (const Function *D : atExit(CB))
           if (D->arg_size()) add(D->getArg(0), pts(CB.getArgOperand(1)));
-      else if (N == "pthread_join" || N == "__adbg_register_test" || noEffect(N) || readsArgs(N) || locks(N)) {
+      } else if (auto C = atomicCopies(N); !C.empty() && CB.arg_size() > 3) {
+        for (auto [d, s] : C) copy(CB.getArgOperand(d), CB.getArgOperand(s), CB.getArgOperand(0));
+      } else if (N == "__cxa_throw" && CB.arg_size() == 3) changed |= insert(ThrowDtors, pts(CB.getArgOperand(2)));
+      else if (N == "__cxa_end_catch") {
+        for (const Function *D : throwDtors())
+          if (D->arg_size()) add(D->getArg(0), {{excObj, Any}});
+      } else if (auto ME = libEffects(CB, F); (ME && ME->onlyReadsMemory()) || N == "__adbg_register_test" ||
+               noEffect(N) || readsArgs(CB, N) || locks(N)) {
         if (CB.getType()->isPointerTy()) unknownCall(CB, "call to " + demangle(N.str()));
       } else if (std::any_of(CB.arg_begin(), CB.arg_end(), [](const Use &U) { return U->getType()->isPointerTy(); }) ||
                  CB.getType()->isPointerTy())
@@ -573,27 +667,35 @@ struct Analysis {
     } else if (auto *R = dyn_cast<AtomicRMWInst>(&I)) rd(R->getPointerOperand()), wr(R->getPointerOperand());
     else if (auto *X = dyn_cast<AtomicCmpXchgInst>(&I)) rd(X->getPointerOperand()), wr(X->getPointerOperand());
     else if (auto *CB = dyn_cast<CallBase>(&I)) {
+      auto args = [&](MemoryEffects ME) {
+        for (const Use &A : CB->args())
+          if (A->getType()->isPointerTy()) {
+            if (isRefSet(ME.getModRef(IRMemLocation::ArgMem))) rd(A.get());
+            if (isModSet(ME.getModRef(IRMemLocation::ArgMem))) wr(A.get());
+          }
+      };
       int unknownTarget = -1;
       for (const Function *F : targets(*CB, &unknownTarget)) {
         if (!F->isDeclaration()) continue;
         StringRef N = F->getName();
         if (auto *MT = dyn_cast<MemTransferInst>(&I)) rd(MT->getRawSource()), wr(MT->getRawDest());
         else if (auto *MS = dyn_cast<MemSetInst>(&I)) wr(MS->getRawDest());
-        else if (F->isIntrinsic()) continue;
-        else if (isSpawn(F)) {
+        else if (F->isIntrinsic()) {
+          if (auto ME = intrinsicEffects(F)) args(*ME);
+          else unk(unknown("intrinsic " + F->getName().str() + " at " + where(&I)));
+        } else if (isSpawn(F)) {
           e.spawn = true;
           wr(CB->getArgOperand(0));
-        } else if (locks(N)) {
+        } else if (locks(N) || !atomicCopies(N).empty()) {
           for (const Use &A : CB->args())
             if (A->getType()->isPointerTy()) rd(A.get()), wr(A.get());
         } else if (N == "pthread_join" && CB->arg_size() == 2) {
           wr(CB->getArgOperand(1));
-        } else if (readsArgs(N) || N == "realloc") {
+        } else if (readsArgs(*CB, N) || N == "realloc") {
           for (const Use &A : CB->args())
             if (A->getType()->isPointerTy()) rd(A.get());
-        } else if (!noEffect(N) && !allocates(N) && N != "__adbg_register_test" &&
-                   (CB->getType()->isPointerTy() ||
-                    std::any_of(CB->arg_begin(), CB->arg_end(), [](const Use &U) { return U->getType()->isPointerTy(); })))
+        } else if (auto ME = libEffects(*CB, F)) args(*ME);
+        else if (!noEffect(N) && !allocates(N) && N != "__adbg_register_test")
           unk(unknown("call to " + demangle(N.str()) + " at " + where(&I)));
       }
       if (unknownTarget >= 0) unk(unknownTarget);
@@ -610,9 +712,12 @@ struct Analysis {
       if (!isa<InlineAsm>(CB->getCalledOperand()))
         for (const Function *F : targets(*CB))
           if (!F->isDeclaration()) r.push_back(F);
-          else
-            for (const Function *D : atExit(*CB))
+          else {
+            std::vector<const Function *> later = atExit(*CB);
+            if (F->getName() == "__cxa_end_catch") later = throwDtors();
+            for (const Function *D : later)
               if (!D->isDeclaration()) r.push_back(D);
+          }
     return r;
   }
 
