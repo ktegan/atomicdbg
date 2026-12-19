@@ -11,6 +11,7 @@ answers a different question:
 | `check.py` | is every explored execution consistent? | `axioms.py`, written from [intro.races] and [atomics.order] |
 | `cases.py` | do verdicts on programs with loops agree? | GenMC (RC11, loops unbounded) |
 | `hw_run.py` | does this machine show any outcome atomicdbg forbids? | litmus7, compiled by gcc -O2 and run natively |
+| `nt_stress.cpp` | does a seqlock that streams its payload with non-temporal stores tear here, and does SFENCE stop it? | the program, compiled by clang -O2 and run natively |
 | `conditions.py` | per test, do atomicdbg and herd7 agree on the `exists` clause? | the reports of the runs above |
 
 ## Setup
