@@ -2234,7 +2234,28 @@ void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src) {
 
 // ---------------------------------------------------------------- threads
 
+// pthread_key_create's destructors, by key (pthread_key_create below).
+std::atomic<void (*)(void *)> keyDtors[PTHREAD_KEYS_MAX];
+
+// Runs the thread's pthread key destructors as glibc would after it, so that
+// they run while the thread is still scheduled.
+void runKeyDtors() {
+  for (int round = 0; round < PTHREAD_DESTRUCTOR_ITERATIONS; ++round) {
+    bool ran = false;
+    for (unsigned k = 0; k < PTHREAD_KEYS_MAX; ++k) {
+      auto d = keyDtors[k].load(std::memory_order_acquire);
+      void *v = d ? pthread_getspecific(k) : nullptr;
+      if (!v) continue;
+      pthread_setspecific(k, nullptr);
+      d(v);
+      ran = true;
+    }
+    if (!ran) return;
+  }
+}
+
 void threadExit() {
+  runKeyDtors();
   ntDrain();
   Thread *t = self;
   t->st = Finished;
@@ -3096,6 +3117,23 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
   int r = real_create(&n->handle, attr, trampoline, n);
   *th = n->handle;
   return r;
+}
+
+int pthread_key_create(pthread_key_t *key, void (*dtor)(void *)) {
+  using fn = int (*)(pthread_key_t *, void (*)(void *));
+  static fn real; // not a guarded static: __cxa_guard_acquire is interposed
+  if (!real) real = (fn)sym("pthread_key_create");
+  int r = real(key, dtor);
+  if (r == 0 && *key < PTHREAD_KEYS_MAX) keyDtors[*key].store(dtor, std::memory_order_release);
+  return r;
+}
+
+int pthread_key_delete(pthread_key_t key) {
+  using fn = int (*)(pthread_key_t);
+  static fn real;
+  if (!real) real = (fn)sym("pthread_key_delete");
+  if (key < PTHREAD_KEYS_MAX) keyDtors[key].store(nullptr, std::memory_order_release);
+  return real(key);
 }
 
 int pthread_join(pthread_t th, void **ret) {
