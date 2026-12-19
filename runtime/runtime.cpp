@@ -152,6 +152,11 @@ struct Thread {
   // Non-temporal stores not yet performed, oldest first (ntPerform).
   struct NtStore { uintptr_t a; std::vector<uint8_t> bytes; const char *src; bool racy; };
   std::vector<NtStore> nt;
+  // Units written by the thread's current or just-ended string operation
+  // (strRepeat); strOpen while it runs.
+  struct StrUnit { Loc *L; uintptr_t b, e; uint8_t bytes[8]; const char *src; int w; };
+  std::vector<StrUnit> str;
+  bool strOpen = false;
   void *(*fn)(void *) = nullptr;
   void *arg = nullptr;
   int spawnEv = -1, endEv = -1;
@@ -931,12 +936,14 @@ int futexTid = -1; // this thread is in a futex wait's locked section: no other 
 std::unordered_map<uintptr_t, int> futexSeen; // per futex word: newest write a wake saw
 
 void ntDrain();
+void strRepeat();
 // A scheduling point. Unless `drain` is false, the thread's non-temporal
 // stores land first (fences, RMWs and synchronisation calls drain them).
 [[gnu::always_inline]] inline void sched(bool drain = true) {
   if (drain && self && !self->nt.empty()) ntDrain();
   if (self) self->frame = (char *)__builtin_frame_address(0) + 2 * sizeof(void *);
   if (!self || self->id != futexTid) pickNext(true);
+  if (self && !self->str.empty()) strRepeat();
   if (self) opStart();
 }
 
@@ -2142,25 +2149,62 @@ void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
   }
 }
 
-void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src) {
+// Writes bytes [b, e) of racy unit L; returns the write. `last`: the write
+// goes last in modification order.
+int racyStore(Loc &L, uintptr_t b, uintptr_t e, const uint8_t *in, const char *src, bool last) {
+  access(b, e - b, true, true, src);
+  // The other bytes of a partly written unit keep their newest values,
+  // so the write goes last in modification order.
+  last |= b != L.addr || e != L.addr + L.size;
+  uint64_t v = W[L.mo.back()].val;
+  for (uintptr_t x = b; x < e; ++x) {
+    int sh = 8 * (x - L.addr);
+    v = (v & ~(0xffull << sh)) | ((uint64_t)in[x - b] << sh);
+  }
+  int ev = logEv(EvStore, Relaxed, &L, L.addr, L.size, v, src);
+  S->events[ev].racy = 1;
+  return insertWrite(L, v, Relaxed, ev, -1, last);
+}
+
+// `string`: a memcpy or memset, which may run as a fast-string instruction
+// (strRepeat).
+void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src, bool string = false) {
+  string &= !O.ntPlain;
+  Thread &t = *self;
   for (uintptr_t b = a; b < a + n;) {
+    t.strOpen = string && b != a; // the first point ends an earlier operation's window
     sched(false);
     Loc &L = racyUnit(b, src);
     uintptr_t e = std::min<uint64_t>(L.addr + L.size, a + n);
-    access(b, e - b, true, true, src);
-    // The other bytes of a partly written unit keep their newest values,
-    // so the write goes last in modification order.
-    bool partial = b != L.addr || e != L.addr + L.size;
-    uint64_t v = W[L.mo.back()].val;
-    for (; b < e; ++b) {
-      int sh = 8 * (b - L.addr);
-      v = (v & ~(0xffull << sh)) | ((uint64_t)in[b - a] << sh);
+    int w = racyStore(L, b, e, in + (b - a), src, false);
+    if (string) {
+      Thread::StrUnit u{&L, b, e, {}, src, w};
+      memcpy(u.bytes, in + (b - a), e - b);
+      t.str.push_back(u);
     }
-    int ev = logEv(EvStore, Relaxed, &L, L.addr, L.size, v, src);
-    S->events[ev].racy = 1;
-    insertWrite(L, v, Relaxed, ev, -1, partial);
+    b = e;
     opDone();
   }
+  t.strOpen = false;
+}
+
+// x86 may store a byte of a fast-string instruction (REP MOVS, REP STOS)
+// again after another processor's store to it, until the instruction ends
+// (Rattle's x86 hardware notes, entry 6). At each scheduling point during a
+// string operation, and at the thread's first one after it, each unit that
+// another thread wrote after this one's write may be stored again.
+void strRepeat() {
+  Thread &t = *self;
+  for (auto &u : t.str) {
+    Loc &L = *u.L;
+    bool later = false;
+    for (int i = (int)L.mo.size() - 1; i >= 0 && L.mo[i] != u.w; --i) later |= W[L.mo[i]].tid != t.id;
+    if (!later || !choose(2, ChStr)) continue;
+    opStart();
+    u.w = racyStore(L, u.b, u.e, u.bytes, u.src, true);
+    opDone();
+  }
+  if (!t.strOpen) t.str.clear();
 }
 
 bool active() { return g_active && self; }
@@ -2255,6 +2299,7 @@ void runKeyDtors() {
 }
 
 void threadExit() {
+  if (!self->str.empty()) sched(false); // a string operation's last units may repeat
   runKeyDtors();
   ntDrain();
   Thread *t = self;
@@ -3060,7 +3105,7 @@ void __adbg_memcpy(void *dst, void *srcp, uint64_t n, int shared, const char *sr
   else if (self->racy) racyRead((uintptr_t)srcp, n, buf.data(), src);
   else plainRead((uintptr_t)srcp, n, buf.data(), src);
   if (!(shared & 1)) memcpy(dst, buf.data(), n);
-  else if (self->racy) racyWrite((uintptr_t)dst, n, buf.data(), src);
+  else if (self->racy) racyWrite((uintptr_t)dst, n, buf.data(), src, true);
   else plainWrite((uintptr_t)dst, n, buf.data(), src);
 }
 
@@ -3068,7 +3113,7 @@ void __adbg_memset(void *dst, int v, uint64_t n, const char *src) {
   if (!active() || n == 0) { memset(dst, v, n); return; }
   ntBefore((uintptr_t)dst, n);
   std::vector<uint8_t> buf(n, (uint8_t)v);
-  if (self->racy) racyWrite((uintptr_t)dst, n, buf.data(), src);
+  if (self->racy) racyWrite((uintptr_t)dst, n, buf.data(), src, true);
   else plainWrite((uintptr_t)dst, n, buf.data(), src);
 }
 
