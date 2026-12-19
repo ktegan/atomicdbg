@@ -208,6 +208,18 @@ def analysis_keep_before_unknown_code():
     return "PASS  keep_before_unknown_code" in out and "a=1; b=2;" in out.replace("b=2; a=1;", "a=1; b=2;"), out
 
 
+def analysis_library_and_integer_pointers():
+    # error categories' virtual calls, and integers converted to pointers before
+    # the stores that give them pointees, are followed (pruned at -O0 and -O2)
+    out = ""
+    for opt in ("-O0", "-O2"):
+        a, b = analysis("library_and_integer_pointers", "--opt=" + opt), analysis("integer_pointer_flow", "--opt=" + opt)
+        out += a + b
+        if ("1 reads need no later writes' values, 0 may, 0 not covered" not in a or "PASS  integer_pointer_flow" not in b
+                or "a=1; b=2;" not in b.replace("b=2; a=1;", "a=1; b=2;")): return False, out
+    return True, out
+
+
 def analysis_containers_and_exit():
     # terminates on pointer arithmetic in loops; global destructors do not crash the exit
     a, b = analysis("vector_of_pointers"), analysis("observe_order")
@@ -225,4 +237,4 @@ CASES = [hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, wea
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_keep_before_unknown_code,
-         analysis_containers_and_exit, heap_identity, stuck_child_killed]
+         analysis_containers_and_exit, analysis_library_and_integer_pointers, heap_identity, stuck_child_killed]

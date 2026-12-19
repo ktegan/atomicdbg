@@ -6,6 +6,7 @@
 #include <exception>
 #include <mutex>
 #include <pthread.h>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -227,6 +228,36 @@ ADBG_TEST(keep_before_unknown_code) {
     ADBG_OBSERVE("a", a);
   });
   thread w([] { int b = gy.load(RLX); gx.store(1, RLX); ADBG_OBSERVE("b", b); });
+  r.join();
+  w.join();
+}
+
+// gz's address held as an integer (cast back in a function before the one
+// that stores it) and an error category's virtual call: r's read writes
+// nothing w reads, so it needs no later writes' values.
+static atomic<int> gz;
+static uintptr_t heldZ;
+atomic<int> *viaInteger() { return reinterpret_cast<atomic<int> *>(heldZ); }
+ADBG_TEST(library_and_integer_pointers) {
+  gx.store(0, RLX);
+  heldZ = reinterpret_cast<uintptr_t>(&gz);
+  thread r([] {
+    int a = gx.load(RLX);
+    viaInteger()->store(a + 1, RLX);
+    ADBG_OBSERVE("a", a + generic_category().name()[0] - 'g');
+  });
+  thread w([] { gx.store(1, RLX); });
+  r.join();
+  w.join();
+}
+
+// As above, but w reads gz: a=1, b=2 must be found.
+ADBG_TEST(integer_pointer_flow) {
+  gx.store(0, RLX);
+  gz.store(0, RLX);
+  heldZ = reinterpret_cast<uintptr_t>(&gz);
+  thread r([] { int a = gx.load(RLX); viaInteger()->store(a + 1, RLX); ADBG_OBSERVE("a", a); });
+  thread w([] { int b = gz.load(RLX); gx.store(1, RLX); ADBG_OBSERVE("b", b); });
   r.join();
   w.join();
 }
