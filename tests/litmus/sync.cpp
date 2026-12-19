@@ -2,6 +2,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <pthread.h>
 #include <thread>
 #include "atomicdbg.h"
 using namespace std;
@@ -100,4 +101,21 @@ ADBG_TEST(spin_forever) {
   atomic<int> flag{0};
   thread a([&] { while (!flag.load(memory_order_acquire)) {} });
   a.join();
+}
+
+// pthread key destructors run at thread exit, before join returns, while the
+// thread is still scheduled.
+atomic<int> keyX, keyY;
+pthread_key_t key;
+
+ADBG_TEST(key_destructor) {
+  keyX.store(0, memory_order_relaxed);
+  keyY.store(0, memory_order_relaxed);
+  pthread_key_create(&key, [](void *) { keyY.store(keyY.load(memory_order_relaxed) + 1, memory_order_relaxed); });
+  thread a([] { int x = keyX.load(memory_order_relaxed); pthread_setspecific(key, &key); ADBG_OBSERVE("x", x); });
+  thread b([] { int y = keyY.load(memory_order_relaxed); keyX.store(1, memory_order_relaxed); ADBG_OBSERVE("y", y); });
+  a.join();
+  ADBG_ASSERT(keyY.load(memory_order_relaxed) == 1, "key destructor had not run when join returned");
+  b.join();
+  pthread_key_delete(key);
 }
