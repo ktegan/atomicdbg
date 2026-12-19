@@ -240,10 +240,13 @@ or RISC-V as compiled.
     order, through calls and returns) writes what another thread reads, and
     the thread starts no thread after it: no later write can then depend on
     the read. A whole-program points-to analysis decides this per read at
-    compile time; where it cannot follow the code (calls to unknown
-    external functions, integers turned into pointers, inline assembly,
-    several instrumented translation units) the read keeps promises, and
-    the PASS line counts such reads as "not covered", with the reason.
+    compile time; where it cannot follow the code (calls to external
+    functions it has no model of, integers turned into pointers, inline
+    assembly, several instrumented translation units) the read keeps
+    promises, and the PASS line counts such reads as "not covered", with
+    the reason. Its models of external functions: threads, locks,
+    allocation, the C++ exception ABI, libatomic, and the C library
+    functions whose effects LLVM describes.
     `--fail-if-not-safe` instead fails at the first such read, so a pass
     means the analysis covered every read; `--no-promise-analysis` offers
     promises everywhere. At run time each cleared read is checked: if
