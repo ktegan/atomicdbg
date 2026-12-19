@@ -80,6 +80,23 @@ PTR = {
               "pv{K} = pass{K}(PV{K}{{1, {B}, {{}}}});", "pv{K}.q"),
 }
 
+# Routes through memory that library code owns or recycles; only the
+# neighbors and weird plans use them.
+PTR_EXTRA = {
+    "shared_ptr": ("static std::shared_ptr<atomic<int> *> sh{K};", "sh{K} = std::make_shared<atomic<int> *>({B});",
+                   "(*sh{K})"),
+    "exception_ptr": ("static std::exception_ptr ep{K}; static atomic<int> *fromep{K}() {{ "
+                      "try {{ std::rethrow_exception(ep{K}); }} catch (atomic<int> *p) {{ return p; }} return nullptr; }}",
+                      "ep{K} = std::make_exception_ptr({B});", "fromep{K}()"),
+    "function_heap": ("static std::function<atomic<int> *()> fq{K};",
+                      "{{ long pad[8] = {{}}; atomic<int> *q = {B}; fq{K} = [pad, q] {{ (void)pad; return q; }}; }}",
+                      "fq{K}()"),
+    "string_bytes": ("static std::string str{K}; static atomic<int> *fromstr{K}() {{ "
+                     "atomic<int> *q; memcpy(&q, str{K}.data() + 16, sizeof q); return q; }}",
+                     "{{ atomic<int> *q = {B}; str{K}.assign(40, 'x'); memcpy(str{K}.data() + 16, &q, sizeof q); }}",
+                     "fromstr{K}()"),
+}
+
 # Control routes wrap statement S, which uses the variables in params:
 # R's (int a) or W's (int &b). Each gives (declarations, statements before
 # the target read or at the start of W, statements in place of S).
@@ -158,13 +175,34 @@ def control(kind, S, side, K):
                     f"static thread_local TD{K} td{K};", f"td{K}.on = 0;", f"td{K}.a = a; td{K}.on = 1;")
         return (f"struct TD{K} {{ int on = 0; ~TD{K}() {{ if (on) {{ int b0 = 0; int &b = b0; {S} "
                 f"ADBG_OBSERVE(\"bt\", b0); }} }} }}; static thread_local TD{K} td{K};", "", f"td{K}.on = 1;")
+    if kind == "pthread_exit":
+        bind = "int a = s.a;" if side == "w" else "int &b = s.b;"
+        return (f"struct SX{K} {{ {F} }}; static void ex{K}() {{ pthread_exit(nullptr); }} "
+                f"static void *sx{K}(void *v) {{ SX{K} &s = *static_cast<SX{K} *>(v); {bind} {S} ex{K}(); "
+                f"return nullptr; }}", "",
+                f"{{ SX{K} s{K}{{{A}}}; pthread_t t{K}; pthread_create(&t{K}, nullptr, sx{K}, &s{K}); "
+                f"pthread_join(t{K}, nullptr); }}")
+    if kind == "detached":
+        return "", "", (f"{{ atomic<int> dn{K}{{0}}; std::thread([&] {{ {S} dn{K}.store(1, memory_order_release); }})"
+                        f".detach(); while (!dn{K}.load(memory_order_acquire)) {{}} }}")
+    if kind == "tls_ctor":
+        bind = f"int a = *tp{K};" if side == "w" else f"int &b = *tp{K};"
+        return (f"static thread_local int *tp{K}; struct TC{K} {{ TC{K}() {{ {bind} {S} }} }}; "
+                f"static thread_local TC{K} tc{K};", "", f"tp{K} = &{A}; (void)&tc{K};")
+    if kind == "exc_rethrow":
+        return "", "", (f"{{ std::exception_ptr e{K}; std::thread([&] {{ try {{ throw 1; }} catch (...) "
+                        f"{{ e{K} = std::current_exception(); }} }}).join(); "
+                        f"try {{ std::rethrow_exception(e{K}); }} catch (int) {{ {S} }} }}")
     raise KeyError(kind)
 
 
 CONTROL = ["direct", "helper", "fnptr", "virtual", "member_ptr", "std_function", "std_bind", "lambda_before", "branch",
            "else_branch", "switch", "loop", "exception", "throw_callee", "raii", "recursion", "sort_callback",
            "coroutine", "spawn_std", "spawn_pthread", "mutex", "tls_dtor"]
-THREAD_ONLY = {"tls_dtor"}  # runs at thread exit: not in main
+CONTROL_EXTRA = ["pthread_exit", "detached", "tls_ctor", "exc_rethrow"]
+# Run once per thread (at its exit or first use): not in main, whose
+# thread lives through all executions.
+THREAD_ONLY = {"tls_dtor", "tls_ctor"}
 R_PLACES = ["main", "lambda", "pthread", "fn_args", "jthread", "async", "nested", "same_code", "callee", "fnptr_callee",
             "loop_back"]
 W_PLACES = ["main", "lambda", "pthread", "jthread", "async", "nested"]
@@ -208,7 +246,7 @@ class Probe:
         if f["storage"] == "stack": setup.append(f"atomic<int> ys{K}{{0}}; YS{K} = &ys{K};")
 
         def route(side):
-            d, s, e = PTR[f[side + "ptr"]]
+            d, s, e = {**PTR, **PTR_EXTRA}[f[side + "ptr"]]
             sub = lambda t: t.format(B=base, K=f"{K}{side}")
             decls.append(sub(d))
             setup.append(sub(s))
@@ -287,10 +325,13 @@ HEADER = """#include <atomicdbg.h>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
+#include <string>
 #include <thread>
 #include <vector>
 using namespace std;
@@ -317,11 +358,31 @@ def render_file(probes):
 
 # ---------------------------------------------------------------- plans
 
-def factors(side=None):
-    f = {"rplace": R_PLACES, "wplace": W_PLACES + ["same_code"], "storage": STORAGE,
-         "wctl1": CONTROL, "wctl2": CONTROL, "wptr": list(PTR), "rctl1": CONTROL, "rctl2": CONTROL, "rptr": list(PTR),
-         "top": list(TOP), "wop": list(WOP), "rop": list(ROP)}
-    return f
+def factors(extra=False):
+    C, P = CONTROL + CONTROL_EXTRA * extra, list(PTR) + list(PTR_EXTRA) * extra
+    return {"rplace": R_PLACES, "wplace": W_PLACES + ["same_code"], "storage": STORAGE,
+            "wctl1": C, "wctl2": C, "wptr": P, "rctl1": C, "rctl2": C, "rptr": P,
+            "top": list(TOP), "wop": list(WOP), "rop": list(ROP)}
+
+
+SEEDS = []  # factor dicts of probes that found bugs (--seeds FILE), for the neighbors plan
+
+
+def neighbors(seeds, seed, pairs_per_seed=60):
+    """Every probe one factor away from a seed, and a sample two factors away."""
+    rng, F, out, seen = random.Random(seed), factors(extra=True), [], set()
+    def add(f):
+        k = json.dumps(f, sort_keys=True)
+        if k not in seen and Probe(f, 0).valid(): seen.add(k); out.append(f)
+    for s0 in seeds:
+        s0 = {**{"top": "load", "wop": "store", "rop": "load"}, **s0}
+        add(s0)
+        for n, levels in F.items():
+            for v in levels: add({**s0, n: v})
+        for _ in range(pairs_per_seed):
+            n1, n2 = rng.sample(list(F), 2)
+            add({**s0, n1: rng.choice(F[n1]), n2: rng.choice(F[n2])})
+    return out
 
 
 def plan(name, seed=1):
@@ -345,6 +406,10 @@ def plan(name, seed=1):
             out.append(dict(plain, top=top, wop=wop, rop=rop, rplace=rp, wplace=wp))
     elif name == "pairs":
         out = covering(factors(), 2, seed)
+    elif name == "neighbors":
+        out = neighbors(SEEDS, seed)
+    elif name == "weird":
+        out = covering(factors(extra=True), 2, seed)
     return [f for i, f in enumerate(out) if Probe(f, i).valid()]
 
 
@@ -502,7 +567,7 @@ def run_dynamic(a):
         return i, path, res, diffs, outs
 
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
-        for i, path, res, diffs, outs in ex.map(one, range(len(fs))):
+        for i, path, res, diffs, outs in ex.map(one, [int(x) for x in a.only.split(",")] if a.only else range(len(fs))):
             stats["probes"] += 1
             if res is None or (not res and not diffs):
                 stats["errors"] += 1
@@ -535,14 +600,17 @@ def main():
     p.add_argument("outdir", nargs="?")
     p.add_argument("index", nargs="?", type=int)
     p.add_argument("--plan", default="write")
+    p.add_argument("--seeds", help="JSON list of factor dicts, for --plan neighbors")
     p.add_argument("--opt", default="-O0")
     p.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     p.add_argument("--batch", type=int, default=60)
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--only", help="comma-separated probe indices (dynamic)")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--mutant", type=int, default=0)
     p.add_argument("--timeout", type=int, default=600)
     a = p.parse_args()
+    if a.seeds: SEEDS.extend(json.loads(pathlib.Path(a.seeds).read_text()))
     if a.mode == "count":
         print(len(plan(a.plan, a.seed)))
     elif a.mode == "print":
