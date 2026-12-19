@@ -149,6 +149,29 @@ bool exceptionPtr(StringRef N) {
                    "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv",
                    "_ZSt17rethrow_exceptionNSt15__exception_ptr13exception_ptrE", "__cxa_init_primary_exception"});
 }
+// libstdc++'s error categories: static objects whose virtual functions only
+// read their arguments and return library data (strings, categories).
+bool category(StringRef N) {
+  return named(N, {"_ZNSt3_V215system_categoryEv", "_ZNSt3_V216generic_categoryEv", "_ZSt15system_categoryv",
+                   "_ZSt16generic_categoryv", "_ZSt15future_categoryv", "_ZSt17iostream_categoryv"});
+}
+// Copy constructors of std::logic_error and std::runtime_error: the vtable
+// pointer and a reference-counted string, whose count is the library's. The
+// copy's vtable is libstdc++'s (what() and the destructor: no effect here).
+bool copiesError(StringRef N) {
+  return named(N, {"_ZNSt11logic_errorC1ERKS_", "_ZNSt11logic_errorC2ERKS_", "_ZNSt13runtime_errorC1ERKS_",
+                   "_ZNSt13runtime_errorC2ERKS_"});
+}
+// Destructors of the standard exceptions whose vtables solve() exempts: they
+// release the exception's library-owned string.
+bool errorDtor(StringRef N) {
+  for (StringRef C : {"St9exception", "St9bad_alloc", "St20bad_array_new_length", "St11logic_error", "St12length_error",
+                      "St12out_of_range", "St16invalid_argument", "St12future_error", "St13runtime_error",
+                      "St11range_error", "St14overflow_error", "St12system_error"})
+    for (StringRef D : {"D0Ev", "D1Ev", "D2Ev"})
+      if (N == ("_ZN" + C + D).str()) return true;
+  return false;
+}
 bool runsThrowDtors(StringRef N) {
   return N == "__cxa_end_catch" || N == "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv";
 }
@@ -183,7 +206,9 @@ struct Analysis {
   DenseMap<const Function *, Pts> Ret;
   std::string giveUp; // set if the module as a whole is beyond the analysis
   bool changed = false;
+  bool settled = false; // the rest has converged: integers still without pointees become unknown
   int excObj; // all exception objects
+  int catObj; // libstdc++'s error categories (category): no contents, so no call targets
   Pts ThreadRets; // what pthread entries return or pass to pthread_exit
   Pts ThrowDtors; // destructors of exceptions, which runsThrowDtors functions may run
   TargetLibraryInfoImpl TLII;
@@ -197,6 +222,7 @@ struct Analysis {
     LibM->setDataLayout(M.getDataLayout());
     if (const char *s = getenv("ADBG_ANALYSIS_MUTANT")) mutant = atoi(s);
     excObj = newObj(Object::Heap, nullptr);
+    catObj = newObj(Object::Global, nullptr);
   }
 
   int newObj(Object::Kind k, const Value *v) {
@@ -221,7 +247,7 @@ struct Analysis {
   std::string name(int o) {
     const Object &x = Objs[o];
     switch (x.kind) {
-    case Object::Global: return x.v->getName().str();
+    case Object::Global: return x.v ? x.v->getName().str() : "an error category";
     case Object::Func: return demangle(x.v->getName().str());
     case Object::Stack: {
       auto *A = cast<AllocaInst>(x.v);
@@ -539,6 +565,9 @@ struct Analysis {
       }
       StringRef N = F->getName();
       if (allocates(N)) add(&CB, {{N == "__cxa_allocate_exception" ? excObj : obj(Object::Heap, &CB), 0}});
+      else if (category(N)) add(&CB, {{catObj, 0}});
+      else if (copiesError(N) && CB.arg_size() == 2)
+        copy(CB.getArgOperand(0), CB.getArgOperand(1), ConstantInt::get(Type::getInt64Ty(M.getContext()), 16));
       else if (N == "realloc") {
         Cell h{obj(Object::Heap, &CB), 0};
         add(&CB, {h});
@@ -569,7 +598,7 @@ struct Analysis {
         for (const Function *D : throwDtors())
           if (D->arg_size()) add(D->getArg(0), {{excObj, Any}});
       } else if (auto ME = libEffects(CB, F); (ME && ME->onlyReadsMemory()) || N == "__adbg_register_test" ||
-               noEffect(N) || readsArgs(CB, N) || locks(N) || exceptionPtr(N)) {
+               noEffect(N) || readsArgs(CB, N) || locks(N) || exceptionPtr(N) || errorDtor(N)) {
         if (CB.getType()->isPointerTy()) unknownCall(CB, "call to " + demangle(N.str()));
       } else if (std::any_of(CB.arg_begin(), CB.arg_end(), [](const Use &U) { return U->getType()->isPointerTy(); }) ||
                  CB.getType()->isPointerTy())
@@ -589,7 +618,7 @@ struct Analysis {
     }
     if (auto *C = dyn_cast<CastInst>(&I)) {
       Pts p = pts(C->getOperand(0));
-      if (isa<IntToPtrInst>(C) && p.empty() && !isa<ConstantInt>(C->getOperand(0)))
+      if (isa<IntToPtrInst>(C) && p.empty() && settled && !isa<ConstantInt>(C->getOperand(0)))
         p = unknownPts("an integer converted to a pointer at " + where(&I));
       return add(&I, p);
     }
@@ -670,17 +699,25 @@ struct Analysis {
       if (G.hasInitializer()) initGlobal(o, G.getInitializer(), 0);
       // Vtables of libstdc++ classes whose virtual functions have no effect
       // here or are pure (std::thread::_State, std::__future_base::
-      // _Result_base, the ABI's type_info classes): no call targets.
+      // _Result_base, the standard exceptions, the ABI's type_info classes):
+      // no call targets.
+      // type_info objects and their names are constant, read only by the ABI.
       // std::call_once's callable and caller, libstdc++ thread_locals, are
       // read only by __once_proxy (onceRuns) and the caller.
       else if (!named(G.getName(), {"_ZTVNSt6thread6_StateE", "_ZTVNSt13__future_base12_Result_baseE",
-                                    "_ZSt15__once_callable", "_ZSt11__once_call"}) &&
-               !G.getName().starts_with("_ZTVN10__cxxabiv1"))
+                                    "_ZSt15__once_callable", "_ZSt11__once_call", "_ZTVSt9exception",
+                                    "_ZTVSt9bad_alloc", "_ZTVSt20bad_array_new_length", "_ZTVSt11logic_error",
+                                    "_ZTVSt12length_error", "_ZTVSt12out_of_range", "_ZTVSt16invalid_argument",
+                                    "_ZTVSt12future_error", "_ZTVSt13runtime_error", "_ZTVSt11range_error",
+                                    "_ZTVSt14overflow_error", "_ZTVSt12system_error"}) &&
+               !G.getName().starts_with("_ZTVN10__cxxabiv1") && !G.getName().starts_with("_ZTI") &&
+               !G.getName().starts_with("_ZTS"))
         escape({{o, 0}}, "external variable " + G.getName().str());
     }
     size_t insts = 0;
     for (const Function &F : M) insts += F.getInstructionCount();
-    for (bool first = true; first || changed; first = false) {
+    for (bool first = true; first || changed || !settled; first = false) {
+      if (!first && !changed) settled = true;
       changed = false;
       for (const Function &F : M)
         for (const Instruction &I : instructions(F)) step(I);
@@ -750,11 +787,13 @@ struct Analysis {
           wr(CB->getArgOperand(1));
         } else if (N == "_ZNSt13__future_base12_Result_baseC2Ev" && CB->arg_size() == 1) {
           wr(CB->getArgOperand(0)); // its vtable pointer
+        } else if ((copiesError(N) && CB->arg_size() == 2) || (errorDtor(N) && CB->arg_size() == 1)) {
+          rd(CB->getArgOperand(CB->arg_size() - 1)), wr(CB->getArgOperand(0));
         } else if (readsArgs(*CB, N) || N == "realloc") {
           for (const Use &A : CB->args())
             if (A->getType()->isPointerTy()) rd(A.get());
         } else if (auto ME = libEffects(*CB, F)) args(*ME);
-        else if (!noEffect(N) && !allocates(N) && N != "__adbg_register_test")
+        else if (!noEffect(N) && !allocates(N) && !category(N) && N != "__adbg_register_test")
           unk(unknown("call to " + demangle(N.str()) + " at " + where(&I)));
       }
       if (unknownTarget >= 0) unk(unknownTarget);
