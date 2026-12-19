@@ -28,7 +28,7 @@ enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, 
 enum Status : int32_t { StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang, StBound, StError, StRedundant,
                        StCert }; // StCert: stopped for a certification (Shared::certReq)
 
-enum ChoiceKind : uint8_t { ChSched, ChRead, ChMo, ChWake, ChNt };
+enum ChoiceKind : uint8_t { ChSched, ChRead, ChMo, ChWake, ChNt, ChStr };
 
 struct Choice {
   uint32_t idx, count;

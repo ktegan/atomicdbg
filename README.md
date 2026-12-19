@@ -461,10 +461,11 @@ or RISC-V as compiled.
     uses `REP MOVSB` for larger copies), whose bytes may be stored in any
     order. Code that relies on a racy copy being whole per word needs
     `--granule 1`.
-  - racy accesses are coherent. x86 lets a string store to a byte be
-    repeated after another processor's store to it, so a racy `memset` or
-    `memcpy` whose target another thread writes at the same time can end
-    with a value no single store order gives.
+  - x86 lets a string store to a byte be repeated after another
+    processor's store to it. So a racy `memset` or `memcpy` may store a
+    unit again, after another thread's write to it, until the thread's
+    next operation (models other than `aarch64`, `riscv`, `power` and
+    `armv7`).
 - **Progress:** every write is assumed to reach the other threads
   eventually, and every thread that can run to run eventually (see
   Spinning). AMD's manual, read literally, lets a store be delayed for any
