@@ -28,7 +28,7 @@ enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, 
 enum Status : int32_t { StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang, StBound, StError, StRedundant,
                        StCert }; // StCert: stopped for a certification (Shared::certReq)
 
-enum ChoiceKind : uint8_t { ChSched, ChRead, ChMo, ChWake };
+enum ChoiceKind : uint8_t { ChSched, ChRead, ChMo, ChWake, ChNt };
 
 struct Choice {
   uint32_t idx, count;
@@ -153,6 +153,7 @@ struct Options {
   bool cxx = false;          // --model c++ or mca: loads may read later writes (load buffering)
   bool mca = false;          // --model mca: writes reach all other threads at once
   int rmwPairs = 0;          // --model mca: which RMWs are exclusive pairs (RmwPairs*)
+  bool ntPlain = false;      // non-temporal stores are plain stores (the non-x86 hardware models)
   int bound = 2;             // preemption bound for the schedule search, -1 = unbounded
   uint64_t maxExecs = 1000000;
   uint64_t maxSteps = 20000; // operations per execution

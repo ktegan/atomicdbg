@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <pthread.h>
 #include <thread>
 #include <vector>
@@ -145,6 +147,61 @@ ADBG_TEST(exception_dtor) {
   w.join();
 }
 
+// Releasing the last std::exception_ptr to an exception runs its destructor,
+// which writes gy = 2 after the read. Only the exception, a copy, writes.
+// (The release also writes the exception's reference count, which already
+// keeps the read: all exceptions are one object to the analysis.)
+struct WriteOnRelease {
+  bool real = false;
+  WriteOnRelease() = default;
+  WriteOnRelease(const WriteOnRelease &) : real(true) {}
+  ~WriteOnRelease() { if (real) gy.store(2, RLX); }
+};
+ADBG_TEST(exception_ptr_made) {
+  gx.store(0, RLX);
+  gy.store(0, RLX);
+  thread r([] {
+    exception_ptr e = make_exception_ptr(WriteOnRelease{});
+    int a = gx.load(RLX);
+    e = nullptr;
+    ADBG_OBSERVE("a", a);
+  });
+  thread w([] { int b = gy.load(RLX); gx.store(1, RLX); ADBG_OBSERVE("b", b); });
+  r.join();
+  w.join();
+}
+ADBG_TEST(exception_ptr_caught) {
+  gx.store(0, RLX);
+  gy.store(0, RLX);
+  thread r([] {
+    exception_ptr e;
+    WriteOnRelease thrown; // outside the try: the throw copies it
+    try { throw thrown; } catch (...) { e = current_exception(); }
+    int a = gx.load(RLX);
+    e = nullptr;
+    ADBG_OBSERVE("a", a);
+  });
+  thread w([] { int b = gy.load(RLX); gx.store(1, RLX); ADBG_OBSERVE("b", b); });
+  r.join();
+  w.join();
+}
+
+// std::call_once's body, run by libstdc++ through pthread_once, writes
+// gy = a + 1.
+static once_flag onceFlag;
+ADBG_TEST(call_once_body) {
+  gx.store(0, RLX);
+  gy.store(0, RLX);
+  thread r([] {
+    int a = gx.load(RLX);
+    call_once(onceFlag, [&] { gy.store(a + 1, RLX); });
+    ADBG_OBSERVE("a", a);
+  });
+  thread w([] { int b = gy.load(RLX); gx.store(1, RLX); ADBG_OBSERVE("b", b); });
+  r.join();
+  w.join();
+}
+
 // A pointer from the C library (strstr(s, "") is s) writes gy = a + 1.
 static atomic<int> *fromLibc;
 ADBG_TEST(external_pointer) {
@@ -152,6 +209,23 @@ ADBG_TEST(external_pointer) {
   gy.store(0, RLX);
   fromLibc = reinterpret_cast<atomic<int> *>(strstr(reinterpret_cast<char *>(&gy), ""));
   thread r([] { int a = gx.load(RLX); fromLibc->store(a + 1, RLX); ADBG_OBSERVE("a", a); });
+  thread w([] { int b = gy.load(RLX); gx.store(1, RLX); ADBG_OBSERVE("b", b); });
+  r.join();
+  w.join();
+}
+
+// The read writes gy, which w reads, so it is kept although a call the
+// analysis cannot follow (through an integer) may run after it.
+static volatile uintptr_t noCode;
+ADBG_TEST(keep_before_unknown_code) {
+  gx.store(0, RLX);
+  gy.store(0, RLX);
+  thread r([] {
+    int a = gx.load(RLX);
+    gy.store(a + 1, RLX);
+    if (uintptr_t f = noCode) reinterpret_cast<void (*)()>(f)();
+    ADBG_OBSERVE("a", a);
+  });
   thread w([] { int b = gy.load(RLX); gx.store(1, RLX); ADBG_OBSERVE("b", b); });
   r.join();
   w.join();

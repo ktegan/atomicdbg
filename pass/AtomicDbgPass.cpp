@@ -77,7 +77,7 @@ struct Instrument : PassInfoMixin<Instrument> {
   const DataLayout *DL = nullptr;
   Type *PtrTy, *I64, *I32, *VoidTy;
   StringMap<Constant *> SrcStrings;
-  FunctionCallee FLoad, FStore, FRmw, FCas, FFence, FRead, FWrite, FMemcpy,
+  FunctionCallee FLoad, FStore, FRmw, FCas, FFence, FSfence, FRead, FWrite, FWriteNt, FMemcpy,
       FMemset, FFree, FName, FAccess, FAlloc;
   DominatorTree DT;
   DenseMap<const Instruction *, adbg::ReadVerdict> Verdicts;
@@ -266,7 +266,8 @@ struct Instrument : PassInfoMixin<Instrument> {
         B.CreateCall(FStore, {S->getPointerOperand(), size(T),
                               B.getInt32(order(S->getOrdering())), Tmp, src(I)});
       else
-        B.CreateCall(FWrite, {S->getPointerOperand(), size(T), Tmp, src(I)});
+        B.CreateCall(S->getMetadata(LLVMContext::MD_nontemporal) ? FWriteNt : FWrite,
+                     {S->getPointerOperand(), size(T), Tmp, src(I)});
       S->eraseFromParent();
     } else if (auto *R = dyn_cast<AtomicRMWInst>(I)) {
       Type *T = R->getType();
@@ -312,6 +313,7 @@ struct Instrument : PassInfoMixin<Instrument> {
         noteAlloc(CB, Size);
       } else if (isFree(*CB)) B.CreateCall(FFree, {CB->getArgOperand(0)});
       else if (isFence(*CB)) B.CreateCall(FFence, {B.getInt32(5), src(I)});
+      else if (isSfence(*CB)) B.CreateCall(FSfence, {src(I)});
       else if (isGenericAtomic(*CB)) handleGeneric(CB, B);
       else handleString(CB, B);
     }
@@ -392,6 +394,12 @@ struct Instrument : PassInfoMixin<Instrument> {
     return C && C->getName() == "llvm.x86.sse2.mfence";
   }
 
+  // _mm_sfence: orders non-temporal stores.
+  static bool isSfence(const CallBase &CB) {
+    const Function *C = CB.getCalledFunction();
+    return C && C->getName() == "llvm.x86.sse.sfence";
+  }
+
   // Bytes allocated by an allocation call, or null if CB is not one.
   Value *allocSize(CallBase &CB) {
     const Function *C = CB.getCalledFunction();
@@ -451,7 +459,7 @@ struct Instrument : PassInfoMixin<Instrument> {
       return mayBeShared(MT->getRawDest()) || mayBeShared(MT->getRawSource());
     if (auto *MS = dyn_cast<MemSetInst>(&I)) return mayBeShared(MS->getRawDest());
     if (auto *CB = dyn_cast<CallBase>(&I))
-      return isFree(*CB) || isAlloc(*CB) || isFence(*CB) || isGenericAtomic(*CB) ||
+      return isFree(*CB) || isAlloc(*CB) || isFence(*CB) || isSfence(*CB) || isGenericAtomic(*CB) ||
              (isString(*CB) && std::any_of(CB->arg_begin(), CB->arg_end(), [&](Value *A) {
                 return A->getType()->isPointerTy() && mayBeShared(A);
               }));
@@ -485,8 +493,10 @@ struct Instrument : PassInfoMixin<Instrument> {
     FRmw = Mod.getOrInsertFunction("__adbg_rmw", VoidTy, PtrTy, I64, I32, I32, PtrTy, PtrTy, PtrTy);
     FCas = Mod.getOrInsertFunction("__adbg_cas", I32, PtrTy, I64, I32, I32, I32, PtrTy, PtrTy, PtrTy, PtrTy);
     FFence = Mod.getOrInsertFunction("__adbg_fence", VoidTy, I32, PtrTy);
+    FSfence = Mod.getOrInsertFunction("__adbg_sfence", VoidTy, PtrTy);
     FRead = Mod.getOrInsertFunction("__adbg_read", VoidTy, PtrTy, I64, PtrTy, PtrTy);
     FWrite = Mod.getOrInsertFunction("__adbg_write", VoidTy, PtrTy, I64, PtrTy, PtrTy);
+    FWriteNt = Mod.getOrInsertFunction("__adbg_write_nt", VoidTy, PtrTy, I64, PtrTy, PtrTy);
     FMemcpy = Mod.getOrInsertFunction("__adbg_memcpy", VoidTy, PtrTy, PtrTy, I64, I32, PtrTy);
     FMemset = Mod.getOrInsertFunction("__adbg_memset", VoidTy, PtrTy, I32, I64, PtrTy);
     FFree = Mod.getOrInsertFunction("__adbg_free", VoidTy, PtrTy);

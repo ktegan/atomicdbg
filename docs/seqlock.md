@@ -127,6 +127,11 @@ standard leaves the door open for a compiler to break it.
   AArch64 code tears.
 - "An acq_rel RMW instead of the release fence is fine": no. It is broken
   in C++, and the code tears on ARMv8.0 cores.
+- "Streaming the payload with `_mm_stream_si64` is fine on x86": not
+  without `_mm_sfence` before the closing counter store. The release fence
+  emits no instruction on x86 and does not order non-temporal stores; this
+  machine returned 10M torn or stale values in 122M reads without the
+  `SFENCE` and none in 114M with it (`tests/litmus/nontemporal.cpp`).
 - "It passed millions of runs on my x86 box": this machine never showed a
   torn read for any variant, including four that C++ does not allow.
   Testing on x86 says nothing about the standard or about other
@@ -144,6 +149,11 @@ standard leaves the door open for a compiler to break it.
   writer finishes and the search stops at `--max-execs`; with
   `--promise-events 10` it finishes (about an hour per variant) with the
   same verdicts and execution counts.
+- Every model assumes a store is performed even if a later store to the
+  same location overwrites it. Read literally, AMD's manual (APM 2 §7.2)
+  lets such a store be dropped, which would hide the writer's odd counter
+  from readers. No chip is known to do this, and x86-TSO, herd7 and
+  Rattle's x86 model make the same assumption.
 - No AArch64 or RISC-V hardware was available. Those columns rest on the
   vendors' models as herd7 implements them, not on observation.
 - The compiled-code columns are for one compiler version and these flags.

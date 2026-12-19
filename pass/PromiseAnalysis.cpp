@@ -39,6 +39,8 @@
 #include "llvm/Transforms/Utils/BuildLibCalls.h"
 #include <cstdio>
 #include <cstdlib>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <map>
 #include <memory>
 #include <optional>
@@ -92,14 +94,15 @@ bool named(StringRef N, std::initializer_list<const char *> L) {
 // External functions are unknown code unless modelled: by name here and in
 // the analysis below, or by LLVM's model of the C library (libEffects).
 
-// No effect on the test's memory. (Destructors that __cxa_end_catch may run:
-// throwDtors; __cxa_thread_atexit's: atExit. __cxa_atexit's run at process
+// No effect on the test's memory. (Destructors that exceptions' last users
+// run: throwDtors; __cxa_thread_atexit's: atExit. __cxa_atexit's run at process
 // exit, after the tests.)
 bool noEffect(StringRef N) {
   return N.starts_with("__adbg_") || (N.starts_with("_ZSt") && N.contains("__throw_")) || N.starts_with("_ZdlPv") ||
          N.starts_with("_ZdaPv") ||
          named(N, {"free", "putchar", "abort", "_exit", "__assert_fail", "_ZSt9terminatev",
                    "_ZSt21__glibcxx_assert_failPKciS0_S0_", "_ZNSt6thread6_StateD2Ev", "_ZNSt6thread4joinEv",
+                   "_ZNSt13__future_base12_Result_baseD2Ev",
                    "_ZNSt6thread6detachEv", "pthread_self", "pthread_equal", "sched_yield", "usleep", "sleep", "rand",
                    "__cxa_throw", "__cxa_rethrow", "__cxa_begin_catch", "__cxa_end_catch", "__cxa_free_exception",
                    "__cxa_get_exception_ptr", "__cxa_current_exception_type", "__cxa_pure_virtual",
@@ -117,6 +120,15 @@ int printsFormat(StringRef N) {
 // Only read what their pointer arguments point to: puts, fputs, and printf
 // and fprintf with a constant format without %n.
 bool readsArgs(const CallBase &CB, StringRef N) {
+  // Futex waits and wakes (std::future, std::atomic::wait) read the futex
+  // word. Syscall numbers are the host's, which the tests are built for.
+  if (N.starts_with("_ZNSt28__atomic_futex_unsigned_base")) return true;
+  if (N == "syscall" && CB.arg_size() >= 3) {
+    auto *Nr = dyn_cast<ConstantInt>(CB.getArgOperand(0)), *Op = dyn_cast<ConstantInt>(CB.getArgOperand(2));
+    if (!Nr || !Op || Nr->getSExtValue() != SYS_futex) return false;
+    int64_t cmd = Op->getSExtValue() & FUTEX_CMD_MASK;
+    return cmd == FUTEX_WAIT || cmd == FUTEX_WAKE || cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_WAKE_BITSET;
+  }
   int f = printsFormat(N);
   if (f == -1) return true;
   if (f < 0 || (unsigned)f >= CB.arg_size()) return false;
@@ -128,6 +140,18 @@ bool readsArgs(const CallBase &CB, StringRef N) {
   }
   return true;
 }
+// std::exception_ptr's functions in libstdc++. They read and write the
+// exception_ptr and the exception's reference count; the last release runs
+// the exception's destructor (throwDtors).
+bool exceptionPtr(StringRef N) {
+  return named(N, {"_ZSt17current_exceptionv", "_ZNSt15__exception_ptr13exception_ptrC1EPv",
+                   "_ZNSt15__exception_ptr13exception_ptrC2EPv", "_ZNSt15__exception_ptr13exception_ptr9_M_addrefEv",
+                   "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv",
+                   "_ZSt17rethrow_exceptionNSt15__exception_ptr13exception_ptrE", "__cxa_init_primary_exception"});
+}
+bool runsThrowDtors(StringRef N) {
+  return N == "__cxa_end_catch" || N == "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv";
+}
 // libatomic's generic calls for atomics that are not lock-free, as the
 // copies (destination, source argument) they make; arg 0 is the size.
 std::vector<std::pair<unsigned, unsigned>> atomicCopies(StringRef N) {
@@ -137,12 +161,12 @@ std::vector<std::pair<unsigned, unsigned>> atomicCopies(StringRef N) {
   if (N == "__atomic_compare_exchange") return {{2, 1}, {1, 3}};
   return {};
 }
-// Read and write what their pointer arguments point to (locks; nanosleep's
-// remaining time).
+// Read and write what their pointer arguments point to (locks and
+// pthread_once's flag; nanosleep's remaining time).
 bool locks(StringRef N) {
   return N.starts_with("pthread_mutex_") || N.starts_with("pthread_cond_") || N.starts_with("pthread_rwlock_") ||
          N.starts_with("pthread_spin_") || N.starts_with("sem_") || N.starts_with("__cxa_guard_") ||
-         N == "nanosleep";
+         N == "nanosleep" || N == "pthread_once";
 }
 
 struct Analysis {
@@ -161,7 +185,7 @@ struct Analysis {
   bool changed = false;
   int excObj; // all exception objects
   Pts ThreadRets; // what pthread entries return or pass to pthread_exit
-  Pts ThrowDtors; // destructors of thrown objects, which __cxa_end_catch may run
+  Pts ThrowDtors; // destructors of exceptions, which runsThrowDtors functions may run
   TargetLibraryInfoImpl TLII;
   std::unique_ptr<Module> LibM; // declarations for LLVM's library model
   DenseMap<const Function *, std::optional<MemoryEffects>> LibME;
@@ -397,6 +421,22 @@ struct Analysis {
         if (Objs[c.obj].kind == Object::Func) r.push_back(cast<Function>(Objs[c.obj].v));
     return r;
   }
+  // pthread_once runs its init function; libstdc++'s __once_proxy runs the
+  // function std::call_once stored in __once_call.
+  std::vector<const Function *> onceRuns(const CallBase &CB) {
+    std::vector<const Function *> r;
+    const Function *F = CB.getCalledFunction();
+    if (!F || F->getName() != "pthread_once" || CB.arg_size() != 2) return r;
+    for (Cell c : pts(CB.getArgOperand(1))) {
+      if (Objs[c.obj].kind != Object::Func) continue;
+      auto *I = cast<Function>(Objs[c.obj].v);
+      if (I->getName() != "__once_proxy") r.push_back(I);
+      else if (auto *V = M.getNamedGlobal("_ZSt11__once_call"))
+        for (Cell d : load({obj(Object::Global, V), 0}, 8))
+          if (Objs[d.obj].kind == Object::Func) r.push_back(cast<Function>(Objs[d.obj].v));
+    }
+    return r;
+  }
   // LLVM's model of the C library: the attributes -O1 gives the declaration,
   // unless the caller turned the builtin off. errno (thread-local) and memory
   // the module cannot reach are not the test's.
@@ -429,7 +469,7 @@ struct Analysis {
       return MemoryEffects::none();
     default:
       // Hints and fences (fences are instrumented as such) touch no memory.
-      if (named(F->getName(), {"llvm.x86.sse2.pause", "llvm.x86.sse2.mfence"})) return MemoryEffects::none();
+      if (named(F->getName(), {"llvm.x86.sse2.pause", "llvm.x86.sse2.mfence", "llvm.x86.sse2.lfence", "llvm.x86.sse.sfence"})) return MemoryEffects::none();
       return argsOnly(F->getMemoryEffects());
     }
   }
@@ -488,7 +528,7 @@ struct Analysis {
       if (!F->isDeclaration()) {
         for (unsigned i = 0; i < CB.arg_size(); ++i) {
           if (i < F->arg_size()) add(F->getArg(i), pts(CB.getArgOperand(i)));
-          else escape(pts(CB.getArgOperand(i)), "passed to variadic function " + demangle(F->getName().str()));
+          else if (F->isVarArg()) escape(pts(CB.getArgOperand(i)), "passed to variadic function " + demangle(F->getName().str()));
         }
         if (!CB.getType()->isVoidTy()) add(&CB, Ret.lookup(F));
         continue;
@@ -514,12 +554,22 @@ struct Analysis {
           if (D->arg_size()) add(D->getArg(0), pts(CB.getArgOperand(1)));
       } else if (auto C = atomicCopies(N); !C.empty() && CB.arg_size() > 3) {
         for (auto [d, s] : C) copy(CB.getArgOperand(d), CB.getArgOperand(s), CB.getArgOperand(0));
-      } else if (N == "__cxa_throw" && CB.arg_size() == 3) changed |= insert(ThrowDtors, pts(CB.getArgOperand(2)));
-      else if (N == "__cxa_end_catch") {
+      } else if ((N == "__cxa_throw" || N == "__cxa_init_primary_exception") && CB.arg_size() == 3) {
+        changed |= insert(ThrowDtors, pts(CB.getArgOperand(2)));
+        if (CB.getType()->isPointerTy()) add(&CB, {{excObj, Any}}); // the exception's header
+      }
+      else if (N == "_ZNSt13__future_base12_Result_baseC2Ev" && CB.arg_size() == 1) {
+        if (auto *V = M.getNamedGlobal("_ZTVNSt13__future_base12_Result_baseE"))
+          for (Cell c : pts(CB.getArgOperand(0))) store(c, 8, {{obj(Object::Global, V), 16}});
+      } else if (N == "_ZSt17current_exceptionv" && CB.arg_size() == 1) {
+        for (Cell c : pts(CB.getArgOperand(0))) store(c, 8, {{excObj, 0}});
+      } else if (N.starts_with("_ZNSt15__exception_ptr13exception_ptrC") && CB.arg_size() == 2) {
+        for (Cell c : pts(CB.getArgOperand(0))) store(c, 8, pts(CB.getArgOperand(1)));
+      } else if (runsThrowDtors(N)) {
         for (const Function *D : throwDtors())
           if (D->arg_size()) add(D->getArg(0), {{excObj, Any}});
       } else if (auto ME = libEffects(CB, F); (ME && ME->onlyReadsMemory()) || N == "__adbg_register_test" ||
-               noEffect(N) || readsArgs(CB, N) || locks(N)) {
+               noEffect(N) || readsArgs(CB, N) || locks(N) || exceptionPtr(N)) {
         if (CB.getType()->isPointerTy()) unknownCall(CB, "call to " + demangle(N.str()));
       } else if (std::any_of(CB.arg_begin(), CB.arg_end(), [](const Use &U) { return U->getType()->isPointerTy(); }) ||
                  CB.getType()->isPointerTy())
@@ -618,9 +668,15 @@ struct Analysis {
     for (GlobalVariable &G : M.globals()) {
       int o = obj(Object::Global, &G);
       if (G.hasInitializer()) initGlobal(o, G.getInitializer(), 0);
-      // std::thread::_State's vtable (libstdc++) holds its destructor, which
-      // has no effect here, and the pure virtual _M_run: no call targets.
-      else if (G.getName() != "_ZTVNSt6thread6_StateE") escape({{o, 0}}, "external variable " + G.getName().str());
+      // Vtables of libstdc++ classes whose virtual functions have no effect
+      // here or are pure (std::thread::_State, std::__future_base::
+      // _Result_base, the ABI's type_info classes): no call targets.
+      // std::call_once's callable and caller, libstdc++ thread_locals, are
+      // read only by __once_proxy (onceRuns) and the caller.
+      else if (!named(G.getName(), {"_ZTVNSt6thread6_StateE", "_ZTVNSt13__future_base12_Result_baseE",
+                                    "_ZSt15__once_callable", "_ZSt11__once_call"}) &&
+               !G.getName().starts_with("_ZTVN10__cxxabiv1"))
+        escape({{o, 0}}, "external variable " + G.getName().str());
     }
     size_t insts = 0;
     for (const Function &F : M) insts += F.getInstructionCount();
@@ -686,11 +742,14 @@ struct Analysis {
         } else if (isSpawn(F)) {
           e.spawn = true;
           wr(CB->getArgOperand(0));
-        } else if (locks(N) || !atomicCopies(N).empty()) {
+        } else if (locks(N) || !atomicCopies(N).empty() || exceptionPtr(N)) {
           for (const Use &A : CB->args())
             if (A->getType()->isPointerTy()) rd(A.get()), wr(A.get());
+          if (exceptionPtr(N)) e.rd.insert(excObj), e.wr.insert(excObj);
         } else if (N == "pthread_join" && CB->arg_size() == 2) {
           wr(CB->getArgOperand(1));
+        } else if (N == "_ZNSt13__future_base12_Result_baseC2Ev" && CB->arg_size() == 1) {
+          wr(CB->getArgOperand(0)); // its vtable pointer
         } else if (readsArgs(*CB, N) || N == "realloc") {
           for (const Use &A : CB->args())
             if (A->getType()->isPointerTy()) rd(A.get());
@@ -713,8 +772,9 @@ struct Analysis {
         for (const Function *F : targets(*CB))
           if (!F->isDeclaration()) r.push_back(F);
           else {
-            std::vector<const Function *> later = atExit(*CB);
-            if (F->getName() == "__cxa_end_catch") later = throwDtors();
+            std::vector<const Function *> later = atExit(*CB), once = onceRuns(*CB);
+            later.insert(later.end(), once.begin(), once.end());
+            if (runsThrowDtors(F->getName())) later = throwDtors();
             for (const Function *D : later)
               if (!D->isDeclaration()) r.push_back(D);
           }
@@ -735,7 +795,10 @@ struct Analysis {
     for (bool grew = true; grew;) {
       grew = false;
       for (const Function &F : M)
-        for (const Instruction &I : instructions(F)) grew |= Summary[&F].add(run(I));
+        for (const Instruction &I : instructions(F)) {
+          Effects e = run(I); // before Summary[&F]: run may grow Summary
+          grew |= Summary[&F].add(e);
+        }
     }
   }
 
@@ -868,7 +931,8 @@ struct Analysis {
     a.rd.clear();
     a.add(after(&I));
     a.add(Cont[F]);
-    if (a.unknown >= 0) return {Verdict::Unknown, Objs[a.unknown].why};
+    // Code the analysis cannot see may run after the read; a known write
+    // that another thread reads still keeps it.
     bool reached = false;
     std::string why;
     for (const Function *X : roots) {
@@ -891,6 +955,7 @@ struct Analysis {
         }
       }
     }
+    if (a.unknown >= 0) return {Verdict::Unknown, Objs[a.unknown].why};
     if (!reached) return {Verdict::Unknown, "not reached from a test function"};
     if (!why.empty()) return {Verdict::Unknown, why};
     return {Verdict::Prune, ""};

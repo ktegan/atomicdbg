@@ -184,13 +184,22 @@ def analysis_thread_exit():
 
 
 def analysis_unmodelled_code():
-    # a caught exception's destructor and a pointer from the C library reach gy
+    # exceptions' destructors (run by the catch or the last exception_ptr),
+    # std::call_once's body and a pointer from the C library reach gy
     out = ""
-    for test, opt in (("exception_dtor", "-O1"), ("exception_dtor", "-O0"), ("external_pointer", "-O0")):
+    for test, opt in (("exception_dtor", "-O1"), ("exception_dtor", "-O0"), ("external_pointer", "-O0"),
+                      ("exception_ptr_made", "-O1"), ("exception_ptr_made", "-O0"), ("exception_ptr_caught", "-O1"),
+                      ("exception_ptr_caught", "-O0"), ("call_once_body", "-O1")):
         r = analysis(test, "--opt=" + opt)
         out += r
         if f"PASS  {test}" not in r or "a=1; b=2;" not in r.replace("b=2; a=1;", "a=1; b=2;"): return False, out
     return True, out
+
+
+def analysis_keep_before_unknown_code():
+    # a read with a known write that another thread reads is covered, whatever runs after it
+    out = analysis("keep_before_unknown_code", "--fail-if-not-safe")
+    return "PASS  keep_before_unknown_code" in out and "a=1; b=2;" in out.replace("b=2; a=1;", "a=1; b=2;"), out
 
 
 def analysis_containers_and_exit():
@@ -209,4 +218,5 @@ CASES = [hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, wea
          weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
-         analysis_thread_exit, analysis_unmodelled_code, analysis_containers_and_exit, heap_identity]
+         analysis_thread_exit, analysis_unmodelled_code, analysis_keep_before_unknown_code,
+         analysis_containers_and_exit, heap_identity]
