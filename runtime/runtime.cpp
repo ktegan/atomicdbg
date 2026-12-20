@@ -2789,6 +2789,10 @@ bool explore(const Test &t, int outFd) {
            (unsigned long)S->hbChecks, S->hbChecks ? "" : "  WARNING: B never executed");
   if (S->nondeterministic)
     printf("      WARNING: the test is not deterministic for a fixed schedule; results may be incomplete\n");
+  // The search varies the latest choices first: cut off, it has barely varied the early ones.
+  if (!S->random && !complete)
+    printf("      WARNING: the search was cut off and varied mostly the executions' last choices; "
+           "--random N samples them all\n");
   if (S->noutcomes && !O.quiet) {
     printf("      %u outcome%s%s:\n", S->noutcomes, S->noutcomes == 1 ? "" : "s",
            S->outcomesFull ? " (table full, more exist)" : "");
