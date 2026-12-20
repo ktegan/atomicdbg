@@ -172,6 +172,20 @@ bool errorDtor(StringRef N) {
       if (N == ("_ZN" + C + D).str()) return true;
   return false;
 }
+// Constructors of those exceptions from a message (const char *, or a
+// std::string: the C++11 and the old ABI's): they read the message and write
+// the object's libstdc++ vtable and string.
+bool errorCtor(StringRef N) {
+  for (StringRef C : {"St11logic_error", "St12length_error", "St12out_of_range", "St16invalid_argument",
+                      "St13runtime_error", "St11range_error", "St14overflow_error"})
+    for (StringRef K : {"C1E", "C2E"})
+      for (StringRef A : {"PKc", "RKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE", "RKSs"})
+        if (N == ("_ZN" + C + K + A).str()) return true;
+  return false;
+}
+// Functions that read and write only bytes behind their pointer arguments,
+// storing no pointers: std::string's in-place replace.
+bool bytesOnly(StringRef N) { return N == "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE15_M_replace_coldEPcmPKcmm"; }
 bool runsThrowDtors(StringRef N) {
   return N == "__cxa_end_catch" || N == "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv";
 }
@@ -598,7 +612,8 @@ struct Analysis {
         for (const Function *D : throwDtors())
           if (D->arg_size()) add(D->getArg(0), {{excObj, Any}});
       } else if (auto ME = libEffects(CB, F); (ME && ME->onlyReadsMemory()) || N == "__adbg_register_test" ||
-               noEffect(N) || readsArgs(CB, N) || locks(N) || exceptionPtr(N) || errorDtor(N)) {
+               noEffect(N) || readsArgs(CB, N) || locks(N) || exceptionPtr(N) || errorDtor(N) || errorCtor(N) ||
+               bytesOnly(N)) {
         if (CB.getType()->isPointerTy()) unknownCall(CB, "call to " + demangle(N.str()));
       } else if (std::any_of(CB.arg_begin(), CB.arg_end(), [](const Use &U) { return U->getType()->isPointerTy(); }) ||
                  CB.getType()->isPointerTy())
@@ -787,8 +802,13 @@ struct Analysis {
           wr(CB->getArgOperand(1));
         } else if (N == "_ZNSt13__future_base12_Result_baseC2Ev" && CB->arg_size() == 1) {
           wr(CB->getArgOperand(0)); // its vtable pointer
-        } else if ((copiesError(N) && CB->arg_size() == 2) || (errorDtor(N) && CB->arg_size() == 1)) {
-          rd(CB->getArgOperand(CB->arg_size() - 1)), wr(CB->getArgOperand(0));
+        } else if ((copiesError(N) || errorCtor(N)) && CB->arg_size() == 2) {
+          rd(CB->getArgOperand(1)), wr(CB->getArgOperand(0));
+        } else if (errorDtor(N) && CB->arg_size() == 1) {
+          rd(CB->getArgOperand(0)), wr(CB->getArgOperand(0));
+        } else if (bytesOnly(N)) {
+          for (const Use &A : CB->args())
+            if (A->getType()->isPointerTy()) rd(A.get()), wr(A.get());
         } else if (readsArgs(*CB, N) || N == "realloc") {
           for (const Use &A : CB->args())
             if (A->getType()->isPointerTy()) rd(A.get());

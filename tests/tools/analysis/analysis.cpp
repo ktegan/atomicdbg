@@ -6,6 +6,8 @@
 #include <exception>
 #include <mutex>
 #include <pthread.h>
+#include <stdexcept>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -233,8 +235,9 @@ ADBG_TEST(keep_before_unknown_code) {
 }
 
 // gz's address held as an integer (cast back in a function before the one
-// that stores it) and an error category's virtual call: r's read writes
-// nothing w reads, so it needs no later writes' values.
+// that stores it) and an error category's virtual call in r, exceptions
+// built, copied and destroyed in w: r's read writes nothing w reads, so it
+// needs no later writes' values.
 static atomic<int> gz;
 static uintptr_t heldZ;
 atomic<int> *viaInteger() { return reinterpret_cast<atomic<int> *>(heldZ); }
@@ -246,7 +249,10 @@ ADBG_TEST(library_and_integer_pointers) {
     viaInteger()->store(a + 1, RLX);
     ADBG_OBSERVE("a", a + generic_category().name()[0] - 'g');
   });
-  thread w([] { gx.store(1, RLX); });
+  thread w([] {
+    { runtime_error e(string("e")); logic_error l("l"); runtime_error copy(e); }
+    gx.store(1, RLX);
+  });
   r.join();
   w.join();
 }
