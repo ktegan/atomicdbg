@@ -287,7 +287,12 @@ or RISC-V as compiled.
       checks: coherence (write-write, write-read, read-write, read-read) and
       RMW atomicity over happens-before, and the seq_cst order. Failures and
       `ADBG_REACHABLE` hits found while a promise is open count only then;
-      a thread with a data race goes on, other failures stop it.
+      a thread with a data race goes on, other failures stop it. An
+      execution that crashes beyond its signal handlers or times out with a
+      promise open (a thread can follow a promised pointer to memory not
+      yet allocated) is dropped, and the result names this among its
+      limits. A trace shows such a read as `(promised: a later write's
+      value, not yet written)`.
 
     As in the promising semantics, a write that releases through its own
     thread after the first read (a release write, or one after a release

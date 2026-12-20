@@ -113,7 +113,8 @@ std::string eventText(const Shared &S, const Event &e) {
   std::string r = b;
   if (e.racy) r += "  [racy]";
   if (e.kind == EvLoad || e.kind == EvRmw || e.kind == EvCasFail) {
-    r += e.rf < 0 ? "  (initial value)" : "  (from #" + std::to_string(e.rf) + ")";
+    r += e.rf == -1 ? "  (initial value)" : e.rf < 0 ? "  (promised: a later write's value, not yet written)"
+                                                : "  (from #" + std::to_string(e.rf) + ")";
     if (e.rf > &e - S.events) r += " LATER WRITE";
     if (e.stale) r += " STALE";
   }

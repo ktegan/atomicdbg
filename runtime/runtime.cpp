@@ -541,7 +541,7 @@ bool foundBefore();
   va_end(ap);
   if (!Promises.empty()) {
     // The execution is only valid if the promised writes happen.
-    if (self && (st == StAssert || st == StHb || st == StDeadlock)) defer(st, src, msg);
+    if (self && (st == StAssert || st == StHb || st == StDeadlock || st == StError)) defer(st, src, msg);
     if (st == StOk) {
       st = StRedundant;
       snprintf(msg, sizeof msg, "a promised value was never written");
@@ -2099,6 +2099,7 @@ bool incoherent() {
 // fits. Once the open promises are kept, checks the whole execution and
 // reports what was held back.
 void opDone() {
+  S->promisesOpen = !Promises.empty();
   AOp &o = Ops.back();
   o.post = self->vc;
   anySc |= o.sc;
@@ -2437,6 +2438,13 @@ std::vector<Test> &tests() { static std::vector<Test> t; return t; }
 
 void onSignal(int sig) {
   if (self && sig != SIGALRM && !Promises.empty()) defer(StSignal, self->lastSrc, strsignal(sig));
+  if (self && !Promises.empty()) { // a timeout: the promises cannot be kept now
+    S->status = StRedundant;
+    S->capped |= CapUnconfirmed;
+    snprintf(S->msg, sizeof S->msg, "a promised value was never written (timed out)");
+    signalDone();
+    _exit(1);
+  }
   S->status = sig == SIGALRM ? StHang : StSignal;
   snprintf(S->msg, sizeof S->msg, sig == SIGALRM ? "execution did not finish within the timeout (a thread may spin on a plain, non-atomic variable)" : "%s", strsignal(sig));
   S->failSrc = self ? self->lastSrc : nullptr;
@@ -2625,6 +2633,16 @@ void noteDiscarded(const char *why) {
 }
 
 // Runs one execution with the current choice prefix.
+// A child that died or hung with promises open, beyond the reach of its own
+// handlers (a stray write through a promised pointer can wreck its stack):
+// the failure counts only once the promises are kept, which they cannot be.
+void unconfirmed() {
+  if (!S->promisesOpen) return;
+  S->status = StRedundant;
+  S->capped |= CapUnconfirmed;
+  snprintf(S->msg, sizeof S->msg, "a promised value was never written (the execution ended unexpectedly)");
+}
+
 void runOne(const Test &t, int outFd) {
   S->nchoices = 0;
   S->status = StError;
@@ -2639,6 +2657,7 @@ void runOne(const Test &t, int outFd) {
   S->ignoredNow = 0;
   S->ignoredDrop = false;
   S->obs.n = 0;
+  S->promisesOpen = false;
   ftruncate(outFd, 0);
   fflush(stdout);
   // Children that signalled done and may still be exiting. Not on the heap
@@ -2673,6 +2692,7 @@ void runOne(const Test &t, int outFd) {
       waitpid(pid, nullptr, 0);
       S->status = StHang;
       snprintf(S->msg, sizeof S->msg, "execution did not finish within the timeout and was killed");
+      unconfirmed();
       return;
     }
     if (done) {
@@ -2684,9 +2704,11 @@ void runOne(const Test &t, int outFd) {
   int ws = 0;
   waitpid(pid, &ws, 0);
   if (doneFd[0] >= 0) doneNow();
-  if (S->status == StError && S->msg[0] == 0)
+  if (S->status == StError && S->msg[0] == 0) {
     snprintf(S->msg, sizeof S->msg, "execution ended unexpectedly (%s)",
              WIFSIGNALED(ws) ? strsignal(WTERMSIG(ws)) : "exit without finishing the test");
+    unconfirmed();
+  }
 }
 
 // Decides the certification an execution stopped for after `stopped`
@@ -2854,6 +2876,7 @@ bool explore(const Test &t, int outFd) {
   add(S->capped & CapPromise, std::to_string(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
   add(S->capped & CapCert, std::to_string(kCertRuns) + " executions per certification (--model c++)");
   add(S->capped & CapLateSync, "releases not promised (racy loads and loads over 16 bytes take no promises)");
+  add(S->capped & CapUnconfirmed, "executions that crashed or timed out before a later write's value was written");
   std::string how = S->random ? "random sample"
                     : exhaustive ? "exhaustive"
                     : complete && !lim.empty() ? "exhaustive up to " + lim

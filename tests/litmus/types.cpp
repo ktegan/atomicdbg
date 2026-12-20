@@ -15,6 +15,19 @@ ADBG_TEST(global_exception_ptr_ok) {
   ADBG_ASSERT(global_ep != nullptr, "set");
 }
 
+// libstdc++ unlocks atomic<shared_ptr> with a relaxed RMW: a real race on
+// _M_ptr. Past it, a load may read a promised lock word and follow garbage
+// into an internal error; that counts only if the promise is kept.
+// args atomic_shared_ptr_past_race: --model c++ --ignore data_race
+ADBG_TEST(atomic_shared_ptr_past_race) {
+  auto p1 = make_shared<int>(1);
+  auto p2 = make_shared<int>(2);
+  atomic<shared_ptr<int>> a(p1);
+  thread t([&] { auto s = a.load(); });
+  a.store(p2);
+  t.join();
+}
+
 ADBG_TEST(shared_ptr_ok) {
   auto p = make_shared<int>(42);
   thread t([q = p] { ADBG_ASSERT(*q == 42, "value"); });
