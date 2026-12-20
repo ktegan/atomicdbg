@@ -1829,7 +1829,8 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = f
   Ops.back().ww = id;
   boundBy(L, H, id);
   if (rp >= 0) Promises[rp].adj = true;
-  if (t.inEv >= 0) noteValue(L, W[id].val, t.id); // a promise needs a writer that may depend on its read
+  // A promise needs a writer that may depend on its read, and not a release (ownRelease).
+  if (t.inEv >= 0 && !isRel(order)) noteValue(L, W[id].val, t.id);
   markSpread();
   if (!Promises.empty()) fulfill(L, id);
   if (p == n) {
