@@ -369,6 +369,24 @@ ADBG_TEST(lb_late_sync_open_cxx) {
   ADBG_ASSERT(!(a == 1 && b == 1 && fz == 2), "read a write older than one that happens before");
 }
 
+// done's release is never promised to the acquire: r would run on and end
+// before the detached thread reads a from r's stack.
+// args lb_promised_release_cxx: --model c++
+ADBG_TEST(lb_promised_release_cxx) {
+  atomic<int> x{0}, y{0};
+  int b = 0;
+  thread r([&] {
+    int a = x.load(RLX);
+    atomic<int> done{0};
+    thread([&] { y.store(a + 1, RLX); done.store(1, memory_order_release); }).detach();
+    while (!done.load(memory_order_acquire)) {}
+  });
+  thread w([&] { b = y.load(RLX); x.store(1, RLX); });
+  w.join(); r.join();
+  ADBG_ASSERT(b == 0 || b == 1 || b == 2, "a value never written");
+  ADBG_REACHABLE(b == 2, "load buffering");
+}
+
 // A CAS succeeds on a later write although a visible write with the
 // expected value was already read by an RMW (x: 0, 1, 0, 5).
 // args lb_cas_taken_cxx: --model c++

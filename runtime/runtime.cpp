@@ -1341,8 +1341,8 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
 //  * once all are kept, the execution satisfies coherence, RMW atomicity
 //    (incoherent) and the seq_cst order (scCyclic). Failures found while
 //    promises are open are reported only then.
-// A keeping write that releases synchronizes with the readers that acquire
-// (lateSync).
+// A keeping write synchronizes with the readers that acquire only through a
+// release that came before them (lateSync).
 //
 // The rest prunes the search. Promises are for sb/rf cycles only: a later
 // write that does not depend on the read gives an execution the search
@@ -1588,6 +1588,11 @@ void orderKept(Loc &L, const Promise &p, int id) {
 // them: they would have seen it. Coherence is checked once all promises are
 // kept (see incoherent).
 bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
+  // A release after `at` would happen before what the thread ran since,
+  // including what the runtime does not see (a frame's end, say). The
+  // search reaches the execution by running the release first: what it
+  // releases is never promised, as in the promising semantics.
+  if (relEv > at) return false;
   Thread &t = *T[tid];
   for (uint32_t e = at + 1; e < S->nevents; ++e) {
     const Event &E = S->events[e];
