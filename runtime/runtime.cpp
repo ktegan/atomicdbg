@@ -136,6 +136,7 @@ struct Thread {
   int spinning = 0;    // SpinYield or SpinPure after rereading a value
   int spins = 0;       // times in a row a spinning thread was continued
   int freeSpins = 0;   // spin reads left before it yields again
+  bool staleRead = false; // read a stale value since the last reread
   uint64_t nwrites = 0, curStk = 0;
   char *frame = nullptr, *stackTop = nullptr; // instrumented code's stack: [frame, stackTop)
   int racy = 0;
@@ -1344,12 +1345,15 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
   else L.reads.push_back({t.id, clk, w});
   auto &lr = t.lastRead[L.addr];
   // Rereading the newest value at the same place with no write in between
-  // means the thread waits for another thread; let others run first.
+  // means the thread waits for another thread; let others run first. With a
+  // stale read since the last reread, the loop still has newer values to see.
   if (lr.src == src && lr.val == wr.val && lr.nw == t.nwrites && !e.stale) {
-    if (lr.stk == t.curStk) t.spinning = SpinPure;
+    if (lr.stk == t.curStk && !t.staleRead) t.spinning = SpinPure;
     else if (t.freeSpins > 0) --t.freeSpins;
     else t.spinning = SpinYield;
+    t.staleRead = false;
   }
+  if (e.stale) t.staleRead = true;
   lr = {wr.val, src, e.stale ? lr.stale + 1 : 0, w, t.curStk, t.nwrites};
 }
 

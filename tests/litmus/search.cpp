@@ -40,6 +40,15 @@ ADBG_TEST(loop_100_reads) {
   ADBG_ASSERT(sum == 0, "sum");
 }
 
+// Each iteration reads f stale, then v (newest, unchanged): the stale-read
+// bound ends the loop, not a livelock.
+ADBG_TEST(stale_then_unchanged_spin) {
+  atomic<int> f{1}, v{1};
+  thread t([&] { while (f.load(memory_order_acquire) && v.load(memory_order_acquire) == 1) {} });
+  f.store(0, memory_order_release);
+  t.join();
+}
+
 // T2 reads x before T1 runs (not stale), then two stale reads after seeing
 // y == 1: within --stale-repeat 2.
 ADBG_TEST(prune_keeps_stale_budget) {
