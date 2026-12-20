@@ -188,8 +188,11 @@ def control(kind, S, side, K):
                         f".detach(); while (!dn{K}.load(memory_order_acquire)) {{}} }}")
     if kind == "tls_ctor":
         bind = f"int a = *tp{K};" if side == "w" else f"int &b = *tp{K};"
+        # Function-local: a file's namespace-scope thread_locals are all
+        # constructed at the first use of any of them, before tp is set.
         return (f"static thread_local int *tp{K}; struct TC{K} {{ TC{K}() {{ {bind} {S} }} }}; "
-                f"static thread_local TC{K} tc{K};", "", f"tp{K} = &{A}; (void)&tc{K};")
+                f"static void tf{K}() {{ static thread_local TC{K} tc{K}; (void)&tc{K}; }}", "",
+                f"tp{K} = &{A}; tf{K}();")
     if kind == "exc_rethrow":
         return "", "", (f"{{ std::exception_ptr e{K}; std::thread([&] {{ try {{ throw 1; }} catch (...) "
                         f"{{ e{K} = std::current_exception(); }} }}).join(); "
