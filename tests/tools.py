@@ -101,6 +101,11 @@ def stuck_child_killed():
     return rc == 1 and "(hang" in out, out
 
 
+def c_global_name():
+    rc, out = adbg("check", FIX / "names" / "c_global.c")
+    return rc == 1 and "store relaxed  v = 1" in out, out
+
+
 def opt_flag():
     rc, out = adbg("check", ROOT / "tests" / "litmus" / "mp.cpp", "--test", "mp_release_acquire", "--opt", "-O1", "--quiet")
     return rc == 0 and "PASS" in out, out
@@ -247,7 +252,7 @@ def heap_identity():
     return "heap_in_threads  2 executions" in a and "heap_in_main  2 executions" in b, a + b
 
 
-CASES = [hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
+CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,

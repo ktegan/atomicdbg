@@ -365,6 +365,7 @@ extern "C" char *__cxa_demangle(const char *, char *, size_t *, int *);
 namespace {
 
 std::string demangle(const std::string &n) {
+  if (n.compare(0, 2, "_Z")) return n; // a C name: "v" would demangle as the type void
   int st = 0;
   char *d = __cxa_demangle(n.c_str(), nullptr, nullptr, &st);
   if (!d) return n;
