@@ -128,7 +128,7 @@ struct Thread {
   bool hasFenceRel = false;
   int fenceRelEv = -1;
   // The thread's last read of a location, to detect spin loops. stk and nw:
-  // the thread's stack hash and write count at that read.
+  // the thread's stack hash and write signature at that read.
   struct LastRead { uint64_t val; const char *src; int stale; int w; uint64_t stk, nw; }; // stale: in a row
   std::unordered_map<uintptr_t, LastRead> lastRead; // by location address
   struct Spurious { int n; uint64_t stk, nw; };
@@ -137,7 +137,12 @@ struct Thread {
   int spins = 0;       // times in a row a spinning thread was continued
   int freeSpins = 0;   // spin reads left before it yields again
   bool staleRead = false; // read a stale value since the last reread
-  uint64_t nwrites = 0, curStk = 0;
+  // Sum of hashes of what the thread's writes changed: a write of v over u at
+  // L adds h(L, v) - h(L, u), so a guard set and cleared again leaves it as
+  // it was. sigs: its last values.
+  uint64_t wsig = 0, curStk = 0;
+  uint64_t sigs[8] = {};
+  uint8_t nsig = 0;
   char *frame = nullptr, *stackTop = nullptr; // instrumented code's stack: [frame, stackTop)
   int racy = 0;
   WaitKind wait = WNone;
@@ -1003,10 +1008,17 @@ bool blockUntil(WaitKind k, const void *obj, const timespec *abs, clockid_t clk)
   return self->timedOut;
 }
 
-// Something changed that spinning threads may be waiting for.
-void progress() {
-  idleRounds = 0;
-  for (int i = 0; i < nthreads; ++i) T[i]->spinning = SpinNone, T[i]->spins = 0, T[i]->freeSpins = 0;
+// Something changed that spinning threads may be waiting for. A write that
+// only restores the writer's earlier state (`restorer`: a guard cleared after
+// a poll) leaves the writer spinning, and counts toward a livelock unless
+// another thread may be waiting for the value in between.
+void progress(const Thread *restorer = nullptr) {
+  for (int i = 0; i < nthreads; ++i) {
+    Thread &x = *T[i];
+    if (&x == restorer) continue;
+    if (!restorer || x.st == Runnable) idleRounds = 0;
+    x.spinning = SpinNone, x.spins = 0, x.freeSpins = 0;
+  }
 }
 
 // ---------------------------------------------------------------- events
@@ -1317,7 +1329,7 @@ std::vector<int> candidates(const Loc &L, const char *src, F keep) {
   auto lr = t.lastRead.find(L.addr);
   if (lr != t.lastRead.end() && lr->second.stale >= O.staleRepeat && c.size() > 1) {
     const auto &r = lr->second;
-    bool repeat = r.src == src && r.stk == t.curStk && r.nw == t.nwrites;
+    bool repeat = r.src == src && r.stk == t.curStk && r.nw == t.wsig;
     for (size_t i = 1; i < c.size(); ++i)
       if (!repeat || c[i] != r.w) S->capped |= CapStale;
     c.resize(1);
@@ -1348,14 +1360,14 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
   // Rereading the newest value at the same place with no write in between
   // means the thread waits for another thread; let others run first. With a
   // stale read since the last reread, the loop still has newer values to see.
-  if (lr.src == src && lr.val == wr.val && lr.nw == t.nwrites && !e.stale) {
+  if (lr.src == src && lr.val == wr.val && lr.nw == t.wsig && !e.stale) {
     if (lr.stk == t.curStk && !t.staleRead) t.spinning = SpinPure;
     else if (t.freeSpins > 0) --t.freeSpins;
     else t.spinning = SpinYield;
     t.staleRead = false;
   }
   if (e.stale) t.staleRead = true;
-  lr = {wr.val, src, e.stale ? lr.stale + 1 : 0, w, t.curStk, t.nwrites};
+  lr = {wr.val, src, e.stale ? lr.stale + 1 : 0, w, t.curStk, t.wsig};
 }
 
 // ---------------------------------------------------------------- load buffering
@@ -1549,7 +1561,7 @@ int readPromise(Loc &L, const std::vector<int> &H, int k, uint64_t v, int order,
   for (int j : H)
     if (j != k) Promises[k].before.push_back({Promises[j].id, fresh});
   auto &lr = t.lastRead[L.addr];
-  lr = {v, S->events[ev].src, lr.stale + 1, -1, t.curStk, t.nwrites};
+  lr = {v, S->events[ev].src, lr.stale + 1, -1, t.curStk, t.wsig};
   return k;
 }
 
@@ -1811,9 +1823,15 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = f
     W[rmwOf].rmwTaken = true;
   }
   uint64_t prevNewest = W[L.mo.back()].val;
-  // Writes that change the newest value end a spin. Plain writes count only
-  // through a later atomic write or unlock, which others must see first.
-  if (w.val != prevNewest) ++t.nwrites;
+  // Writes that change the newest value end a spin, unless they restore the
+  // writer's earlier state. Plain writes count only through a later atomic
+  // write or unlock, which others must see first.
+  bool restored = false;
+  if (w.val != prevNewest) {
+    t.wsig += mix(L.addr, w.val) - mix(L.addr, prevNewest);
+    restored = std::count(t.sigs, t.sigs + 8, t.wsig);
+    t.sigs[t.nsig++ % 8] = t.wsig;
+  }
   W.push_back(w);
   int id = W.size() - 1;
   int n = L.mo.size(), p = rmwOf >= 0 ? pos(L, rmwOf) + 1 : n;
@@ -1835,7 +1853,7 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = f
   if (!Promises.empty()) fulfill(L, id);
   if (p == n) {
     fromVal((void *)L.addr, W[id].val, L.size);
-    if (W[id].val != prevNewest) progress();
+    if (W[id].val != prevNewest) progress(restored ? &t : nullptr);
   }
   if (isRel(order)) t.vc.c[t.id]++;
   return id;
@@ -3115,7 +3133,7 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   auto c = candidates(L, src, [](int) { return true; });
   std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
   auto &sp = self->spurious[src];
-  bool repeat = sp.n && sp.stk == self->curStk && sp.nw == self->nwrites; // retry with nothing changed
+  bool repeat = sp.n && sp.stk == self->curStk && sp.nw == self->wsig; // retry with nothing changed
   for (int w : c) {
     bool match = W[w].val == e;
     if (match && !W[w].rmwTaken) opts.push_back({w, true});
@@ -3138,7 +3156,7 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   uint32_t k = choose(opts.size() + pv.size(), ChRead);
   if (k >= opts.size()) {
     auto [v, j, ok] = pv[k - opts.size()];
-    sp = {ok || v != e ? 0 : sp.n + 1, self->curStk, self->nwrites};
+    sp = {ok || v != e ? 0 : sp.n + 1, self->curStk, self->wsig};
     access((uintptr_t)p, n, ok, true, src);
     int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : v, src);
     S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
@@ -3152,7 +3170,7 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   }
   auto [w, ok] = opts[k];
   boundBy(L, H, w);
-  sp = {ok || W[w].val != e ? 0 : sp.n + 1, self->curStk, self->nwrites};
+  sp = {ok || W[w].val != e ? 0 : sp.n + 1, self->curStk, self->wsig};
   access((uintptr_t)p, n, ok, true, src);
   int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : W[w].val, src);
   S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
@@ -3620,8 +3638,8 @@ static int condWait(pthread_cond_t *c, pthread_mutex_t *m, const timespec *abs, 
   auto &sp = t.spurious[(const char *)c];
   bool spurious = false;
   if (sp.n < O.spurious) spurious = choose(2, ChWake) == 1;
-  else if (sp.stk != t.curStk || sp.nw != t.nwrites) S->capped |= CapSpurious;
-  sp = {spurious ? sp.n + 1 : 0, t.curStk, t.nwrites};
+  else if (sp.stk != t.curStk || sp.nw != t.wsig) S->capped |= CapSpurious;
+  sp = {spurious ? sp.n + 1 : 0, t.curStk, t.wsig};
   bool timeout = !spurious && blockUntil(WCond, c, abs, clk);
   mutexLock(m, src, isRecursive(m));
   return timeout ? ETIMEDOUT : 0;

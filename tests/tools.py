@@ -145,7 +145,7 @@ def graphs_consistent_cxx():
 def promise_events_limit():
     # the cap is off by default and reported when it cut a search
     lb = ROOT / "tests" / "litmus" / "lb.cpp"
-    a = ["check", lb, "--test", "lb_acq_rel_cxx", "--model", "c++", "--bound", "-1"]
+    a = ["check", lb, "--test", "lb_one_acq_cxx", "--model", "c++", "--bound", "-1"]
     _, off = adbg(*a)
     _, on = adbg(*a, "--promise-events", "3")
     return "(exhaustive)" in off and "exhaustive up to 3 events" in on and "(--promise-events)" in on, off + on
