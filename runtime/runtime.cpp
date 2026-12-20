@@ -520,12 +520,12 @@ void writeGraph() {
   close(fd);
 }
 
-// The child writes a byte here just before it exits, so the explorer can go
-// on while the kernel tears the child down.
+// The child writes its pid here just before it exits, so the explorer can
+// go on while the kernel tears the child down.
 int doneFd[2] = {-1, -1};
 void signalDone() {
-  char c = 0;
-  if (doneFd[1] >= 0) real_syscall(SYS_write, doneFd[1], &c, 1);
+  pid_t me = (pid_t)real_syscall(SYS_getpid);
+  if (doneFd[1] >= 0) real_syscall(SYS_write, doneFd[1], &me, sizeof me);
 }
 
 bool foundBefore();
@@ -2612,13 +2612,22 @@ void runOne(const Test &t, int outFd) {
     else ++i;
   pid_t pid = fork();
   if (pid == 0) runChild(t, outFd);
-  char c;
+  // Pids from other children (one killed just after it wrote) are skipped.
+  auto doneNow = [&] {
+    bool mine = false;
+    for (pid_t who; read(doneFd[0], &who, sizeof who) == sizeof who;) mine |= who == pid;
+    return mine;
+  };
   if (int pfd = doneFd[0] < 0 ? -1 : (int)syscall(SYS_pidfd_open, pid, 0); pfd >= 0) {
     pollfd p[2] = {{doneFd[0], POLLIN, 0}, {pfd, POLLIN, 0}};
     // The child's alarm normally ends it; this catches a child stuck where
     // the alarm cannot (its handler is not async-signal-safe).
     int ms = O.timeoutSec > 0 ? (O.timeoutSec + 10) * 1000 : -1, n;
-    while ((n = poll(p, 2, ms)) < 0 && errno == EINTR) {}
+    bool done = false;
+    do {
+      while ((n = poll(p, 2, ms)) < 0 && errno == EINTR) {}
+      done = n > 0 && doneNow();
+    } while (n > 0 && !done && !(p[1].revents & POLLIN));
     close(pfd);
     if (n == 0) {
       kill(pid, SIGKILL);
@@ -2627,11 +2636,15 @@ void runOne(const Test &t, int outFd) {
       snprintf(S->msg, sizeof S->msg, "execution did not finish within the timeout and was killed");
       return;
     }
-    if (read(doneFd[0], &c, 1) == 1) { exiting[nexiting++] = pid; return; }
+    if (done) {
+      exiting[nexiting++] = pid;
+      if (S->status == StError && S->msg[0] == 0) snprintf(S->msg, sizeof S->msg, "execution signalled its end without a result");
+      return;
+    }
   }
   int ws = 0;
   waitpid(pid, &ws, 0);
-  if (doneFd[0] >= 0) while (read(doneFd[0], &c, 1) == 1) {}
+  if (doneFd[0] >= 0) doneNow();
   if (S->status == StError && S->msg[0] == 0)
     snprintf(S->msg, sizeof S->msg, "execution ended unexpectedly (%s)",
              WIFSIGNALED(ws) ? strsignal(WTERMSIG(ws)) : "exit without finishing the test");
