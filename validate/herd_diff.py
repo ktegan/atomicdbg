@@ -22,6 +22,7 @@ import asm, axioms, litmus
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CATS = {"rc11": "rc11-cpp20.cat", "c++": "cpp20-promising.cat"}
 CHUNK = 40
+RMW = re.compile(r"\batomic_(exchange|fetch_|compare_exchange)")  # the hardware models differ only in RMWs
 TIMEOUT = 3600  # seconds for one adbg run (a chunk, or one test)
 CHECKERS = None  # process pool for check_graphs: the axioms are pure Python
 
@@ -168,8 +169,8 @@ def main():
                     help="JSON lines of finished results, appended as they finish and reused by a rerun "
                          "(atomicdbg's only at the same git revision with a clean tree)")
     ap.add_argument("--adbg-from", metavar="REPORT",
-                    help="take atomicdbg's results from an earlier --report of the same model instead of running it "
-                         "(the hardware names all mean --model mca)")
+                    help="take atomicdbg's results for tests without RMWs from an earlier --report of another "
+                         "hardware model instead of running them (they differ only in RMWs)")
     a = ap.parse_args()
     if a.arch: a.model = a.arch
     cat = a.cat or (None if a.arch else CATS[a.model])
@@ -204,21 +205,20 @@ def main():
         adbg = {}
         for tag, (_, f, _) in tests.items():
             if (r := cache.get("adbg", f)) is not None: adbg[tag] = r
-        tags = [t for t in tests if t not in adbg]
-        chunks = [tags[i:i + CHUNK] for i in range(0, len(tags), CHUNK)]
         if a.adbg_from:
             old = json.loads(pathlib.Path(a.adbg_from).read_text())["results"]
-            for tag, (t, _, _) in tests.items():
-                if r := old.get(t["name"]):
+            for tag, (t, f, _) in tests.items():
+                if tag not in adbg and not RMW.search(f.read_text()) and (r := old.get(t["name"])):
                     adbg[tag] = dict(status=r["adbg_status"], states={state(x) for x in r["adbg"]}, how=r.get("adbg_how") or "exhaustive")
-        else:
-            af = [ex.submit(run_adbg, [(t, tests[t][2]) for t in c], a.model, pathlib.Path(tmp), not a.no_check) for c in chunks]
-            for x in concurrent.futures.as_completed(af):
-                r = x.result()
-                adbg["_unreadable"] = adbg.get("_unreadable", 0) + r.pop("_unreadable", 0)
-                for t, v in r.items():
-                    if t in tests: cache.put("adbg", tests[t][1], v)
-                adbg.update(r)
+        tags = [t for t in tests if t not in adbg]
+        chunks = [tags[i:i + CHUNK] for i in range(0, len(tags), CHUNK)]
+        af = [ex.submit(run_adbg, [(t, tests[t][2]) for t in c], a.model, pathlib.Path(tmp), not a.no_check) for c in chunks]
+        for x in concurrent.futures.as_completed(af):
+            r = x.result()
+            adbg["_unreadable"] = adbg.get("_unreadable", 0) + r.pop("_unreadable", 0)
+            for t, v in r.items():
+                if t in tests: cache.put("adbg", tests[t][1], v)
+            adbg.update(r)
         hres = {t: x.result() for t, x in hf.items()}
 
     counts, diffs, results = {}, [], {}
