@@ -24,7 +24,8 @@ enum EvKind : uint8_t {
   EvSpawn, EvStart, EvEnd, EvJoin, EvLock, EvUnlock, EvWait, EvNotify, EvAssert, EvFree,
 };
 
-enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, CapCert = 16, CapPromise = 32, CapLateSync = 64 };
+enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, CapCert = 16, CapPromise = 32, CapLateSync = 64,
+                     CapUnconfirmed = 128 };
 enum Status : int32_t { StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang, StBound, StError, StRedundant,
                        StCert }; // StCert: stopped for a certification (Shared::certReq)
 
@@ -47,7 +48,7 @@ struct Event {
   uint64_t addr, size;
   uint64_t value;     // value read or written
   uint64_t old;       // rmw: value before the update
-  int32_t rf;         // load/rmw: event that wrote the value read (-1 = initial value)
+  int32_t rf;         // load/rmw: event that wrote the value read (-1 = initial value, -2 = a promise not yet kept)
   int32_t sync;       // event this one synchronizes with (release, unlock, spawn, thread end), -1 none
   int32_t moNext;     // write: next write to the same location in modification order, -1 none
   int32_t other;      // join/spawn: other thread id
@@ -126,6 +127,7 @@ struct Shared {
   uint64_t hbChecks;            // happens-before query: B events checked, all executions
   bool boundHit;                // the preemption bound cut off some schedule
   uint8_t capped;               // Cap* limits that cut off some choice
+  bool promisesOpen;            // after the last operation, some promise was not yet kept
 
   uint32_t nevents, nlocs;
   uint64_t steps;
