@@ -127,16 +127,16 @@ struct Thread {
   VC fenceRel;         // clock at the last release fence
   bool hasFenceRel = false;
   int fenceRelEv = -1;
-  // The thread's last read of a location, to detect spin loops. stk and nw:
-  // the thread's stack hash and write signature at that read.
-  struct LastRead { uint64_t val; const char *src; int stale; int w; uint64_t stk, nw; }; // stale: in a row
+  // The thread's last read of a location, to detect spin loops. stk, nw and
+  // ns: the thread's stack hash, write signature and stale read count then.
+  struct LastRead { uint64_t val; const char *src; int stale; int w; uint64_t stk, nw, ns; }; // stale: in a row
   std::unordered_map<uintptr_t, LastRead> lastRead; // by location address
   struct Spurious { int n; uint64_t stk, nw; };
   std::unordered_map<const char *, Spurious> spurious; // weak CAS site -> spurious failures in a row
   int spinning = 0;    // SpinYield or SpinPure after rereading a value
   int spins = 0;       // times in a row a spinning thread was continued
   int freeSpins = 0;   // spin reads left before it yields again
-  bool staleRead = false; // read a stale value since the last reread
+  uint64_t nstale = 0;     // stale and promised reads
   // Sum of hashes of what the thread's writes changed: a write of v over u at
   // L adds h(L, v) - h(L, u), so a guard set and cleared again leaves it as
   // it was. sigs: its last values.
@@ -1359,15 +1359,15 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
   auto &lr = t.lastRead[L.addr];
   // Rereading the newest value at the same place with no write in between
   // means the thread waits for another thread; let others run first. With a
-  // stale read since the last reread, the loop still has newer values to see.
+  // stale read since the last read of the location, the loop still has newer
+  // values to see.
   if (lr.src == src && lr.val == wr.val && lr.nw == t.wsig && !e.stale) {
-    if (lr.stk == t.curStk && !t.staleRead) t.spinning = SpinPure;
+    if (lr.stk == t.curStk && lr.ns == t.nstale) t.spinning = SpinPure;
     else if (t.freeSpins > 0) --t.freeSpins;
     else t.spinning = SpinYield;
-    t.staleRead = false;
   }
-  if (e.stale) t.staleRead = true;
-  lr = {wr.val, src, e.stale ? lr.stale + 1 : 0, w, t.curStk, t.wsig};
+  t.nstale += e.stale;
+  lr = {wr.val, src, e.stale ? lr.stale + 1 : 0, w, t.curStk, t.wsig, t.nstale};
 }
 
 // ---------------------------------------------------------------- load buffering
@@ -1561,7 +1561,7 @@ int readPromise(Loc &L, const std::vector<int> &H, int k, uint64_t v, int order,
   for (int j : H)
     if (j != k) Promises[k].before.push_back({Promises[j].id, fresh});
   auto &lr = t.lastRead[L.addr];
-  lr = {v, S->events[ev].src, lr.stale + 1, -1, t.curStk, t.wsig};
+  lr = {v, S->events[ev].src, lr.stale + 1, -1, t.curStk, t.wsig, ++t.nstale};
   return k;
 }
 
