@@ -26,10 +26,11 @@ the write after it returns, the write in the next loop iteration).
       covering arrays of all two- and three-way combinations of all factors.
       --mutant plants an analysis bug (ADBG_ANALYSIS_MUTANT): prunes show
       that the probes can see it.
-  hard.py dynamic OUTDIR [--plan ...] [--limit N]
+  hard.py dynamic OUTDIR [--plan ...] [--limit N] [--only I,J] [--with VALUES]
       run probes with and without the analysis (validate/fuzz.py's
       differential, unbounded): the flow must happen (some outcome has b > 0)
-      and the runs must agree.
+      and the runs must agree. OUTDIR/done.jsonl records finished probes; a
+      rerun into the same OUTDIR skips them.
   hard.py print PLAN INDEX       print one probe
   hard.py count                  number of probes in each plan
 """
@@ -556,6 +557,31 @@ def run_dynamic(a):
     if a.limit: fs = fs[:a.limit]
     stats = {"probes": 0, "same": 0, "flow_seen": 0, "no_flow": [], "diffs": [], "inconclusive": 0, "fail": {}, "errors": 0}
     t0 = time.time()
+    todo = [int(x) for x in a.only.split(",")] if a.only else range(len(fs))
+    if a.with_values:
+        want = set(a.with_values.split(","))
+        todo = [i for i in todo if want & set(fs[i].values())]
+
+    # done.jsonl: one record per finished probe, replayed on a rerun into the same OUTDIR.
+    def account(r):
+        i = r["index"]
+        stats["probes"] += 1
+        if r["error"]: stats["errors"] += 1; return
+        if r["diffs"]: stats["diffs"].append({"index": i, "factors": fs[i], "diff": r["diffs"]})
+        for t in r["tests"]:
+            if t["inconclusive"]: stats["inconclusive"] += 1; continue
+            if t["status"] != "ok": stats["fail"].setdefault(t["status"], []).append(i); continue
+            if not r["diffs"]: stats["same"] += 1
+            if t["flow"]: stats["flow_seen"] += 1
+            else: stats["no_flow"].append({"index": i, "factors": fs[i], "outcomes": t["outcomes"]})
+    journal = out / "done.jsonl"
+    done = set()
+    if journal.exists():
+        for l in journal.read_text().splitlines():
+            try: r = json.loads(l)
+            except ValueError: continue  # a line cut off by a restart
+            if r["index"] not in done: done.add(r["index"]); account(r)
+    todo = [i for i in todo if i not in done]
 
     def one(i):
         p = Probe(fs[i], i)
@@ -566,31 +592,28 @@ def run_dynamic(a):
         res, diffs, outs = fuzz.differential(path, ["--bound", "-1", "--max-execs", "200000", "--timeout", "120"], os.environ.copy(), a.timeout)
         return i, path, res, diffs, outs
 
-    with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
-        for i, path, res, diffs, outs in ex.map(one, [int(x) for x in a.only.split(",")] if a.only else range(len(fs))):
-            stats["probes"] += 1
-            if res is None or (not res and not diffs):
-                stats["errors"] += 1
+    with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex, journal.open("a") as jf:
+        for i, path, res, diffs, outs in ex.map(one, todo):
+            rec = {"index": i, "error": res is None or (not res and not diffs), "diffs": diffs or [], "tests": []}
+            if rec["error"]:
                 (out / f"error_{i}.txt").write_text(str(outs[0])[-4000:] + "\n----\n" + str(outs[1])[-4000:])
-                continue
-            if diffs:
-                stats["diffs"].append({"index": i, "factors": fs[i], "diff": diffs})
-                (out / f"diff_{i}.txt").write_text(str(outs[0])[-6000:] + "\n----\n" + str(outs[1])[-6000:])
-            keep = bool(diffs)
-            for t, r in res.items():
-                if r.get("inconclusive"): stats["inconclusive"] += 1; continue
-                s = r["slow"]
-                if s["status"] != "ok":
-                    stats["fail"].setdefault(s["status"], []).append(i)
-                    keep = True
-                    continue
-                if not diffs: stats["same"] += 1
-                if any(re.search(r"\bbt?=[12]\b", o) for o in s["outcomes"]): stats["flow_seen"] += 1
-                else: stats["no_flow"].append({"index": i, "factors": fs[i], "outcomes": s["outcomes"]})
-            if path.exists() and not keep: path.unlink()
+            else:
+                if diffs: (out / f"diff_{i}.txt").write_text(str(outs[0])[-6000:] + "\n----\n" + str(outs[1])[-6000:])
+                for t, r in res.items():
+                    s = r.get("slow", {})
+                    rec["tests"].append({"inconclusive": bool(r.get("inconclusive")), "status": s.get("status"),
+                                         "flow": any(re.search(r"\bbt?=[12]\b", o) for o in s.get("outcomes", [])),
+                                         "outcomes": s.get("outcomes", [])})
+            keep = bool(diffs) or any(t["status"] != "ok" and not t["inconclusive"] for t in rec["tests"])
+            if path.exists() and not keep and not rec["error"]: path.unlink()
+            jf.write(json.dumps(rec) + "\n"); jf.flush()
+            account(rec)
             (out / "dynamic.json").write_text(json.dumps(dict(stats, elapsed_s=round(time.time() - t0)), indent=1))
             print(f"{time.time() - t0:7.0f}s probes {stats['probes']} same {stats['same']} flow {stats['flow_seen']} "
                   f"diffs {len(stats['diffs'])} noflow {len(stats['no_flow'])} errors {stats['errors']}", flush=True)
+    (out / "dynamic.json").write_text(json.dumps(dict(stats, elapsed_s=round(time.time() - t0)), indent=1))
+    print(f"done: probes {stats['probes']} same {stats['same']} flow {stats['flow_seen']} diffs {len(stats['diffs'])} "
+          f"noflow {len(stats['no_flow'])} errors {stats['errors']}", flush=True)
     return stats
 
 
@@ -606,6 +629,8 @@ def main():
     p.add_argument("--batch", type=int, default=60)
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--only", help="comma-separated probe indices (dynamic)")
+    p.add_argument("--with", dest="with_values", metavar="VALUES",
+                   help="only probes with one of these comma-separated factor values (dynamic)")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--mutant", type=int, default=0)
     p.add_argument("--timeout", type=int, default=600)
