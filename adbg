@@ -130,6 +130,7 @@ def runtime_args(args):
     if args.json: a += ["--json", args.json]
     if getattr(args, "graphs", None): a += ["--graphs", args.graphs]
     if args.quiet: a.append("--quiet")
+    if getattr(args, "stats", False): a.append("--stats")
     if getattr(args, "no_promise_analysis", False): a.append("--no-promise-analysis")
     if getattr(args, "fail_if_not_safe", False): a.append("--fail-if-not-safe")
     for spec in ignore_specs(args): a += ["--ignore", spec]
@@ -376,6 +377,7 @@ def add_run(p):
     p.add_argument("--graphs", metavar="FILE",
                    help="append each execution's graph to FILE, one JSON object per line (see validate/check.py)")
     p.add_argument("--quiet", action="store_true")
+    p.add_argument("--stats", action="store_true", help="count runs: executions, discarded runs by reason, certification runs")
 
 
 def main():

@@ -97,6 +97,8 @@ parallel, longest first by the times of the previous run.
   search varies the latest choices first, so one cut off by `--max-execs`
   or `--time` has barely varied the early ones, and says so; `--random`
   samples all of them.
+- `--stats`: after each test, count the discarded runs by reason, and the
+  runs spent certifying promises. For finding where a slow search goes.
 - `--stale-repeat N`: how many stale reads of one location a thread may make
   in a row, default 2.
 - `--promise-events N`: with `--model c++` and the models built on it, drop

@@ -174,6 +174,7 @@ struct Options {
   std::string test;          // only run this test
   std::string model = "rc11"; // --model as given
   bool quiet = false;
+  bool stats = false; // --stats: count runs by what became of them
   std::vector<std::string> ignore; // --ignore specs
 };
 
