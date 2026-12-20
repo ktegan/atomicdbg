@@ -93,7 +93,10 @@ parallel, longest first by the times of the previous run.
   2, ... until the search is exhaustive or the time runs out. Overrides
   `--bound`.
 - `--random N`: sample N random executions instead of searching exhaustively.
-- `--max-steps`, `--max-execs`, `--timeout`: limits on executions.
+- `--max-steps`, `--max-execs`, `--timeout`: limits on executions. The
+  search varies the latest choices first, so one cut off by `--max-execs`
+  or `--time` has barely varied the early ones, and says so; `--random`
+  samples all of them.
 - `--stale-repeat N`: how many stale reads of one location a thread may make
   in a row, default 2.
 - `--promise-events N`: with `--model c++` and the models built on it, drop

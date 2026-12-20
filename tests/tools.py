@@ -208,6 +208,14 @@ def analysis_keep_before_unknown_code():
     return "PASS  keep_before_unknown_code" in out and "a=1; b=2;" in out.replace("b=2; a=1;", "a=1; b=2;"), out
 
 
+def cutoff_warning():
+    # a search cut off by --max-execs says how little of it it covered; an exhaustive one does not
+    f = ROOT / "examples" / "seqlock_test.cpp"
+    _, cut = adbg("check", f, "--test", "seqlock_with_fences", "--max-execs", 20, "--quiet")
+    _, full = adbg("check", f, "--test", "seqlock_with_fences", "--quiet")
+    return "WARNING: the search was cut off" in cut and "(exhaustive" in full and "WARNING" not in full, cut + full
+
+
 def analysis_library_and_integer_pointers():
     # error categories' virtual calls, and integers converted to pointers before
     # the stores that give them pointees, are followed (pruned at -O0 and -O2)
@@ -237,4 +245,4 @@ CASES = [hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, wea
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_keep_before_unknown_code,
-         analysis_containers_and_exit, analysis_library_and_integer_pointers, heap_identity, stuck_child_killed]
+         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, heap_identity, stuck_child_killed]
