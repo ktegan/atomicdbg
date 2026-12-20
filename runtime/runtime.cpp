@@ -2505,6 +2505,7 @@ bool parseArgs(int argc, char **argv) {
     else if (a == "--graphs") O.graphs = next();
     else if (a == "--coverage") O.coverage = next();
     else if (a == "--quiet") O.quiet = true;
+    else if (a == "--stats") O.stats = true;
     else if (a == "--ignore") {
       std::string s = next(), kind = s.substr(0, s.find(':'));
       bool ok = s == kIgnoreNotify || kind == "*";
@@ -2564,6 +2565,17 @@ bool mergeFutures() {
 
 constexpr int kMaxRounds = 8;
 constexpr int kCertRuns = 64; // executions one certification may try
+uint64_t certRuns, certifications;
+// --stats: discarded runs by reason, and certification runs.
+struct Discarded { char why[sizeof S->msg]; uint64_t n; } discarded[32];
+void noteDiscarded(const char *why) {
+  for (Discarded &d : discarded)
+    if (!d.n || !strcmp(d.why, why)) {
+      if (!d.n) snprintf(d.why, sizeof d.why, "%s", why);
+      ++d.n;
+      return;
+    }
+}
 
 // Runs one execution with the current choice prefix.
 void runOne(const Test &t, int outFd) {
@@ -2633,9 +2645,11 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
   S->certifying = true;
   S->random = false;
   S->prefixLen = q.n0;
+  ++certifications;
   for (int runs = 0;; ++runs) {
     if (runs == kCertRuns) { capped |= CapCert; break; }
     runOne(t, outFd);
+    ++certRuns;
     if ((ok = S->certOk)) break;
     int i = (int)S->nchoices - 1;
     while (i >= (int)q.n0 && S->choices[i].idx + 1 >= S->choices[i].count) --i;
@@ -2681,8 +2695,10 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
     }
     if (S->status != StRedundant || S->ignoredDrop) // count executions each --ignore spec matched
       for (size_t k = 0; k < O.ignore.size(); ++k) S->ignored[k] += S->ignoredNow >> k & 1;
-    if (S->status == StRedundant) ++r.redundant; // explored before, or no valid seq_cst order
-    else ++r.execs;
+    if (S->status == StRedundant) { // explored before, or no valid seq_cst order
+      ++r.redundant;
+      if (O.stats) noteDiscarded(S->msg);
+    } else ++r.execs;
     if (S->status == StBound) ++r.pruned;
     else if (S->status != StOk && S->status != StRedundant) { r.failed = true; return; }
     if (S->random) {
@@ -2798,6 +2814,13 @@ bool explore(const Test &t, int outFd) {
   if (!S->random && !complete)
     printf("      WARNING: the search was cut off and varied mostly the executions' last choices; "
            "--random N samples them all\n");
+  if (O.stats) {
+    printf("      runs: %lu executions, %lu discarded, %lu certification runs for %lu certifications\n",
+           (unsigned long)r.execs, (unsigned long)r.redundant, (unsigned long)certRuns, (unsigned long)certifications);
+    std::sort(std::begin(discarded), std::end(discarded), [](auto &a, auto &b) { return a.n > b.n; });
+    for (const Discarded &d : discarded)
+      if (d.n) printf("        %lu discarded: %s\n", (unsigned long)d.n, d.why);
+  }
   if (S->noutcomes && !O.quiet) {
     printf("      %u outcome%s%s:\n", S->noutcomes, S->noutcomes == 1 ? "" : "s",
            S->outcomesFull ? " (table full, more exist)" : "");

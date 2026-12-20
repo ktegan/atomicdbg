@@ -216,6 +216,13 @@ def cutoff_warning():
     return "WARNING: the search was cut off" in cut and "(exhaustive" in full and "WARNING" not in full, cut + full
 
 
+def stats_counts():
+    # --stats splits the runs the same way the summary counts them, and does not change the search
+    a, b = analysis("heap_in_threads"), analysis("heap_in_threads", "--stats")
+    return ("heap_in_threads  2 executions" in a and "runs: 2 executions, " in b
+            and "discarded: reached an already explored state" in b), a + b
+
+
 def analysis_library_and_integer_pointers():
     # error categories' virtual calls, and integers converted to pointers before
     # the stores that give them pointees, are followed (pruned at -O0 and -O2)
@@ -245,4 +252,4 @@ CASES = [hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, wea
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_keep_before_unknown_code,
-         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, heap_identity, stuck_child_killed]
+         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed]
