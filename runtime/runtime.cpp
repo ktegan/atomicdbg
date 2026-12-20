@@ -1453,9 +1453,12 @@ bool promiseBudget(const Loc &L) {
 // Values a new promise may give: offered ones that no candidate or joinable
 // promise J has, written by a thread that may still write. An access after
 // the open promises H starts one only if fewer than --stale-repeat.
+bool unpromisedLoad; // this execution loaded a location that takes no promises
+
 std::vector<uint64_t> futureVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
                                  const std::vector<int> &J) {
   std::vector<uint64_t> r;
+  if (O.cxx && (L.racy || L.size > 8)) unpromisedLoad = true;
   if (!O.cxx || readNoPromises || soloMask || L.racy || L.size > 8) return r;
   if (!promiseBudget(L) || (int)H.size() >= O.staleRepeat) {
     if (findSet(S->futures, L.addr, L.size, false)) S->capped |= CapStale;
@@ -1592,7 +1595,12 @@ bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
   // including what the runtime does not see (a frame's end, say). The
   // search reaches the execution by running the release first: what it
   // releases is never promised, as in the promising semantics.
-  if (relEv > at) return false;
+  // The cycle then needs a promise at another read; loads of 16-byte or
+  // racy locations take none, so with such loads the search is not complete.
+  if (relEv > at) {
+    if (unpromisedLoad) S->capped |= CapLateSync;
+    return false;
+  }
   Thread &t = *T[tid];
   for (uint32_t e = at + 1; e < S->nevents; ++e) {
     const Event &E = S->events[e];
@@ -2792,6 +2800,7 @@ bool explore(const Test &t, int outFd) {
                                  " rounds for later writes (--model c++)");
   add(S->capped & CapPromise, std::to_string(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
   add(S->capped & CapCert, std::to_string(kCertRuns) + " executions per certification (--model c++)");
+  add(S->capped & CapLateSync, "releases not promised to acquires (16-byte and racy loads take no promises)");
   std::string how = S->random ? "random sample"
                     : exhaustive ? "exhaustive"
                     : complete && !lim.empty() ? "exhaustive up to " + lim

@@ -252,8 +252,11 @@ ADBG_TEST(lb_through_mutex_cxx) {
 }
 
 // Three-thread load buffering with one release/acquire pair is allowed:
-// unlike lb_one_acq_cxx, no read happens before the write it reads.
+// unlike lb_one_acq_cxx, no read happens before the write it reads. Not
+// reached: the release is not promised, and 16-byte loads take no promises
+// (the result says the search is not complete).
 // args lb3_one_acq_cxx: --model c++
+// expect lb3_one_acq_cxx: assertion
 ADBG_TEST(lb3_one_acq_cxx) {
   atomic<int> x{0};
   atomic<P16> y{P16{0, 0}}, z{P16{0, 0}};
@@ -266,8 +269,10 @@ ADBG_TEST(lb3_one_acq_cxx) {
 }
 
 // The RMW's write is read by an acquire load before the release store it
-// read executes; that load synchronizes with the store.
+// read executes, which would synchronize with the store. Not reached, as
+// for lb3_one_acq_cxx.
 // args lb_rmw_release_early_cxx: --model c++
+// expect lb_rmw_release_early_cxx: assertion
 ADBG_TEST(lb_rmw_release_early_cxx) {
   atomic<int> x{0};
   atomic<P16> y{P16{0, 0}}, z{P16{0, 0}};
