@@ -366,8 +366,11 @@ or RISC-V as compiled.
     of a preemption. A timeout advances the clock to the deadline; reading a
     clock twice with nothing in between advances it by 1 ms.
   - **Spinning:** a thread that reads the newest value at the same place
-    again, with no atomic write of its own in between that changed a value,
-    is spinning and yields. If its stack is unchanged too, running it again
+    again, with no atomic write of its own in between that changed a value
+    for good, is spinning and yields. Writes that restore what the thread
+    wrote before (a guard set and cleared around each poll) do not count;
+    they still let other threads run, since one may be waiting for the
+    value in between. If its stack is unchanged too, running it again
     would only repeat itself, so it waits until another thread makes
     progress; when no thread can, the execution is a livelock. Otherwise it
     may continue at the cost of a preemption, which pays for up to 64 more

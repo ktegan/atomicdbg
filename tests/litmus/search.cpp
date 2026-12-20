@@ -49,6 +49,52 @@ ADBG_TEST(stale_then_unchanged_spin) {
   t.join();
 }
 
+// The waiter sets and clears a guard around each poll (a debug-build
+// reentrancy check): a spin, so it yields to the thread it waits for.
+ADBG_TEST(guard_spin) {
+  atomic<bool> busy{false};
+  atomic<int> ready{0};
+  thread t([&] { ready.store(1, memory_order_release); });
+  for (;;) {
+    busy.store(true, memory_order_relaxed);
+    int r = ready.load(memory_order_acquire);
+    busy.store(false, memory_order_relaxed);
+    if (r) break;
+  }
+  t.join();
+}
+
+// A guard spinner with nothing to wait for is a livelock.
+// expect guard_spin_forever: livelock
+ADBG_TEST(guard_spin_forever) {
+  atomic<bool> busy{false};
+  atomic<int> ready{0};
+  while (true) {
+    busy.store(true, memory_order_relaxed);
+    int r = ready.load(memory_order_acquire);
+    busy.store(false, memory_order_relaxed);
+    if (r) break;
+  }
+}
+
+// T waits to see the guard set, which happens only inside the spinner's
+// loop: not a livelock.
+ADBG_TEST(guard_spin_watched) {
+  atomic<bool> busy{false};
+  atomic<int> ready{0};
+  thread t([&] {
+    while (!busy.load(memory_order_relaxed)) {}
+    ready.store(1, memory_order_release);
+  });
+  for (;;) {
+    busy.store(true, memory_order_relaxed);
+    int r = ready.load(memory_order_acquire);
+    busy.store(false, memory_order_relaxed);
+    if (r) break;
+  }
+  t.join();
+}
+
 // T2 reads x before T1 runs (not stale), then two stale reads after seeing
 // y == 1: within --stale-repeat 2.
 ADBG_TEST(prune_keeps_stale_budget) {
