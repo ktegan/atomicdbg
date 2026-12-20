@@ -289,11 +289,13 @@ or RISC-V as compiled.
       `ADBG_REACHABLE` hits found while a promise is open count only then;
       a thread with a data race goes on, other failures stop it.
 
-    If the keeping write releases, each reader that acquires (by the read, a
-    later acquire fence, or an acquire read of an RMW's write in its release
-    sequence) synchronizes with it when it runs, unless that thread has
-    released something since, or a plain access of it since conflicts with
-    what the write's thread did before it (that access would have seen it).
+    As in the promising semantics, a write that releases through its own
+    thread after the first read (a release write, or one after a release
+    fence) never keeps a promise: Arm, POWER and RISC-V keep the thread's
+    earlier reads before it, so load buffering needs a relaxed write on the
+    cycle. A keeping write that carries an earlier release (through its
+    release sequence) synchronizes with each reader that acquires only if
+    that release came before the acquire.
 
     The rest is pruning. Promises are only for cycles, where the keeping
     write may depend on the read through program order and reads-from (a
@@ -410,20 +412,16 @@ or RISC-V as compiled.
   writes that have already executed, so the load-buffering outcome
   (`r1 = r2 = 1` in LB) is never produced, although the C++ standard allows
   it. With `--model c++`:
-  - loads over 8 bytes never read later writes;
-  - a thread that acquires from a later releasing write must not have
-    released anything since (a release store or fence, unlock, wait,
-    notify or spawn), and runs on to its next atomic operation before that
-    write: an execution where a plain access in between needs the write's
-    history (data written before the release) is missed, as plain accesses
-    are not scheduling points;
+  - loads of racy scopes and of atomics over 16 bytes never read later
+    writes (a search that may have needed it says it is not complete);
   - certification is close to, not the same as, the promising semantics:
     the writing thread runs alone reading only executed writes, at most 64
     executions are tried (the output says if that cut anything off), and
     it is checked once, at the first read. The C++ standard's axioms alone,
     without its recommendation against out-of-thin-air values, allow more:
     for example a cycle through release/acquire or a mutex whose keeping
-    write copies a value read after the cycle; no hardware produces these;
+    write copies a value read after the cycle, or one closed only by a
+    release write; no hardware produces these;
   - a value written only in an execution that reads it from itself (a
     self-justifying cycle) is never offered;
   - each round of values searches all executions again, and a promise

@@ -322,15 +322,16 @@ ADBG_TEST(lb3_one_acq_wide_cxx) {
 // read executes. Every other write in the cycle copies a value read in it,
 // so no thread running alone writes it: only a promise of the release
 // would do, and as in the promising semantics releases are not promised.
+// (With 16-byte y and z the search takes 10 minutes and gives the same.)
 // args lb_rmw_release_early_cxx: --model c++
 ADBG_TEST(lb_rmw_release_early_cxx) {
   atomic<int> x{0};
-  atomic<P16> y{P16{0, 0}}, z{P16{0, 0}};
+  atomic<P32> y{P32{0, 0}}, z{P32{0, 0}};
   long a = 0, s = 0, u = 0, d = 0, seen = 0;
   thread t1([&] { a = x.fetch_add(1, RLX); });
   thread t3([&] {
     s = x.load(memory_order_acquire);
-    y.store(P16{s, s}, RLX);
+    y.store(P32{s, s}, RLX);
     x.load(RLX); // lets T3 wait here: plain reads are not scheduling points
     if (s == 2) seen = d;
   });
