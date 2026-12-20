@@ -71,8 +71,8 @@ changes that the C++20 standard makes:
   `axioms.py` follow the standard.
 
 `cat/cpp20-promising.cat` replaces RC11's no-thin-air axiom (po ∪ rf
-acyclic) with one that allows load buffering unless dependencies form the
-cycle. atomicdbg's `--model c++` finds load buffering by promises; the cat
+acyclic) with one that allows load buffering unless dependencies, or reads
+before a release write or a release fence of their thread, form the cycle. atomicdbg's `--model c++` finds load buffering by promises; the cat
 model approximates the same set on litmus tests.
 
 ## Results

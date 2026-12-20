@@ -3,7 +3,8 @@ C cpp20-promising
 (* RC11 (Lahav et al., PLDI 2017; herd7's rc11.cat) with the C++20 release
  * sequence (P0982), and load buffering allowed unless a cycle of dependencies
  * and reads-from creates a value out of thin air, as the promising semantics
- * forbid (approximation by syntactic dependencies). Reference for --model c++. *)
+ * forbid (approximation by syntactic dependencies), or the cycle's writes are
+ * releases, which it does not promise. Reference for --model c++. *)
 
 include "cos.cat"
 
@@ -35,4 +36,8 @@ irreflexive hb; eco? as coherence1
 irreflexive (myrmw; eco) as coherencermw
 empty (myrmw & (rb; mo)) as atomicity
 acyclic psc as SC
-acyclic ((data | ctrl | addr) | rf) as no-thin-air-deps
+(* A release write, or a write after a release fence, is never promised:
+   the reads before it in its thread stay before it. *)
+let rel = REL | ACQ_REL | SC
+let relord = [R]; po; [W & rel] | [R]; po; [F & rel]; po; [W]
+acyclic ((data | ctrl | addr) | relord | rf) as no-thin-air

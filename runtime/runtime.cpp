@@ -520,12 +520,12 @@ void writeGraph() {
   close(fd);
 }
 
-// The child writes a byte here just before it exits, so the explorer can go
-// on while the kernel tears the child down.
+// The child writes its pid here just before it exits, so the explorer can
+// go on while the kernel tears the child down.
 int doneFd[2] = {-1, -1};
 void signalDone() {
-  char c = 0;
-  if (doneFd[1] >= 0) real_syscall(SYS_write, doneFd[1], &c, 1);
+  pid_t me = (pid_t)real_syscall(SYS_getpid);
+  if (doneFd[1] >= 0) real_syscall(SYS_write, doneFd[1], &me, sizeof me);
 }
 
 bool foundBefore();
@@ -1155,17 +1155,39 @@ uint64_t mask(uint64_t v, int n) { return n >= 8 ? v : v & ((1ull << (8 * n)) - 
 constexpr uint64_t kMaxAtomic = 256;
 std::unordered_map<uint64_t, std::string> Blobs;
 
+// The slot of key v in S->wide, or null when it is absent and the table full.
+WideVal *wideSlot(uint64_t v) {
+  for (uint32_t i = v % kMaxWide, k = 0; k < kMaxWide; ++k, i = (i + 1) % kMaxWide)
+    if (S->wide[i].key == v || !S->wide[i].key) return &S->wide[i];
+  return nullptr;
+}
+
 uint64_t toVal(const void *p, uint64_t n) {
   uint64_t v = 0;
   if (n <= 8) { memcpy(&v, p, n); return v; }
   std::string b((const char *)p, n);
   v = std::hash<std::string>()(b) | 1;
   auto [it, fresh] = Blobs.try_emplace(v, b);
-  if (!fresh && it->second != b) finish(StError, nullptr, "hash collision between %lu-byte atomic values", (unsigned long)n);
+  WideVal *w = n <= kMaxPromised ? wideSlot(v) : nullptr;
+  if ((!fresh && it->second != b) || (w && w->key && memcmp(w->bytes, p, n)))
+    finish(StError, nullptr, "hash collision between %lu-byte atomic values", (unsigned long)n);
+  if (w && !w->key) memcpy(w->bytes, p, n), w->key = v;
   return v;
 }
 
-void fromVal(void *out, uint64_t v, uint64_t n) { memcpy(out, n <= 8 ? (const void *)&v : Blobs.at(v).data(), n); }
+// Whether a promise may give value v of n bytes: its bytes are known.
+bool promisable(uint64_t v, uint64_t n) {
+  if (n <= 8) return true;
+  WideVal *w = n <= kMaxPromised ? wideSlot(v) : nullptr;
+  return w && w->key == v;
+}
+
+void fromVal(void *out, uint64_t v, uint64_t n) {
+  if (n <= 8) { memcpy(out, &v, n); return; }
+  auto it = Blobs.find(v);
+  if (it == Blobs.end()) it = Blobs.emplace(v, std::string((const char *)wideSlot(v)->bytes, n)).first; // a promised value
+  memcpy(out, it->second.data(), n);
+}
 
 // First Locs key that can overlap address a.
 uintptr_t overlapFrom(uintptr_t a) { return a >= kMaxAtomic ? a - (kMaxAtomic - 1) : 0; }
@@ -1341,8 +1363,8 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
 //  * once all are kept, the execution satisfies coherence, RMW atomicity
 //    (incoherent) and the seq_cst order (scCyclic). Failures found while
 //    promises are open are reported only then.
-// A keeping write that releases synchronizes with the readers that acquire
-// (lateSync).
+// A keeping write synchronizes with the readers that acquire only through a
+// release that came before them (lateSync).
 //
 // The rest prunes the search. Promises are for sb/rf cycles only: a later
 // write that does not depend on the read gives an execution the search
@@ -1408,7 +1430,7 @@ void markReach(const char *name, const char *src, bool hit) {
 
 // Thread tid wrote v to L.
 void noteValue(Loc &L, uint64_t v, int tid) {
-  if (!O.cxx || soloMask || L.racy || L.size > 8) return;
+  if (!O.cxx || soloMask || L.racy || L.size > (int)kMaxPromised) return;
   if (!Promises.empty()) heldVals.push_back({&L, v, tid});
   else if (!(writers(S->futures, L.addr, L.size, v) >> tid & 1)) addValue(S->newFutures, L.addr, L.size, v, 1u << tid);
 }
@@ -1453,10 +1475,13 @@ bool promiseBudget(const Loc &L) {
 // Values a new promise may give: offered ones that no candidate or joinable
 // promise J has, written by a thread that may still write. An access after
 // the open promises H starts one only if fewer than --stale-repeat.
+bool unpromisedLoad; // this execution loaded a location that takes no promises
+
 std::vector<uint64_t> futureVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
                                  const std::vector<int> &J) {
   std::vector<uint64_t> r;
-  if (!O.cxx || readNoPromises || soloMask || L.racy || L.size > 8) return r;
+  if (O.cxx && (L.racy || L.size > (int)kMaxPromised)) unpromisedLoad = true;
+  if (!O.cxx || readNoPromises || soloMask || L.racy || L.size > (int)kMaxPromised) return r;
   if (!promiseBudget(L) || (int)H.size() >= O.staleRepeat) {
     if (findSet(S->futures, L.addr, L.size, false)) S->capped |= CapStale;
     return r;
@@ -1465,7 +1490,8 @@ std::vector<uint64_t> futureVals(const Loc &L, const std::vector<int> &H, const 
   for (uint32_t i = 0; f && i < f->n; ++i)
     for (int u = 0; u < kMaxThreads; ++u)
       if (f->tids[i] >> u & 1 && mayWrite(u, self->id, self->vc.c[self->id])) {
-        if (std::none_of(c.begin(), c.end(), [&](int w) { return W[w].val == f->vals[i]; }) &&
+        if (promisable(f->vals[i], L.size) &&
+            std::none_of(c.begin(), c.end(), [&](int w) { return W[w].val == f->vals[i]; }) &&
             std::none_of(J.begin(), J.end(), [&](int k) { return Promises[k].val == f->vals[i]; }))
           r.push_back(f->vals[i]);
         break;
@@ -1581,6 +1607,15 @@ void orderKept(Loc &L, const Promise &p, int id) {
   }
 }
 
+// Whether w releases through its own thread after p's first read (w is a
+// release, or follows a release fence). As in the promising semantics, such
+// a write is never promised: hardware orders the thread's reads before it.
+bool ownRelease(const WriteRec &w, const Promise &p) {
+  if (w.relEv <= p.rd[0].ev || S->events[w.relEv].tid != w.tid) return false;
+  if (unpromisedLoad) S->capped |= CapLateSync;
+  return true;
+}
+
 // Thread tid acquired, at event `at` (a read or acquire fence), what a write
 // executed only now releases (msg, from event relEv). Patching the clocks of
 // what the thread did since is exact only if it passed nothing on since.
@@ -1588,6 +1623,17 @@ void orderKept(Loc &L, const Promise &p, int id) {
 // them: they would have seen it. Coherence is checked once all promises are
 // kept (see incoherent).
 bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
+  // A release after `at` would happen before what the thread ran since,
+  // including what the runtime does not see (a frame's end, say). The
+  // search reaches the execution by running the release first: what it
+  // releases is never promised, as in the promising semantics.
+  // The cycle then needs a promise at another read; loads of racy locations
+  // or atomics over 16 bytes take none, so with such loads the search is not
+  // complete.
+  if (relEv > at) {
+    if (unpromisedLoad) S->capped |= CapLateSync;
+    return false;
+  }
   Thread &t = *T[tid];
   for (uint32_t e = at + 1; e < S->nevents; ++e) {
     const Event &E = S->events[e];
@@ -1696,7 +1742,7 @@ void fulfill(Loc &L, int id) {
     p.tried = true;
     bool fits = p.L == &L && p.val == w.val && (q > pos(L, p.low) || (p.lowEq && id == p.low)) &&
                 (p.high < 0 || (p.adj ? q + 1 == pos(L, p.high) : q < pos(L, p.high) || (p.highEq && id == p.high))) &&
-                mayDepend(w.tid, p);
+                mayDepend(w.tid, p) && !ownRelease(w, p);
     if (fits && w.relEv >= 0) {
       readers(p);
       fits = syncs(false);
@@ -2599,13 +2645,22 @@ void runOne(const Test &t, int outFd) {
     else ++i;
   pid_t pid = fork();
   if (pid == 0) runChild(t, outFd);
-  char c;
+  // Pids from other children (one killed just after it wrote) are skipped.
+  auto doneNow = [&] {
+    bool mine = false;
+    for (pid_t who; read(doneFd[0], &who, sizeof who) == sizeof who;) mine |= who == pid;
+    return mine;
+  };
   if (int pfd = doneFd[0] < 0 ? -1 : (int)syscall(SYS_pidfd_open, pid, 0); pfd >= 0) {
     pollfd p[2] = {{doneFd[0], POLLIN, 0}, {pfd, POLLIN, 0}};
     // The child's alarm normally ends it; this catches a child stuck where
     // the alarm cannot (its handler is not async-signal-safe).
     int ms = O.timeoutSec > 0 ? (O.timeoutSec + 10) * 1000 : -1, n;
-    while ((n = poll(p, 2, ms)) < 0 && errno == EINTR) {}
+    bool done = false;
+    do {
+      while ((n = poll(p, 2, ms)) < 0 && errno == EINTR) {}
+      done = n > 0 && doneNow();
+    } while (n > 0 && !done && !(p[1].revents & POLLIN));
     close(pfd);
     if (n == 0) {
       kill(pid, SIGKILL);
@@ -2614,11 +2669,15 @@ void runOne(const Test &t, int outFd) {
       snprintf(S->msg, sizeof S->msg, "execution did not finish within the timeout and was killed");
       return;
     }
-    if (read(doneFd[0], &c, 1) == 1) { exiting[nexiting++] = pid; return; }
+    if (done) {
+      exiting[nexiting++] = pid;
+      if (S->status == StError && S->msg[0] == 0) snprintf(S->msg, sizeof S->msg, "execution signalled its end without a result");
+      return;
+    }
   }
   int ws = 0;
   waitpid(pid, &ws, 0);
-  if (doneFd[0] >= 0) while (read(doneFd[0], &c, 1) == 1) {}
+  if (doneFd[0] >= 0) doneNow();
   if (S->status == StError && S->msg[0] == 0)
     snprintf(S->msg, sizeof S->msg, "execution ended unexpectedly (%s)",
              WIFSIGNALED(ws) ? strsignal(WTERMSIG(ws)) : "exit without finishing the test");
@@ -2724,6 +2783,7 @@ bool explore(const Test &t, int outFd) {
   S->nondeterministic = false;
   S->capped = 0;
   memset(S->futures, 0, sizeof S->futures);
+  memset(S->wide, 0, sizeof S->wide);
   memset(S->newFutures, 0, sizeof S->newFutures);
   memset(S->spawners, 0, sizeof S->spawners);
   memset(S->certs, 0, sizeof S->certs);
@@ -2787,6 +2847,7 @@ bool explore(const Test &t, int outFd) {
                                  " rounds for later writes (--model c++)");
   add(S->capped & CapPromise, std::to_string(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
   add(S->capped & CapCert, std::to_string(kCertRuns) + " executions per certification (--model c++)");
+  add(S->capped & CapLateSync, "releases not promised (racy loads and loads over 16 bytes take no promises)");
   std::string how = S->random ? "random sample"
                     : exhaustive ? "exhaustive"
                     : complete && !lim.empty() ? "exhaustive up to " + lim

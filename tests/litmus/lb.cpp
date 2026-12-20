@@ -39,6 +39,40 @@ ADBG_TEST(lb_one_acq_cxx) {
   ADBG_ASSERT(!(r1 == 1 && r2 == 1), "load buffering");
 }
 
+// A release store, or a store after a release fence, is not promised (as
+// in the promising semantics; hardware keeps the loads before it), so the
+// cycle needs a relaxed store.
+// args lb_release_cxx: --model c++
+ADBG_TEST(lb_release_cxx) {
+  atomic<int> x{0}, y{0};
+  int r1 = 0, r2 = 0;
+  thread a([&] { r1 = x.load(RLX); y.store(1, memory_order_release); });
+  thread b([&] { r2 = y.load(RLX); x.store(1, memory_order_release); });
+  a.join(); b.join();
+  ADBG_ASSERT(!(r1 == 1 && r2 == 1), "load buffering through releases");
+}
+
+// args lb_one_release_cxx: --model c++
+ADBG_TEST(lb_one_release_cxx) {
+  atomic<int> x{0}, y{0};
+  int r1 = 0, r2 = 0;
+  thread a([&] { r1 = x.load(RLX); y.store(1, memory_order_release); });
+  thread b([&] { r2 = y.load(RLX); x.store(1, RLX); });
+  a.join(); b.join();
+  ADBG_REACHABLE(r1 == 1 && r2 == 1, "(1,1)");
+}
+
+// args lb_release_fences_cxx: --model c++
+ADBG_TEST(lb_release_fences_cxx) {
+  atomic<int> x{0}, y{0};
+  int r1 = 0, r2 = 0;
+  auto f = [] { atomic_thread_fence(memory_order_release); };
+  thread a([&] { r1 = x.load(RLX); f(); y.store(1, RLX); });
+  thread b([&] { r2 = y.load(RLX); f(); x.store(1, RLX); });
+  a.join(); b.join();
+  ADBG_ASSERT(!(r1 == 1 && r2 == 1), "load buffering through release fences");
+}
+
 // A relaxed load followed by an acquire fence synchronizes with a release write.
 // args lb_acq_fence_cxx: --model c++
 ADBG_TEST(lb_acq_fence_cxx) {
@@ -199,8 +233,9 @@ ADBG_TEST(lb_two_promises_cxx) {
   ADBG_ASSERT(!(a == 2 && b == 1), "reads went backwards in modification order");
 }
 
-// Loads of a 16-byte atomic never read later writes, so below the cycles
-// are broken at x.
+// Loads of atomics over 16 bytes never read later writes, so below the
+// cycles are broken at x.
+struct P32 { long a, b, c, d; };
 struct P16 { long a, b; };
 
 // A read after two promised reads of x in other threads reads the same
@@ -208,22 +243,23 @@ struct P16 { long a, b; };
 // args lb_join_two_cxx: --model c++
 ADBG_TEST(lb_join_two_cxx) {
   atomic<int> x{0}, f1{0}, f2{0};
-  atomic<P16> y{P16{0, 0}};
+  atomic<P32> y{P32{0, 0}};
   int a = 0, b = 0, c = 0, s = 0;
   thread t1([&] { a = x.load(RLX); f1.store(1, memory_order_release); });
   thread t2([&] { b = x.load(RLX); f2.store(1, memory_order_release); });
   thread t3([&] {
     if (f1.load(memory_order_acquire) && f2.load(memory_order_acquire)) c = x.load(RLX) + 10;
-    y.store(P16{1, 1}, RLX);
+    y.store(P32{1, 1}, RLX);
   });
   thread t4([&] { s = y.load(RLX).a; x.store(1, RLX); });
   t1.join(); t2.join(); t3.join(); t4.join();
   ADBG_REACHABLE(a == 1 && b == 1 && c == 11 && s == 1, "(1,1,11,1)");
 }
 
-// A relaxed RMW reads a later release store; an acquire load that reads the
-// RMW's write synchronizes with that store (release sequence), so reading d
-// is no race.
+// A relaxed RMW reads a release store that came after its thread's store of
+// y was read (the cycle's promise is at y: releases are not promised). An
+// acquire load that reads the RMW's write synchronizes with the release
+// store (release sequence), so reading d is no race.
 // args lb_rmw_release_cxx: --model c++
 ADBG_TEST(lb_rmw_release_cxx) {
   atomic<int> x{0};
@@ -241,18 +277,19 @@ ADBG_TEST(lb_rmw_release_cxx) {
 // args lb_through_mutex_cxx: --model c++
 ADBG_TEST(lb_through_mutex_cxx) {
   atomic<int> x{0};
-  atomic<P16> y{P16{0, 0}};
+  atomic<P32> y{P32{0, 0}};
   mutex m;
   int r = 0, data = 0, t = 0, s = 0;
   thread a([&] { r = x.load(RLX); lock_guard g(m); data = 1; });
-  thread v([&] { { lock_guard g(m); t = data; } y.store(P16{t, t}, RLX); });
+  thread v([&] { { lock_guard g(m); t = data; } y.store(P32{t, t}, RLX); });
   thread c([&] { s = y.load(RLX).a; x.store(1, RLX); });
   a.join(); v.join(); c.join();
   ADBG_REACHABLE(r == 1 && t == 1 && s == 1, "(1,1,1)");
 }
 
 // Three-thread load buffering with one release/acquire pair is allowed:
-// unlike lb_one_acq_cxx, no read happens before the write it reads.
+// unlike lb_one_acq_cxx, no read happens before the write it reads. The
+// release is not promised: the cycle takes a promise at y or z.
 // args lb3_one_acq_cxx: --model c++
 ADBG_TEST(lb3_one_acq_cxx) {
   atomic<int> x{0};
@@ -265,24 +302,43 @@ ADBG_TEST(lb3_one_acq_cxx) {
   ADBG_REACHABLE(r1 == 1 && r2 == 1 && r3 == 1, "(1,1,1)");
 }
 
-// The RMW's write is read by an acquire load before the release store it
-// read executes; that load synchronizes with the store.
+// As lb3_one_acq_cxx with y and z too wide for promises: the only promise
+// left would be the release's, so the outcome is not reached and the result
+// says the search is not complete.
+// args lb3_one_acq_wide_cxx: --model c++
+// expect lb3_one_acq_wide_cxx: assertion
+ADBG_TEST(lb3_one_acq_wide_cxx) {
+  atomic<int> x{0};
+  atomic<P32> y{P32{0, 0}}, z{P32{0, 0}};
+  long r1 = 0, r2 = 0, r3 = 0;
+  thread t1([&] { r1 = x.load(memory_order_acquire); y.store(P32{1, 1}, RLX); });
+  thread t2([&] { r2 = y.load(RLX).a; z.store(P32{1, 1}, RLX); });
+  thread t3([&] { r3 = z.load(RLX).a; x.store(1, memory_order_release); });
+  t1.join(); t2.join(); t3.join();
+  ADBG_REACHABLE(r1 == 1 && r2 == 1 && r3 == 1, "(1,1,1)");
+}
+
+// An acquire load reads the RMW's write before the release store the RMW
+// read executes. Every other write in the cycle copies a value read in it,
+// so no thread running alone writes it: only a promise of the release
+// would do, and as in the promising semantics releases are not promised.
+// (With 16-byte y and z the search takes 10 minutes and gives the same.)
 // args lb_rmw_release_early_cxx: --model c++
 ADBG_TEST(lb_rmw_release_early_cxx) {
   atomic<int> x{0};
-  atomic<P16> y{P16{0, 0}}, z{P16{0, 0}};
+  atomic<P32> y{P32{0, 0}}, z{P32{0, 0}};
   long a = 0, s = 0, u = 0, d = 0, seen = 0;
   thread t1([&] { a = x.fetch_add(1, RLX); });
   thread t3([&] {
     s = x.load(memory_order_acquire);
-    y.store(P16{s, s}, RLX);
+    y.store(P32{s, s}, RLX);
     x.load(RLX); // lets T3 wait here: plain reads are not scheduling points
     if (s == 2) seen = d;
   });
   thread t4([&] { z.store(y.load(RLX), RLX); });
   thread t2([&] { u = z.load(RLX).a; d = 42; x.store(1, memory_order_release); });
   t1.join(); t3.join(); t4.join(); t2.join();
-  ADBG_REACHABLE(a == 1 && s == 2 && u == 2 && seen == 42, "acquired before the store ran");
+  ADBG_ASSERT(!(a == 1 && s == 2 && u == 2), "acquired before the store ran");
 }
 
 // The release store's earlier write to y happens before the acquire load,
@@ -290,9 +346,9 @@ ADBG_TEST(lb_rmw_release_early_cxx) {
 // args lb_late_sync_coherence_cxx: --model c++
 ADBG_TEST(lb_late_sync_coherence_cxx) {
   atomic<int> x{0}, y{0};
-  atomic<P16> z{P16{0, 0}};
+  atomic<P32> z{P32{0, 0}};
   long r1 = 0, s = -1, t = 0;
-  thread t1([&] { r1 = x.load(memory_order_acquire); s = y.load(RLX); z.store(P16{1, 1}, RLX); });
+  thread t1([&] { r1 = x.load(memory_order_acquire); s = y.load(RLX); z.store(P32{1, 1}, RLX); });
   thread t2([&] { t = z.load(RLX).a; y.store(1, RLX); x.store(1, memory_order_release); });
   t1.join(); t2.join();
   ADBG_ASSERT(!(r1 == 1 && t == 1), "acquire load read a store whose earlier write was missed");
@@ -359,14 +415,32 @@ ADBG_TEST(lb_sc_held_cxx) {
 // args lb_late_sync_open_cxx: --model c++
 ADBG_TEST(lb_late_sync_open_cxx) {
   atomic<int> x{0}, z{0};
-  atomic<P16> y{P16{0, 0}}, u{P16{0, 0}};
+  atomic<P32> y{P32{0, 0}}, u{P32{0, 0}};
   int a = 0, b = 0;
-  thread t1([&] { a = x.load(memory_order_acquire); b = z.load(RLX); y.store(P16{1, 1}, RLX); });
-  thread t3([&] { if (y.load(RLX).a) { u.store(P16{1, 1}, RLX); z.store(1, RLX); } });
+  thread t1([&] { a = x.load(memory_order_acquire); b = z.load(RLX); y.store(P32{1, 1}, RLX); });
+  thread t3([&] { if (y.load(RLX).a) { u.store(P32{1, 1}, RLX); z.store(1, RLX); } });
   thread t2([&] { z.store(2, RLX); if (u.load(RLX).a) x.store(1, memory_order_release); });
   t1.join(); t3.join(); t2.join();
   int fz = z.load(RLX);
   ADBG_ASSERT(!(a == 1 && b == 1 && fz == 2), "read a write older than one that happens before");
+}
+
+// done's release is never promised to the acquire: r would run on and end
+// before the detached thread reads a from r's stack.
+// args lb_promised_release_cxx: --model c++
+ADBG_TEST(lb_promised_release_cxx) {
+  atomic<int> x{0}, y{0};
+  int b = 0;
+  thread r([&] {
+    int a = x.load(RLX);
+    atomic<int> done{0};
+    thread([&] { y.store(a + 1, RLX); done.store(1, memory_order_release); }).detach();
+    while (!done.load(memory_order_acquire)) {}
+  });
+  thread w([&] { b = y.load(RLX); x.store(1, RLX); });
+  w.join(); r.join();
+  ADBG_ASSERT(b == 0 || b == 1 || b == 2, "a value never written");
+  ADBG_REACHABLE(b == 2, "load buffering");
 }
 
 // A CAS succeeds on a later write although a visible write with the
@@ -374,12 +448,12 @@ ADBG_TEST(lb_late_sync_open_cxx) {
 // args lb_cas_taken_cxx: --model c++
 ADBG_TEST(lb_cas_taken_cxx) {
   atomic<int> x{0};
-  atomic<P16> y{P16{0, 0}};
+  atomic<P32> y{P32{0, 0}};
   int a = -1, s = 0;
   long r = 0;
   bool ok = false;
   thread t1([&] { a = x.fetch_add(1, RLX); });
-  thread t2([&] { int e = 0; ok = x.compare_exchange_strong(e, 5, RLX); y.store(P16{1, 1}, RLX); });
+  thread t2([&] { int e = 0; ok = x.compare_exchange_strong(e, 5, RLX); y.store(P32{1, 1}, RLX); });
   thread t3([&] { r = y.load(RLX).a; s = x.load(RLX); x.store(0, RLX); });
   t1.join(); t2.join(); t3.join();
   ADBG_REACHABLE(a == 0 && ok && r == 1 && s == 1, "CAS reads a later 0");
@@ -389,11 +463,11 @@ ADBG_TEST(lb_cas_taken_cxx) {
 // args lb_cas_weak_cxx: --model c++
 ADBG_TEST(lb_cas_weak_cxx) {
   atomic<int> x{0};
-  atomic<P16> y{P16{0, 0}};
+  atomic<P32> y{P32{0, 0}};
   int e = 1;
   long s = 0;
   bool ok = true;
-  thread t1([&] { ok = x.compare_exchange_weak(e, 5, RLX); y.store(P16{1, 1}, RLX); });
+  thread t1([&] { ok = x.compare_exchange_weak(e, 5, RLX); y.store(P32{1, 1}, RLX); });
   thread t2([&] { s = y.load(RLX).a; x.store(1, RLX); });
   t1.join(); t2.join();
   ADBG_REACHABLE(!ok && e == 1 && s == 1, "spurious failure on a later write");

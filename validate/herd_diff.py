@@ -125,6 +125,9 @@ class Cache:
         self.path, self.lock, self.d = path and pathlib.Path(path), threading.Lock(), {}
         rev = subprocess.run(["git", "-C", str(ROOT), "describe", "--always", "--dirty"], capture_output=True, text=True).stdout.strip()
         tr = [(ROOT / "validate" / f).read_bytes() for f in ("asm.py", "litmus.py")]  # the translation to herd7's input
+        if cat:  # and the model itself
+            c = pathlib.Path(cat)
+            tr.append((c if c.exists() else ROOT / "validate" / "cat" / cat).read_bytes())
         self.ctx = {"herd": repr((model, cat, tr)), "adbg": repr((model, check, rev)) if rev and "dirty" not in rev else None}
         if self.path and self.path.exists():
             for l in self.path.read_text().splitlines():

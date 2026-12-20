@@ -24,7 +24,7 @@ enum EvKind : uint8_t {
   EvSpawn, EvStart, EvEnd, EvJoin, EvLock, EvUnlock, EvWait, EvNotify, EvAssert, EvFree,
 };
 
-enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, CapCert = 16, CapPromise = 32 };
+enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, CapCert = 16, CapPromise = 32, CapLateSync = 64 };
 enum Status : int32_t { StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang, StBound, StError, StRedundant,
                        StCert }; // StCert: stopped for a certification (Shared::certReq)
 
@@ -84,6 +84,11 @@ struct FutureSet {
   uint32_t tids[kMaxFutureVals]; // mask of threads that wrote each value
 };
 
+// --model c++: the bytes of offered values of 9 to 16 bytes, by their
+// hash (toVal), for executions that read them before anything writes them.
+constexpr uint32_t kMaxWide = 4096, kMaxPromised = 16;
+struct WideVal { uint64_t key; uint8_t bytes[kMaxPromised]; }; // key 0: empty
+
 // --model c++: a promised value is certified if the thread that writes it,
 // running alone from where it was at the promise's first read, writes it.
 // The parent checks by replaying the choices before that read (n0); the
@@ -134,6 +139,7 @@ struct Shared {
 
   FutureSet futures[kMaxFutureSets];    // offered to loads in this round of the search
   FutureSet newFutures[kMaxFutureSets]; // found in this round, offered in the next
+  WideVal wide[kMaxWide];               // hash set by key
   uint32_t spawners[kMaxThreads];       // per thread id, mask of threads that spawned it
   CertReq certReq;
   bool certifying, certOk;              // this execution runs certReq; it succeeded
