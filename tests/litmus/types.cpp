@@ -1,9 +1,19 @@
 // Atomic types beyond 1-8 byte lock-free scalars, and library types that use them.
 #include <atomic>
+#include <exception>
 #include <memory>
 #include <thread>
 #include "atomicdbg.h"
 using namespace std;
+
+// Its constructor names its fields during static initialization.
+static exception_ptr global_ep;
+
+ADBG_TEST(global_exception_ptr_ok) {
+  thread t([] { global_ep = make_exception_ptr(1); });
+  t.join();
+  ADBG_ASSERT(global_ep != nullptr, "set");
+}
 
 ADBG_TEST(shared_ptr_ok) {
   auto p = make_shared<int>(42);

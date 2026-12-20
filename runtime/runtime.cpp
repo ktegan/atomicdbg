@@ -327,10 +327,11 @@ void loadSymbols() {
 
 std::string demangle(const std::string &n);
 
-// Named stack variables and struct fields, registered by instrumented code.
+// Named stack variables and struct fields, registered by instrumented code,
+// also by the program's static constructors: these are constructed first.
 struct Obj { uintptr_t addr; uint64_t size; const char *name; };
-std::vector<Obj> Objs;
-std::unordered_map<uintptr_t, uint32_t> ObjAt; // addr * 31 + size -> index
+__attribute__((init_priority(101))) std::vector<Obj> Objs;
+__attribute__((init_priority(101))) std::unordered_map<uintptr_t, uint32_t> ObjAt; // addr * 31 + size -> index
 
 void nameObject(uintptr_t a, uint64_t n, const char *name) {
   auto [it, fresh] = ObjAt.try_emplace(a * 31 + n, Objs.size());
