@@ -70,11 +70,20 @@ def compile_test(files, args, out_dir):
     if exe.exists() and deps:
         os.utime(exe)
         return exe
-    for old in out_dir.glob("test-*"):  # binaries unused for two days
+    # Binaries unused for two days go, then the least recently used beyond
+    # ADBG_CACHE_MB (default 1024); those used in the last minute stay.
+    cached = []
+    for old in out_dir.glob("test-*"):
         try:
-            if old.stat().st_mtime < time.time() - 2 * 86400: old.unlink()
+            st = old.stat()
+            cached.append((st.st_mtime, st.st_size, old))
         except FileNotFoundError:
             pass
+    total, limit, now = sum(c[1] for c in cached), int(os.environ.get("ADBG_CACHE_MB", "1024")) << 20, time.time()
+    for mtime, size, old in sorted(cached):
+        if mtime > now - 60 or (mtime > now - 2 * 86400 and total <= limit): break
+        old.unlink(missing_ok=True)
+        total -= size
     tmp = out_dir / f"{exe.name}.{os.getpid()}"
     objs = []
     for f in files:

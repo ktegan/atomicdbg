@@ -132,6 +132,10 @@ parallel, longest first by the times of the previous run.
   Inputs that are not C or C++ sources (objects, libraries) are linked
   uninstrumented, with a warning.
 
+Compiled tests are cached in `build/tests`, reused while their sources, the
+headers they include and the tool are unchanged. The cache keeps binaries
+used in the last two days, up to `ADBG_CACHE_MB` (default 1024) megabytes.
+
 Each test prints one line:
 - `PASS ... (exhaustive)`: every execution was explored.
 - `PASS ... (exhaustive up to ...)`: every execution within the listed

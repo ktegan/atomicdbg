@@ -15,7 +15,7 @@ standard mappings (asm.py) and run on herd7's model of it; atomicdbg runs with
 allow more: the compiler may reorder). Known differences are listed with
 their reason in validate/expected-MODEL.txt; others make the run fail.
 """
-import argparse, concurrent.futures, json, os, pathlib, re, subprocess, sys, tempfile
+import argparse, concurrent.futures, hashlib, json, os, pathlib, re, subprocess, sys, tempfile, threading
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import asm, axioms, litmus
 
@@ -118,6 +118,35 @@ def run_adbg(tests, model, work, check):
     return res
 
 
+class Cache:
+    """Results by kind ("herd" or "adbg") and test file contents, kept in a JSON lines file."""
+
+    def __init__(self, path, model, cat, check):
+        self.path, self.lock, self.d = path and pathlib.Path(path), threading.Lock(), {}
+        rev = subprocess.run(["git", "-C", str(ROOT), "describe", "--always", "--dirty"], capture_output=True, text=True).stdout.strip()
+        tr = [(ROOT / "validate" / f).read_bytes() for f in ("asm.py", "litmus.py")]  # the translation to herd7's input
+        self.ctx = {"herd": repr((model, cat, tr)), "adbg": repr((model, check, rev)) if rev and "dirty" not in rev else None}
+        if self.path and self.path.exists():
+            for l in self.path.read_text().splitlines():
+                try: k, v = json.loads(l)
+                except ValueError: continue  # a line cut off by a restart
+                self.d[k] = v
+
+    def key(self, kind, f):
+        ctx = self.ctx[kind]
+        return ctx and hashlib.sha1(repr((kind, ctx, pathlib.Path(f).read_bytes())).encode()).hexdigest()
+
+    def get(self, kind, f):
+        v = self.d.get(self.key(kind, f)) if self.path else None
+        return v and {**v, "states": {frozenset(map(tuple, s)) for s in v["states"]}} if v and "states" in v else v
+
+    def put(self, kind, f, r):
+        if self.path and r.get("status") != "timeout" and (k := self.key(kind, f)):
+            v = {**r, "states": [sorted(s) for s in r["states"]]} if "states" in r else r
+            with self.lock, self.path.open("a") as out: out.write(json.dumps([k, v]) + "\n")
+        return r
+
+
 def fmt(st):
     return " ".join(f"{k}={v};" for k, v in sorted(st))
 
@@ -132,6 +161,9 @@ def main():
     ap.add_argument("--expected", help="known differences (default validate/expected-MODEL.txt)")
     ap.add_argument("--report", help="write the full comparison as JSON")
     ap.add_argument("--no-check", action="store_true", help="do not check each execution graph against the axioms")
+    ap.add_argument("--cache", metavar="FILE",
+                    help="JSON lines of finished results, appended as they finish and reused by a rerun "
+                         "(atomicdbg's only at the same git revision with a clean tree)")
     ap.add_argument("--adbg-from", metavar="REPORT",
                     help="take atomicdbg's results from an earlier --report of the same model instead of running it "
                          "(the hardware names all mean --model mca)")
@@ -158,13 +190,19 @@ def main():
         except litmus.Unsupported as e:
             unsupported[t["name"]] = str(e)
 
+    cache = Cache(a.cache, a.model, cat, not a.no_check)
     global CHECKERS
     CHECKERS = concurrent.futures.ProcessPoolExecutor(a.jobs)
     with CHECKERS, concurrent.futures.ThreadPoolExecutor(a.jobs) as ex, tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp:  # on disk: graphs are large
-        hf = {tag: ex.submit(herd, f, cat, t, a.arch, pathlib.Path(tmp)) for tag, (t, f, _) in tests.items()}
-        tags = list(tests)
-        chunks = [tags[i:i + CHUNK] for i in range(0, len(tags), CHUNK)]
+        def herd_cached(tag, t, f):
+            if (r := cache.get("herd", f)) is None: r = cache.put("herd", f, herd(f, cat, t, a.arch, pathlib.Path(tmp)))
+            return r
+        hf = {tag: ex.submit(herd_cached, tag, t, f) for tag, (t, f, _) in tests.items()}
         adbg = {}
+        for tag, (_, f, _) in tests.items():
+            if (r := cache.get("adbg", f)) is not None: adbg[tag] = r
+        tags = [t for t in tests if t not in adbg]
+        chunks = [tags[i:i + CHUNK] for i in range(0, len(tags), CHUNK)]
         if a.adbg_from:
             old = json.loads(pathlib.Path(a.adbg_from).read_text())["results"]
             for tag, (t, _, _) in tests.items():
@@ -172,9 +210,11 @@ def main():
                     adbg[tag] = dict(status=r["adbg_status"], states={state(x) for x in r["adbg"]}, how=r.get("adbg_how") or "exhaustive")
         else:
             af = [ex.submit(run_adbg, [(t, tests[t][2]) for t in c], a.model, pathlib.Path(tmp), not a.no_check) for c in chunks]
-            for x in af:
+            for x in concurrent.futures.as_completed(af):
                 r = x.result()
                 adbg["_unreadable"] = adbg.get("_unreadable", 0) + r.pop("_unreadable", 0)
+                for t, v in r.items():
+                    if t in tests: cache.put("adbg", tests[t][1], v)
                 adbg.update(r)
         hres = {t: x.result() for t, x in hf.items()}
 
