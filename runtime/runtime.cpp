@@ -2913,9 +2913,9 @@ bool explore(const Test &t, int outFd) {
   add(S->capped & CapSpurious, std::to_string(O.spurious) + " spurious CAS failures or wakeups in a row (--spurious)");
   add(S->capped & CapSpin, std::to_string(kSpinCap) + " continued spin loop iterations");
   add(S->capped & CapFuture, std::to_string(kMaxFutureVals) + " values per location and " + std::to_string(kMaxRounds) +
-                                 " rounds for later writes (--model c++)");
+                                 " rounds for later writes (--model " + O.model + ")");
   add(S->capped & CapPromise, std::to_string(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
-  add(S->capped & CapCert, std::to_string(kCertRuns) + " executions per certification (--model c++)");
+  add(S->capped & CapCert, std::to_string(kCertRuns) + " executions per certification (--model " + O.model + ")");
   add(S->capped & CapLateSync, "releases not promised (racy loads and loads over 16 bytes take no promises)");
   add(S->capped & CapUnconfirmed, "executions that crashed or timed out before a later write's value was written");
   std::string how = S->random ? "random sample"
