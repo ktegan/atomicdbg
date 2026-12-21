@@ -19,7 +19,7 @@ def main():
         ref = f"herd7 `{r['cat']}`" if r.get("cat") else f"herd7 {r['model']} model, standard mappings"
         ref += f" vs `--model {r['model']}`"
         counts = ", ".join(f"{k} {v}" for k, v in sorted(r["counts"].items(), key=lambda kv: -kv[1]))
-        exh = sum(1 for x in res.values() if x.get("adbg_how") == "exhaustive")
+        exh = sum(1 for x in res.values() if x.get("adbg_status") == "ok" and x.get("adbg_how") == "exhaustive")
         ran = sum(1 for x in res.values() if x.get("adbg_status") == "ok")
         print(f"| `{pathlib.Path(f).name}` | {ref} | {sum(r['counts'].values())} | {counts} | {exh}/{ran} | {len(r.get('unsupported', {}))} |")
 
