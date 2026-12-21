@@ -3170,6 +3170,7 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   if (k >= opts.size()) {
     auto [v, j, ok] = pv[k - opts.size()];
     sp = {ok || v != e ? 0 : sp.n + 1, self->curStk, self->wsig};
+    if (sp.n) idleRounds = 0; // a spurious failure is progress: the retry may succeed
     access((uintptr_t)p, n, ok, true, src);
     int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : v, src);
     S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
@@ -3184,6 +3185,7 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   auto [w, ok] = opts[k];
   boundBy(L, H, w);
   sp = {ok || W[w].val != e ? 0 : sp.n + 1, self->curStk, self->wsig};
+  if (sp.n) idleRounds = 0; // a spurious failure is progress: the retry may succeed
   access((uintptr_t)p, n, ok, true, src);
   int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : W[w].val, src);
   S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
