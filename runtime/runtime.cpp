@@ -1544,6 +1544,18 @@ std::vector<int> joinable(const Loc &L, const std::vector<int> &H, F rmw) {
   return J;
 }
 
+bool certified(const Promise &p, int k);
+
+// A new promise that no thread can certify can never be kept, so the
+// execution is discarded now rather than at its end. A thread spawned later
+// is certified as its ancestor that exists now (see certified).
+void checkCertifiable(const Promise &p) {
+  const Reader &r = p.rd[0];
+  for (int u = 0; u < nthreads; ++u)
+    if (u != r.tid && mayWrite(u, r.tid, r.clk) && certified(p, u)) return;
+  finish(StRedundant, nullptr, "a promised value cannot be certified");
+}
+
 // The current access (event ev, just logged, after the promises H) reads v
 // from promise k, or from a new one if k < 0. Returns the promise's index.
 int readPromise(Loc &L, const std::vector<int> &H, int k, uint64_t v, int order, int ev) {
@@ -1562,6 +1574,7 @@ int readPromise(Loc &L, const std::vector<int> &H, int k, uint64_t v, int order,
     if (j != k) Promises[k].before.push_back({Promises[j].id, fresh});
   auto &lr = t.lastRead[L.addr];
   lr = {v, S->events[ev].src, lr.stale + 1, -1, t.curStk, t.wsig, ++t.nstale};
+  if (fresh) checkCertifiable(Promises[k]);
   return k;
 }
 

@@ -282,7 +282,9 @@ or RISC-V as compiled.
       which Arm and POWER forbid too, but allows it when one side's write
       does not depend on its read. The runtime checks this by replaying the
       execution to that read and searching that thread's own choices (up to
-      64 executions, cached);
+      64 executions, cached). It checks each new promise at once, for every
+      thread that may still write, and drops the execution if none can
+      keep it;
     - once all promises are kept, the whole execution passes the C++20
       checks: coherence (write-write, write-read, read-write, read-read) and
       RMW atomicity over happens-before, and the seq_cst order. Failures and
