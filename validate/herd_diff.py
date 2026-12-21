@@ -209,7 +209,7 @@ def main():
             old = json.loads(pathlib.Path(a.adbg_from).read_text())["results"]
             for tag, (t, f, _) in tests.items():
                 if tag not in adbg and not RMW.search(f.read_text()) and (r := old.get(t["name"])):
-                    adbg[tag] = dict(status=r["adbg_status"], states={state(x) for x in r["adbg"]}, how=r.get("adbg_how") or "exhaustive")
+                    adbg[tag] = dict(status=r["adbg_status"], states={state(x) for x in r["adbg"]}, how=r.get("adbg_how", "exhaustive"))
         tags = [t for t in tests if t not in adbg]
         chunks = [tags[i:i + CHUNK] for i in range(0, len(tags), CHUNK)]
         af = [ex.submit(run_adbg, [(t, tests[t][2]) for t in c], a.model, pathlib.Path(tmp), not a.no_check) for c in chunks]
