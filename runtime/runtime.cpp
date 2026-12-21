@@ -678,10 +678,10 @@ uint64_t mix(uint64_t a, uint64_t b) { return mix(a ^ mix(b)); }
 
 uint64_t ident(int ev) { return ev < 0 ? (uint64_t)(ev + 3) : mix(evId[ev].first + 16, evId[ev].second); }
 
-uint64_t eventHash(const Event &e) {
+uint64_t eventHash(const Event &e, uint64_t (*id)(int) = ident) {
   uint64_t k = mix(e.kind | e.order << 8 | e.racy << 16 | (uint64_t)(e.other + 1) << 24, e.addr);
   k = mix(k, e.size ^ mix(e.value, e.old));
-  return mix(k, ident(e.rf) ^ mix(ident(e.sync)));
+  return mix(k, id(e.rf) ^ mix(id(e.sync)));
 }
 
 void foldEvents() {
@@ -689,8 +689,8 @@ void foldEvents() {
 }
 
 // initVals: hash initial values (a block's earlier contents, for heap memory).
-uint64_t moHash(const Loc &L, uint64_t m, bool initVals = true) {
-  for (int w : L.mo) m = mix(m, W[w].ev >= 0 ? ident(W[w].ev) : mix(W[w].tid + 7, initVals ? W[w].val : 0));
+uint64_t moHash(const Loc &L, uint64_t m, bool initVals = true, uint64_t (*id)(int) = ident) {
+  for (int w : L.mo) m = mix(m, W[w].ev >= 0 ? id(W[w].ev) : mix(W[w].tid + 7, initVals ? W[w].val : 0));
   return m;
 }
 
@@ -720,6 +720,14 @@ uint64_t stateHash() {
 
 uint64_t heapKey(uintptr_t a);
 
+// Events of the graph foundBefore hashes: those it skips are logged or not
+// depending on the interleaving.
+bool inGraph(const Event &e) { return e.kind != EvFree && ((e.kind != EvRead && e.kind != EvWrite) || e.racy); }
+
+// An event named by its thread and its index among the thread's inGraph events.
+std::vector<uint64_t> graphIds;
+uint64_t graphId(int ev) { return ev < 0 ? (uint64_t)(ev + 3) : graphIds[ev]; }
+
 // True if the search found this execution graph before, e.g. in an earlier round.
 bool foundBefore() {
   // Hashed afresh: keeping a promise sets a read's rf and sync after the
@@ -729,17 +737,24 @@ bool foundBefore() {
   // rest, and frees and the threads' own heap bookkeeping depend on the
   // order threads allocated in.
   std::vector<uint64_t> th(nthreads);
+  std::vector<uint32_t> n(nthreads);
+  graphIds.resize(S->nevents);
   for (uint32_t i = 0; i < S->nevents; ++i) {
     const Event &e = S->events[i];
-    if (e.kind == EvFree || ((e.kind == EvRead || e.kind == EvWrite) && !e.racy)) continue;
+    graphIds[i] = mix(e.tid + 16, n[e.tid] * 2 + !inGraph(e)); // a skipped event: as the next one, marked
+    n[e.tid] += inGraph(e);
+  }
+  for (uint32_t i = 0; i < S->nevents; ++i) {
+    const Event &e = S->events[i];
+    if (!inGraph(e)) continue;
     Event k = e;
     if (e.loc >= 0) k.addr = AllLocs[e.loc]->key;
     k.value = heapKey(e.value), k.old = heapKey(e.old); // pointers into heap blocks too
-    th[e.tid] = mix(th[e.tid], eventHash(k));
+    th[e.tid] = mix(th[e.tid], eventHash(k, graphId));
   }
   uint64_t h = 0;
   for (int i = 0; i < nthreads; ++i) h += mix(th[i], i);
-  for (Loc *L : AllLocs) h += moHash(*L, L->key, false);
+  for (Loc *L : AllLocs) h += moHash(*L, L->key, false, graphId);
   for (size_t i = h % kFound, probe = 0; probe < 64; ++probe, i = (i + 1) % kFound) {
     Found &f = F[i];
     if (f.gen != sGen) { f = {h, sGen}; return false; }
@@ -1230,10 +1245,10 @@ Loc *findOverlap(uintptr_t a, uint64_t n) {
   return nullptr;
 }
 
-// Heap blocks the test allocated, by start. An address in one is named, in
-// execution graphs, by the allocating thread, its count of allocations and
-// the offset: unlike the address, these do not depend on the order in which
-// threads allocated.
+// Heap blocks the test allocated, by start, freed ones too until a new block
+// overlaps them. An address in one is named, in execution graphs, by the
+// allocating thread, its count of allocations and the offset: unlike the
+// address, these do not depend on the order in which threads allocated.
 struct Block { uintptr_t end; int tid; uint32_t n; };
 std::map<uintptr_t, Block> Blocks;
 
@@ -3293,6 +3308,7 @@ void __adbg_access(void *p, uint64_t n, int write, const char *src) {
 
 void __adbg_alloc(void *p, uint64_t n) {
   if (!active() || !p) return;
+  Blocks.erase(Blocks.lower_bound((uintptr_t)p), Blocks.lower_bound((uintptr_t)p + n));
   Blocks[(uintptr_t)p] = {(uintptr_t)p + n, self->id, self->nallocs++};
   // New memory, though it may have been freed where nothing is instrumented
   // (libstdc++ frees exception objects).
@@ -3304,7 +3320,6 @@ void __adbg_free(void *p) {
   // The bytes allocated; malloc's usable size for blocks from elsewhere.
   auto it = Blocks.find((uintptr_t)p);
   size_t n = it != Blocks.end() ? it->second.end - it->first : malloc_usable_size(p);
-  if (it != Blocks.end()) Blocks.erase(it);
   access((uintptr_t)p, n, true, false, self->lastSrc);
   // --graphs: the storage ends here, and a later allocation of it is a new
   // object ([new.delete.dataraces]).
