@@ -95,6 +95,24 @@ ADBG_TEST(guard_spin_watched) {
   t.join();
 }
 
+// After T ends, each iteration rereads three unchanged locations before f,
+// which T changed: not a livelock. (Globals: a store to the spinner's own
+// frame would change its stack.)
+atomic<int> sa, sb, sc, sf;
+ADBG_TEST(spin_unchanged_before_changed) {
+  thread t([] { sf.store(1, RLX); });
+  while (!(sa.load(RLX) + sb.load(RLX) + sc.load(RLX) + sf.load(RLX))) {}
+  t.join();
+}
+
+// The same loop with nothing to wait for is a livelock.
+// expect spin_unchanged_forever: livelock
+ADBG_TEST(spin_unchanged_forever) {
+  thread t([] { sb.load(RLX); });
+  while (!(sa.load(RLX) + sb.load(RLX) + sc.load(RLX) + sf.load(RLX))) {}
+  t.join();
+}
+
 // T2 reads x before T1 runs (not stale), then two stale reads after seeing
 // y == 1: within --stale-repeat 2.
 ADBG_TEST(prune_keeps_stale_budget) {

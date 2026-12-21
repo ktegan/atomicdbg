@@ -374,7 +374,9 @@ or RISC-V as compiled.
     they still let other threads run, since one may be waiting for the
     value in between. If its stack is unchanged too, running it again
     would only repeat itself, so it waits until another thread makes
-    progress; when no thread can, the execution is a livelock. Otherwise it
+    progress; when no thread can, and every such thread has gone around
+    its loop again (reread a location it already reread since the last
+    progress), the execution is a livelock. Otherwise it
     may continue at the cost of a preemption, which pays for up to 64 more
     spin reads while the other threads stall (with `--bound -1`, at most 8
     times in a row).
