@@ -2,7 +2,10 @@
 
 From the last full run (2026-12-16, herdtools7 7.59, clang 21.1, GenMC v0.20.0,
 AMD Ryzen 7 5800H). The tables come from `validate/results.py` over the
-reports; see `README.md` for the commands.
+reports; see `README.md` for the commands. A rerun of the herd7 comparisons,
+`hw_run.py` and `test_axioms.py` at commit 0205558 (2026-12-21) gave the same
+herd7 tables, 27/27 axiom tests, and 0 hardware states outside atomicdbg's
+(below).
 
 ## atomicdbg against herd7
 
@@ -47,7 +50,8 @@ seqlock writer.
 |---|---|---|
 | `compiled.py` (clang -O2 assembly on herd7's models), RMW corpus | 2033 × aarch64, riscv, x86 | 0 states outside atomicdbg's |
 | `compiled.py`, main corpus | 4768 × aarch64 (v8.0 and v8.1 LSE), riscv, x86; 4745–4748 compiled and run per target | 0 states outside atomicdbg's |
-| `hw_run.py` (litmus7 on this x86 machine), main corpus | 4749 tests, 5374M iterations | 0 states outside atomicdbg's; 2645 tests had allowed states not seen |
+| `hw_run.py` (litmus7 on this x86 machine), main corpus | 4749 tests, 5374M iterations | 0 states outside atomicdbg's; 2645 allowed states not seen |
+| `hw_run.py`, generated part of the main corpus, at 0205558 | 4699 tests, 5182M iterations | 0 states outside atomicdbg's; 3042 allowed states not seen |
 | `nt_stress.cpp` (seqlock, non-temporal payload stores) | no SFENCE; SFENCE; plain stores | 20.9M torn and 72K stale of 26.4M accepted reads; 0 of 18.3M; 0 of 11.3M. atomicdbg fails the first and passes the others (`tests/litmus/nontemporal.cpp`) |
 
 `compiled.py` skips about 20 tests per target: atomicdbg has no result for
