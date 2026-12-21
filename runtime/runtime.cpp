@@ -688,8 +688,9 @@ void foldEvents() {
   for (; folded < S->nevents; ++folded) T[S->events[folded].tid]->h = mix(T[S->events[folded].tid]->h, eventHash(S->events[folded]));
 }
 
-uint64_t moHash(const Loc &L, uint64_t m) {
-  for (int w : L.mo) m = mix(m, W[w].ev >= 0 ? ident(W[w].ev) : mix(W[w].tid + 7, W[w].val));
+// initVals: hash initial values (a block's earlier contents, for heap memory).
+uint64_t moHash(const Loc &L, uint64_t m, bool initVals = true) {
+  for (int w : L.mo) m = mix(m, W[w].ev >= 0 ? ident(W[w].ev) : mix(W[w].tid + 7, initVals ? W[w].val : 0));
   return m;
 }
 
@@ -717,24 +718,28 @@ uint64_t stateHash() {
   return h;
 }
 
+uint64_t heapKey(uintptr_t a);
+
 // True if the search found this execution graph before, e.g. in an earlier round.
 bool foundBefore() {
   // Hashed afresh: keeping a promise sets a read's rf and sync after the
-  // read was folded into its thread's hash, and locations are named by
-  // heapKey. Plain accesses (logged for --graphs) and frees are left out:
-  // race-free plain reads follow from the rest, and frees and the threads'
-  // own heap bookkeeping depend on the order threads allocated in.
+  // read was folded into its thread's hash, and locations, and values that
+  // point into heap blocks, are named by heapKey. Plain accesses (logged for
+  // --graphs) and frees are left out: race-free plain reads follow from the
+  // rest, and frees and the threads' own heap bookkeeping depend on the
+  // order threads allocated in.
   std::vector<uint64_t> th(nthreads);
   for (uint32_t i = 0; i < S->nevents; ++i) {
     const Event &e = S->events[i];
     if (e.kind == EvFree || ((e.kind == EvRead || e.kind == EvWrite) && !e.racy)) continue;
     Event k = e;
     if (e.loc >= 0) k.addr = AllLocs[e.loc]->key;
+    k.value = heapKey(e.value), k.old = heapKey(e.old); // pointers into heap blocks too
     th[e.tid] = mix(th[e.tid], eventHash(k));
   }
   uint64_t h = 0;
   for (int i = 0; i < nthreads; ++i) h += mix(th[i], i);
-  for (Loc *L : AllLocs) h += moHash(*L, L->key);
+  for (Loc *L : AllLocs) h += moHash(*L, L->key, false);
   for (size_t i = h % kFound, probe = 0; probe < 64; ++probe, i = (i + 1) % kFound) {
     Found &f = F[i];
     if (f.gen != sGen) { f = {h, sGen}; return false; }
@@ -3780,6 +3785,15 @@ long syscall(long nr, ...) {
 std::string adbg::addrName(uint64_t a) { return symbolize(a); }
 
 int main(int argc, char **argv) {
+  // glibc's per-thread cache (tcache) returns its blocks to the heap when the
+  // OS thread exits, at a time the scheduler does not control. Heap addresses,
+  // and with them pointer values and state hashes, would then differ between
+  // runs. Run without it.
+  constexpr const char *kNoTcache = "glibc.malloc.tcache_count=0";
+  if (const char *e = getenv("GLIBC_TUNABLES"); !e || !strstr(e, kNoTcache)) {
+    setenv("GLIBC_TUNABLES", (e && *e ? std::string(e) + ":" + kNoTcache : std::string(kNoTcache)).c_str(), 1);
+    execv("/proc/self/exe", argv); // if it fails, run with the cache
+  }
   if (!parseArgs(argc, argv)) return 2;
   initReal();
   initClocks();

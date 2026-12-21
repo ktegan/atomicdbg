@@ -388,9 +388,12 @@ or RISC-V as compiled.
     result line counts distinct complete execution graphs (each thread's
     events, what each read read from, and the modification order of each
     location), as herd7 and GenMC count executions. A location in heap memory
-    the test allocated is named by the allocating thread, its count of
-    allocations and the offset, not by its address, which depends on the
-    order in which threads allocated.
+    the test allocated, and a value that points into one, is named by the
+    allocating thread, its count of allocations and the offset, not by its
+    address, which depends on the order in which threads allocated. The test
+    runs with glibc's per-thread malloc cache off (it returns blocks to the
+    heap when an OS thread exits, at a time the search does not control), so
+    a run gives the same result each time.
   - **Mixed sizes:** a load that overlaps atomic locations of other sizes
     (as `std::shared_ptr` reads both counts at once) reads the newest value
     of each. Atomic locations never written are dropped when a differently
