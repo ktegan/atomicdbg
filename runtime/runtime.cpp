@@ -134,6 +134,8 @@ struct Thread {
   struct Spurious { int n; uint64_t stk, nw; };
   std::unordered_map<const char *, Spurious> spurious; // weak CAS site -> spurious failures in a row
   int spinning = 0;    // SpinYield or SpinPure after rereading a value
+  uintptr_t spinAddr = 0;            // location of the last pure spin read
+  std::vector<uintptr_t> idleSeen;   // locations pure-read in idle rounds since the last progress
   int spins = 0;       // times in a row a spinning thread was continued
   int freeSpins = 0;   // spin reads left before it yields again
   uint64_t nstale = 0;     // stale and promised reads
@@ -697,6 +699,7 @@ uint64_t stateHash() {
   for (int i = 0; i < nthreads; ++i) {
     Thread &t = *T[i];
     uint64_t th = mix(t.h, i | t.st << 4 | t.spinning << 6 | t.wait << 8 | (uint64_t)t.spins << 16 | (uint64_t)t.freeSpins << 32);
+    for (uintptr_t a : t.idleSeen) th += mix(a, 3);
     for (auto &[a, r] : t.lastRead)
       if (r.stale) th += mix(a, r.stale); // budgets left for stale reads
     h += mix(th);
@@ -887,21 +890,26 @@ void pickNext(bool countSteps) {
     for (int k = 0; k < nt; ++k) alts[n++] = tmo[k];
   if (n == 0) {
     // Only spinning threads remain. Let them run again; report a livelock if
-    // pure spinners keep spinning with no other progress. With a thread
-    // parked at a failure, spinners only matter if they keep the promises:
-    // yield spinners get kSpinCap rounds.
-    bool anySpin = false, pure = true;
+    // pure spinners keep spinning with no other progress. A round counts only
+    // once each spinner rereads a location it already reread since the last
+    // progress: a loop may reread several unchanged locations before one that
+    // changed. With a thread parked at a failure, spinners only matter if
+    // they keep the promises: yield spinners get kSpinCap rounds.
+    bool anySpin = false, pure = true, fresh = false;
     for (int i = 0; i < nthreads; ++i)
       if (T[i]->st == Runnable && T[i]->spinning && may(i)) {
+        Thread &u = *T[i];
         anySpin = true;
-        pure &= T[i]->spinning == SpinPure;
-        T[i]->spinning = SpinNone;
+        pure &= u.spinning == SpinPure;
+        if (u.spinning == SpinPure && std::find(u.idleSeen.begin(), u.idleSeen.end(), u.spinAddr) == u.idleSeen.end())
+          u.idleSeen.push_back(u.spinAddr), fresh = true;
+        u.spinning = SpinNone;
       }
     if (anySpin && !pure && parked && ++idleRounds > kSpinCap) {
       S->capped |= CapSpin;
       stuck();
     }
-    if (!anySpin || (pure && ++idleRounds > kSpinLimit)) stuck();
+    if (!anySpin || (pure && !fresh && ++idleRounds > kSpinLimit)) stuck();
     return pickNext(false);
   }
   for (int k = 0; k < ns; ++k) alts[n + k] = spin[k];
@@ -1018,6 +1026,7 @@ void progress(const Thread *restorer = nullptr) {
     if (&x == restorer) continue;
     if (!restorer || x.st == Runnable) idleRounds = 0;
     x.spinning = SpinNone, x.spins = 0, x.freeSpins = 0;
+    x.idleSeen.clear();
   }
 }
 
@@ -1362,7 +1371,7 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
   // stale read since the last read of the location, the loop still has newer
   // values to see.
   if (lr.src == src && lr.val == wr.val && lr.nw == t.wsig && !e.stale) {
-    if (lr.stk == t.curStk && lr.ns == t.nstale) t.spinning = SpinPure;
+    if (lr.stk == t.curStk && lr.ns == t.nstale) t.spinning = SpinPure, t.spinAddr = L.addr;
     else if (t.freeSpins > 0) --t.freeSpins;
     else t.spinning = SpinYield;
   }
@@ -3170,7 +3179,7 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   if (k >= opts.size()) {
     auto [v, j, ok] = pv[k - opts.size()];
     sp = {ok || v != e ? 0 : sp.n + 1, self->curStk, self->wsig};
-    if (sp.n) idleRounds = 0; // a spurious failure is progress: the retry may succeed
+    if (sp.n) idleRounds = 0, self->idleSeen.clear(); // a spurious failure is progress: the retry may succeed
     access((uintptr_t)p, n, ok, true, src);
     int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : v, src);
     S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
@@ -3185,7 +3194,7 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   auto [w, ok] = opts[k];
   boundBy(L, H, w);
   sp = {ok || W[w].val != e ? 0 : sp.n + 1, self->curStk, self->wsig};
-  if (sp.n) idleRounds = 0; // a spurious failure is progress: the retry may succeed
+  if (sp.n) idleRounds = 0, self->idleSeen.clear(); // a spurious failure is progress: the retry may succeed
   access((uintptr_t)p, n, ok, true, src);
   int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : W[w].val, src);
   S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
