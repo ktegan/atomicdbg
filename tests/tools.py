@@ -207,6 +207,17 @@ def analysis_unmodelled_code():
     return True, out
 
 
+def analysis_caught_pointer():
+    # a handler for a pointer type gets the thrown pointer, through which it writes gy
+    f = ROOT / "tests" / "tools" / "analysis" / "caught_pointer.cpp"
+    out = ""
+    for opt in ("-O0", "-O2"):
+        _, r = adbg("check", f, "--model", "c++", "--bound", -1, "--opt=" + opt, "--fail-if-not-safe")
+        out += r
+        if "PASS  caught_pointer" not in r or "a=1; b=2;" not in r.replace("b=2; a=1;", "a=1; b=2;"): return False, out
+    return True, out
+
+
 def analysis_keep_before_unknown_code():
     # a read with a known write that another thread reads is covered, whatever runs after it
     out = analysis("keep_before_unknown_code", "--fail-if-not-safe")
@@ -256,5 +267,5 @@ CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_s
          weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
-         analysis_thread_exit, analysis_unmodelled_code, analysis_keep_before_unknown_code,
+         analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed]

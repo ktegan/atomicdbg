@@ -586,8 +586,12 @@ struct Analysis {
         Cell h{obj(Object::Heap, &CB), 0};
         add(&CB, {h});
         for (Cell c : pts(CB.getArgOperand(0))) store(h, 1, load({c.obj, Any}, 1));
-      } else if (N == "__cxa_begin_catch" || N == "memchr" || N == "strchr")
+      } else if (N == "__cxa_begin_catch" || N == "memchr" || N == "strchr") {
         add(&CB, shift(pts(CB.getArgOperand(0)), Any));
+        // A handler for a pointer type gets the thrown pointer itself.
+        if (N == "__cxa_begin_catch")
+          for (Cell c : pts(CB.getArgOperand(0))) add(&CB, load({c.obj, Any}, 8));
+      }
       else if (N == "pthread_create" || N.starts_with("_ZNSt6thread15_M_start_thread")) spawned(CB);
       else if (N == "pthread_exit") changed |= insert(ThreadRets, pts(CB.getArgOperand(0)));
       else if (N == "pthread_join" && CB.arg_size() == 2)
