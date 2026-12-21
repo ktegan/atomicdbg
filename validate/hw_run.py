@@ -22,9 +22,11 @@ def state(text):
 
 
 def run_litmus7(files, work, runs, size, jobs):
-    subprocess.run(["litmus7", "-mach", MACH[platform.machine()], "-c11", "true", "-a", str(jobs),
-                    "-r", str(runs), "-s", str(size), "-o", str(work)] + [str(f) for f in files],
-                   check=True, capture_output=True, text=True)
+    gen = subprocess.run(["litmus7", "-mach", MACH[platform.machine()], "-c11", "true", "-a", str(jobs),
+                          "-r", str(runs), "-s", str(size), "-o", str(work)] + [str(f) for f in files],
+                         check=True, capture_output=True, text=True)
+    if "Non compliant topology" in gen.stderr:  # litmus7 then skips every test but exits 0
+        sys.exit(f"litmus7: {gen.stderr.strip().splitlines()[0]}\n--jobs must be a multiple of the SMT width")
     subprocess.run(["make", "-j", str(jobs)], cwd=work, capture_output=True, text=True)
     out = subprocess.run(["sh", "run.sh"], cwd=work, capture_output=True, text=True).stdout
     res, obs, cur, hist = {}, {}, None, False
