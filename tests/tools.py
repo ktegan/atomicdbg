@@ -2,7 +2,7 @@
 
 Each case returns (ok, detail). Run through tests/run.py.
 """
-import os, pathlib, re, shutil, subprocess, sys, tempfile
+import os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADBG = ROOT / "adbg"
@@ -263,9 +263,79 @@ def heap_identity():
     return "heap_in_threads  2 executions" in a and "heap_in_main  2 executions" in b, a + b
 
 
+def mixed_size_counted_once():
+    # reads of two sizes, no writes: one execution graph
+    _, out = adbg("check", FIX / "jobs" / "mixed_size.cpp", "--model", "rc11")
+    return "PASS  mixed_size_reads  1 executions" in out, out
+
+def jobs_same_result():
+    # --jobs: the same verdicts and counts as one process
+    f, outs = FIX / "jobs" / "lb_rmw.cpp", ""
+    ok = True
+    for j in ("1", "3"):
+        _, dep = adbg("check", f, "--test", "lb_rmw_dep", "--model", "c++", "--jobs", j)
+        _, unused = adbg("check", f, "--test", "lb_rmw_unused", "--model", "c++", "--jobs", j)
+        _, seq = adbg("check", ROOT / "examples" / "seqlock_test.cpp", "--model", "c++", "--jobs", j)
+        ok &= ("FAIL  lb_rmw_dep  (assertion" in dep and "lb_rmw_unused  4 executions" in unused and
+               "seqlock_with_fences  431 executions" in seq and "FAIL  seqlock_without_fences  (assertion" in seq)
+        outs += dep + unused + seq
+    return ok, outs[-2000:]
+
+def checkpoint_resume():
+    # a run stopped by SIGTERM resumes from its checkpoint, with other --jobs, to the full count
+    with tempfile.TemporaryDirectory() as d:
+        ck = pathlib.Path(d) / "ck"
+        args = ["check", ROOT / "examples" / "seqlock_test.cpp", "--test", "seqlock_with_fences", "--model", "c++",
+                "--bound", "3", "--checkpoint", ck]
+        adbg(*args[:6], "--bound", "0")  # compiles the test, so the signal reaches the search
+        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args), "--jobs", "2"], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        time.sleep(1)
+        p.send_signal(signal.SIGTERM)
+        first = p.communicate(timeout=600)[0]
+        saved = ck.exists()
+        rc, out = adbg(*args, "--jobs", "3")
+        return (p.returncode == 3 and "STOPPED  seqlock_with_fences" in first and saved and rc == 0 and
+                "seqlock_with_fences  845 executions" in out and not ck.exists()), first + out
+
+def jobs_workers_end():
+    # --jobs workers end with their explorer, and the search ends when a worker dies
+    f = ROOT / "examples" / "seqlock_test.cpp"
+    args = ["check", f, "--test", "seqlock_with_fences", "--model", "c++", "--granule", "1", "--jobs", "3"]
+    adbg(*args[:6], "--bound", "0")  # compiles the test
+
+    def children(pid):
+        return [int(c) for c in pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+
+    def start():
+        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args)], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        for _ in range(200):
+            time.sleep(0.05)
+            for e in children(p.pid):
+                if len(w := children(e)) == 3: return p, e, w
+        os.killpg(p.pid, signal.SIGKILL)
+        raise AssertionError("no --jobs workers started")
+
+    ok, out = True, ""
+    for victim in ("explorer", "worker"):
+        p, explorer, workers = start()
+        try:
+            if victim == "explorer": os.kill(p.pid, signal.SIGTERM)
+            else: os.kill(workers[1], signal.SIGKILL)
+            try: got = p.communicate(timeout=30)[0]  # a live worker keeps the pipe open
+            except subprocess.TimeoutExpired: ok, got = False, f"still running after the {victim} died\n"
+        finally:
+            try: os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+        if victim == "worker": ok &= "a --jobs worker process died" in got
+        out += got
+    return ok, out
+
 CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
-         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed]
+         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed,
+         jobs_same_result, checkpoint_resume, jobs_workers_end, mixed_size_counted_once]

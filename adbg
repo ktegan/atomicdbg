@@ -11,7 +11,7 @@
 The core commands print text and can write JSON (--json). Graphical views are
 produced separately from that JSON by ui/render.py.
 """
-import argparse, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent
 BUILD = ROOT / "build"
@@ -125,6 +125,9 @@ def runtime_args(args):
          "--stale-repeat", str(args.stale_repeat), "--spurious", str(args.spurious), "--promise-events", str(args.promise_events), "--granule", str(args.granule),
          "--timeout", str(args.timeout)]
     if args.time: a += ["--time", str(args.time)]
+    if getattr(args, "jobs", 1) > 1: a += ["--jobs", str(args.jobs)]
+    if getattr(args, "checkpoint", None):
+        a += ["--checkpoint", str(pathlib.Path(args.checkpoint).resolve()), "--checkpoint-every", str(args.checkpoint_every)]
     if args.test: a += ["--test", args.test]
     if args.random: a += ["--random", str(args.random), "--seed", str(args.seed)]
     if args.json: a += ["--json", args.json]
@@ -146,7 +149,11 @@ def cmd_check(args):
     extra = []
     if getattr(args, "hb", None):
         extra = ["--hb", resolve_spec(args.hb[0], files), resolve_spec(args.hb[1], files)]
-    return subprocess.run([str(exe), *runtime_args(args), *extra]).returncode
+    p = subprocess.Popen([str(exe), *runtime_args(args), *extra])
+    # SIGINT and SIGTERM go to the test binary, which saves its --checkpoint first.
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda s, _: p.send_signal(s))
+    return p.wait()
 
 
 def cmd_explain(args):
@@ -358,6 +365,11 @@ def add_run(p):
     p.add_argument("--max-steps", type=int, default=20000)
     p.add_argument("--time", type=int, default=0,
                    help="raise the preemption bound from 0 until SEC seconds are spent (overrides --bound)")
+    p.add_argument("--jobs", type=int, default=1, help="search in N processes; the counts and verdict are the same as with 1")
+    p.add_argument("--checkpoint", metavar="FILE",
+                   help="save the search to FILE every 10 minutes and on Ctrl-C or SIGTERM; the same command resumes "
+                        "from it (needs --test)")
+    p.add_argument("--checkpoint-every", type=int, default=600, metavar="SEC", help="seconds between checkpoints")
     p.add_argument("--stale-repeat", type=int, default=2, help="stale reads of one location in a row per thread")
     p.add_argument("--spurious", type=int, default=1, help="spurious compare_exchange_weak failures in a row")
     p.add_argument("--promise-events", type=int, default=0,

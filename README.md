@@ -92,6 +92,20 @@ parallel, longest first by the times of the previous run.
 - `--time SEC`: iterative deepening. Searches with preemption bound 0, 1,
   2, ... until the search is exhaustive or the time runs out. Overrides
   `--bound`.
+- `--jobs N`: search in N processes. Each takes a part of the search tree
+  and hands parts of its own to idle ones. They share the table of
+  executions found, so the counts and verdict are those of one process.
+  A failing test may report a different failing execution. Certification
+  results are not shared within a round, so `--stats` shows more
+  certification runs. Not with `--random`.
+- `--checkpoint FILE`: saves the search to FILE every 10 minutes and on
+  SIGINT or SIGTERM. A stopped run exits with status 3. Running the same
+  command again resumes from FILE, with any `--jobs`, and FILE is deleted
+  when the search ends. The build, the other arguments and the
+  environment must be the same; otherwise adbg refuses to resume. Needs
+  `--test`. Not with `--random`. The file holds the table of executions
+  found, about 25 MB.
+- `--checkpoint-every SEC`: save interval for `--checkpoint`, default 600.
 - `--random N`: sample N random executions instead of searching exhaustively.
 - `--max-steps`, `--max-execs`, `--timeout`: limits on executions. The
   search varies the latest choices first, so one cut off by `--max-execs`
