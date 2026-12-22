@@ -799,6 +799,8 @@ bool mayWrite(int u, int tid, uint32_t clk) {
 }
 
 bool mayDepend(int u, const Promise &p);
+int pos(const Loc &L, int w);
+int lowBound(const Loc &L, const Thread &t);
 
 // The promise analysis (pass/PromiseAnalysis.cpp) puts its verdict above an
 // atomic read's order: no later write may depend on the read, or the
@@ -864,7 +866,9 @@ void checkKeepable() {
     }
     bool live = p.spread, can = false;
     for (int u = 0; u < nthreads && !live; ++u) live = (T[u]->st != Finished || !T[u]->joined) && mayDepend(u, p);
-    for (int u = 0; u < nthreads && live && !can; ++u) can = mayWrite(u, p.rd[0].tid, p.rd[0].clk);
+    // A thread that has seen p's upper bound, or a later write, writes after it (coherence).
+    for (int u = 0; u < nthreads && live && !can; ++u)
+      can = mayWrite(u, p.rd[0].tid, p.rd[0].clk) && !(p.high >= 0 && lowBound(*p.L, *T[u]) >= pos(*p.L, p.high));
     if (!can) finish(StRedundant, nullptr, "a promised value can no longer be written");
   }
 }
