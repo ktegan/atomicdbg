@@ -124,14 +124,15 @@ int printsFormat(StringRef N) {
 // Only read what their pointer arguments point to: puts, fputs, and printf
 // and fprintf with a constant format without %n.
 bool readsArgs(const CallBase &CB, StringRef N) {
-  // Futex waits and wakes (std::future, std::atomic::wait) read the futex
-  // word. Syscall numbers are the host's, which the tests are built for.
+  // Futex waits, wakes and requeues (std::future, std::atomic::wait) read the
+  // futex word. Syscall numbers are the host's, which the tests are built for.
   if (N.starts_with("_ZNSt28__atomic_futex_unsigned_base")) return true;
   if (N == "syscall" && CB.arg_size() >= 3) {
     auto *Nr = dyn_cast<ConstantInt>(CB.getArgOperand(0)), *Op = dyn_cast<ConstantInt>(CB.getArgOperand(2));
     if (!Nr || !Op || Nr->getSExtValue() != SYS_futex) return false;
     int64_t cmd = Op->getSExtValue() & FUTEX_CMD_MASK;
-    return cmd == FUTEX_WAIT || cmd == FUTEX_WAKE || cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_WAKE_BITSET;
+    return cmd == FUTEX_WAIT || cmd == FUTEX_WAKE || cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_WAKE_BITSET ||
+           cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE;
   }
   int f = printsFormat(N);
   if (f == -1) return true;

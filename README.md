@@ -126,7 +126,8 @@ parallel, longest first by the times of the previous run.
 - `--no-promise-analysis`, `--fail-if-not-safe`: see the promise analysis
   under How it works.
 - `--spurious N`: how many times in a row a `compare_exchange_weak` may fail
-  spuriously, or a condition variable wait may wake spuriously, default 1.
+  spuriously, or a condition variable or futex wait may wake spuriously.
+  Default 1.
 - `--granule`: unit size for racy scopes.
 - `--hb A B`: every execution of B must have an execution of A that happens
   before it. Each of A and B is written as `file:line`, or just `line`.
@@ -406,7 +407,7 @@ AArch64 or RISC-V as compiled.
     `sem_t`, and futex calls (`std::atomic::wait/notify`, `std::latch`,
     `std::barrier`, `std::counting_semaphore`) block the thread in the
     scheduler. Lost wakeups then show up as deadlocks. Condition variable
-    waits may wake spuriously.
+    and futex waits may wake spuriously.
   - **Time:** during a test, clocks show the time the run started plus a
     virtual offset, the same in every execution. A wait with a deadline may
     time out: for free when no other thread can run, otherwise at the cost
@@ -502,13 +503,18 @@ AArch64 or RISC-V as compiled.
   - As with `rc11`, the search misses executions that need more than `--bound`
     preemptions or `--stale-repeat` stale reads.
 - **Futexes:** only futex calls made through `syscall()` are intercepted, as
-  libstdc++ makes them. Inline `syscall` instructions are not. Wait and wake
-  each act as a seq_cst fence, like the kernel's full barriers. As in the
-  kernel:
+  libstdc++ makes them. Inline `syscall` instructions are not. Wait, wake,
+  the bitset forms, requeue, cmp_requeue and wake_op are modelled, with
+  Linux's results and errors. PI futexes and the futex2 calls (`futex_wait`,
+  `futex_wake`, `futex_requeue`, `futex_waitv`) stop the test with an error.
+  Each operation acts as a seq_cst fence, like the kernel's full barriers. As
+  in the kernel:
   - A wait reads the futex word, as a relaxed load, and blocks in one step.
   - A wait after a wake reads the newest write that the wake saw, or a newer
     one.
   - Wake does not synchronize with wait.
+  - A shared wake does not find a private waiter.
+  - A wait may return 0 spuriously. `--spurious` sets how many times in a row.
 - **libstdc++ wait/notify:** `std::atomic::wait` with a release store, and
   `std::latch`, report deadlocks. These are lost wakeups in libstdc++ itself,
   and the report says so.
