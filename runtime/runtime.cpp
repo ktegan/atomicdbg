@@ -25,6 +25,7 @@
 #include "rt.h"
 
 #include <algorithm>
+#include <alloca.h>
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -2708,6 +2709,13 @@ void unconfirmed() {
   snprintf(S->msg, sizeof S->msg, "a promised value was never written (the execution ended unexpectedly)");
 }
 
+// The test runs on the explorer's stack, below runOne's frame. Its stack
+// variables must have the same addresses in every execution, whichever path
+// (search or certify) called runOne, so runOne starts the child at this
+// fixed address.
+char *runBase;
+constexpr size_t kRunDepth = 1 << 20; // below main's frame
+
 void runOne(const Test &t, int outFd) {
   S->nchoices = 0;
   S->status = StError;
@@ -2733,6 +2741,14 @@ void runOne(const Test &t, int outFd) {
   for (int i = 0; i < nexiting;)
     if (waitpid(exiting[i], nullptr, nexiting == 64 ? 0 : WNOHANG) != 0) exiting[i] = exiting[--nexiting];
     else ++i;
+  char *frame = (char *)__builtin_frame_address(0);
+  if (frame <= runBase) {
+    S->status = StError;
+    snprintf(S->msg, sizeof S->msg, "the explorer's stack is deeper than %zu bytes", kRunDepth);
+    return;
+  }
+  volatile char *pad = (char *)alloca(frame - runBase);
+  pad[0] = 0;
   pid_t pid = fork();
   if (pid == 0) runChild(t, outFd);
   // Pids from other children (one killed just after it wrote) are skipped.
@@ -3813,6 +3829,7 @@ int main(int argc, char **argv) {
     setenv("GLIBC_TUNABLES", (e && *e ? std::string(e) + ":" + kNoTcache : std::string(kNoTcache)).c_str(), 1);
     execv("/proc/self/exe", argv); // if it fails, run with the cache
   }
+  runBase = (char *)__builtin_frame_address(0) - kRunDepth;
   if (!parseArgs(argc, argv)) return 2;
   initReal();
   initClocks();
