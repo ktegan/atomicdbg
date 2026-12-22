@@ -125,6 +125,7 @@ def runtime_args(args):
          "--stale-repeat", str(args.stale_repeat), "--spurious", str(args.spurious), "--promise-events", str(args.promise_events), "--granule", str(args.granule),
          "--timeout", str(args.timeout)]
     if args.time: a += ["--time", str(args.time)]
+    if getattr(args, "jobs", 1) > 1: a += ["--jobs", str(args.jobs)]
     if args.test: a += ["--test", args.test]
     if args.random: a += ["--random", str(args.random), "--seed", str(args.seed)]
     if args.json: a += ["--json", args.json]
@@ -358,6 +359,7 @@ def add_run(p):
     p.add_argument("--max-steps", type=int, default=20000)
     p.add_argument("--time", type=int, default=0,
                    help="raise the preemption bound from 0 until SEC seconds are spent (overrides --bound)")
+    p.add_argument("--jobs", type=int, default=1, help="search in N processes; the counts and verdict are the same as with 1")
     p.add_argument("--stale-repeat", type=int, default=2, help="stale reads of one location in a row per thread")
     p.add_argument("--spurious", type=int, default=1, help="spurious compare_exchange_weak failures in a row")
     p.add_argument("--promise-events", type=int, default=0,

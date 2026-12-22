@@ -263,9 +263,24 @@ def heap_identity():
     return "heap_in_threads  2 executions" in a and "heap_in_main  2 executions" in b, a + b
 
 
+
+def jobs_same_result():
+    # --jobs: the same verdicts and counts as one process
+    f, outs = FIX / "jobs" / "lb_rmw.cpp", ""
+    ok = True
+    for j in ("1", "3"):
+        _, dep = adbg("check", f, "--test", "lb_rmw_dep", "--model", "c++", "--jobs", j)
+        _, unused = adbg("check", f, "--test", "lb_rmw_unused", "--model", "c++", "--jobs", j)
+        _, seq = adbg("check", ROOT / "examples" / "seqlock_test.cpp", "--model", "c++", "--jobs", j)
+        ok &= ("FAIL  lb_rmw_dep  (assertion" in dep and "lb_rmw_unused  4 executions" in unused and
+               "seqlock_with_fences  431 executions" in seq and "FAIL  seqlock_without_fences  (assertion" in seq)
+        outs += dep + unused + seq
+    return ok, outs[-2000:]
+
 CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
-         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed]
+         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed,
+         jobs_same_result]

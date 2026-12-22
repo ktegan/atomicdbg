@@ -44,6 +44,7 @@
 #include <map>
 #include <pthread.h>
 #include <random>
+#include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
 #include <string>
@@ -496,8 +497,7 @@ int ignoreSpec(int st, const char *src) {
   return -1;
 }
 
-void addOutcome() {
-  const Outcome &a = S->obs;
+void addOutcome(const Outcome &a) {
   if (!a.n) return;
   for (uint32_t i = 0; i < S->noutcomes; ++i) {
     const Outcome &b = S->outcomes[i];
@@ -565,7 +565,7 @@ bool foundBefore();
     snprintf(msg + n, sizeof msg - n, "\n  libstdc++'s notify read a stale waiter count and skipped the wake: a lost wakeup "
              "in libstdc++ itself (see README); --ignore %s skips these executions", kIgnoreNotify);
   }
-  if (st == StOk && !S->certifying) addOutcome();
+  if (st == StOk && !S->certifying) addOutcome(S->obs);
   if (st == StOk && !S->certifying && !S->random && foundBefore()) {
     st = StRedundant;
     snprintf(msg, sizeof msg, "an execution found before");
@@ -756,10 +756,23 @@ bool foundBefore() {
   uint64_t h = 0;
   for (int i = 0; i < nthreads; ++i) h += mix(th[i], i);
   for (Loc *L : AllLocs) h += moHash(*L, L->key, false, graphId);
-  for (size_t i = h % kFound, probe = 0; probe < 64; ++probe, i = (i + 1) % kFound) {
+  // --jobs: other workers' executions use F at the same time. A slot is
+  // claimed by setting gen to sGen | kBusy, then filled.
+  constexpr uint32_t kBusy = 1u << 31;
+  for (size_t i = h % kFound, probe = 0, spins = 0; probe < 64;) {
     Found &f = F[i];
-    if (f.gen != sGen) { f = {h, sGen}; return false; }
-    if (f.key == h) return true;
+    uint32_t g = __atomic_load_n(&f.gen, __ATOMIC_ACQUIRE);
+    if (g == (sGen | kBusy) && ++spins < (1u << 24)) continue;
+    if (g != sGen && g != (sGen | kBusy)) {
+      if (__atomic_compare_exchange_n(&f.gen, &g, sGen | kBusy, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        f.key = h;
+        __atomic_store_n(&f.gen, sGen, __ATOMIC_RELEASE);
+        return false;
+      }
+      continue;
+    }
+    if (g == sGen && f.key == h) return true;
+    ++probe, spins = 0, i = (i + 1) % kFound;
   }
   return false;
 }
@@ -2581,6 +2594,7 @@ void usage() {
           "                      A and B are file:line or line\n"
           "  --json FILE         write a machine-readable report\n"
           "  --graphs FILE       append each execution's graph to FILE, one JSON object per line\n"
+          "  --jobs N            search in N processes (default 1)\n"
           "  --quiet             only print the result line\n",
           "adbg-test");
 }
@@ -2627,6 +2641,7 @@ bool parseArgs(int argc, char **argv) {
     else if (a == "--coverage") O.coverage = next();
     else if (a == "--quiet") O.quiet = true;
     else if (a == "--stats") O.stats = true;
+    else if (a == "--jobs") O.jobs = std::clamp(atoi(next()), 1, kMaxJobs);
     else if (a == "--ignore") {
       std::string s = next(), kind = s.substr(0, s.find(':'));
       bool ok = s == kIgnoreNotify || kind == "*";
@@ -2711,8 +2726,8 @@ void unconfirmed() {
 
 // The test runs on the explorer's stack, below runOne's frame. Its stack
 // variables must have the same addresses in every execution, whichever path
-// (search or certify) called runOne, so runOne starts the child at this
-// fixed address.
+// (search, certify, a --jobs worker) called runOne, so runOne starts the
+// child at this fixed address.
 char *runBase;
 constexpr size_t kRunDepth = 1 << 20; // below main's frame
 
@@ -2838,6 +2853,249 @@ struct Search {
   bool complete = false, failed = false;
 };
 
+// --jobs N: the search runs in N worker processes. Each takes a subtree (a
+// choice prefix) from a shared stack and, when another worker is idle, gives
+// away the other choices at its shallowest open choice point. A round ends
+// when every worker is idle; the explorer then merges what the workers found
+// (later writes' values, certifications, outcomes) and starts the next round.
+// F is shared, so each execution graph counts once. Workers do not allocate
+// on the heap: executions forked from any of them must see the same addresses.
+constexpr uint32_t kMaxItemDepth = 256, kMaxItems = 1024;
+struct Item { uint32_t len; Choice c[kMaxItemDepth]; };
+struct WorkerOut {
+  uint64_t execs, pruned, redundant, certRuns, certifications;
+  bool failed, cut; // cut: --max-execs or --time stopped it
+  Discarded discarded[32];
+  uint32_t outLen;
+  char out[1 << 16]; // the failing execution's output
+};
+struct Coord {
+  std::atomic<int> lock;
+  int idle;
+  bool finished, stop;
+  std::atomic<uint64_t> runs;
+  std::atomic<uint32_t> spawners[kMaxThreads];
+  uint32_t nitems;
+  Item items[kMaxItems];
+  WorkerOut out[kMaxJobs];
+};
+Coord *C;
+Shared *Sw[kMaxJobs];
+
+void lockC() {
+  for (int z = 0; !C->lock.compare_exchange_weak(z, 1, std::memory_order_acquire); z = 0) sched_yield();
+}
+void unlockC() { C->lock.store(0, std::memory_order_release); }
+
+bool takeItem(Item &it) {
+  lockC();
+  ++C->idle;
+  for (;;) {
+    if (C->stop || C->finished) break;
+    if (C->nitems) {
+      it = C->items[--C->nitems];
+      --C->idle;
+      unlockC();
+      return true;
+    }
+    if (C->idle == O.jobs) { C->finished = true; break; }
+    unlockC();
+    timespec ts{0, 100000};
+    nanosleep(&ts, nullptr);
+    lockC();
+  }
+  unlockC();
+  return false;
+}
+
+// Gives away the other choices at the shallowest open choice point at or
+// below floor; the worker keeps the current one and no longer backtracks
+// above it.
+void donate(uint32_t &floor) {
+  lockC();
+  for (uint32_t d = floor; d < S->nchoices && d < kMaxItemDepth; ++d) {
+    const Choice &c = S->choices[d];
+    if (c.idx + 1 >= c.count) continue;
+    if (C->nitems + (c.count - c.idx - 1) <= kMaxItems) {
+      for (uint32_t k = c.count - 1; k > c.idx; --k) {
+        Item &it = C->items[C->nitems++];
+        it.len = d + 1;
+        std::copy(S->choices, S->choices + d + 1, it.c);
+        it.c[d].idx = k;
+      }
+      floor = d + 1;
+    }
+    break;
+  }
+  unlockC();
+}
+
+[[noreturn]] void worker(const Test &t, int j, double deadline) {
+  S = Sw[j];
+  V = (Visited *)mmap(nullptr, sizeof(Visited) * kVisited, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (V == MAP_FAILED) _exit(3);
+  if (doneFd[0] >= 0) close(doneFd[0]), close(doneFd[1]), doneFd[0] = doneFd[1] = -1;
+  int outFd = memfd_create("adbg-output", 0);
+  WorkerOut &w = C->out[j];
+  certRuns = certifications = 0;
+  memset(discarded, 0, sizeof discarded);
+  static Item it;
+  while (takeItem(it)) {
+    std::copy(it.c, it.c + it.len, S->choices);
+    S->prefixLen = it.len;
+    uint32_t floor = it.len;
+    for (;;) {
+      for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= C->spawners[k].load(std::memory_order_relaxed);
+      runOne(t, outFd);
+      for (int k = 0; k < kMaxThreads; ++k) C->spawners[k].fetch_or(S->spawners[k], std::memory_order_relaxed);
+      if (S->status == StCert) {
+        uint32_t stopped = S->nchoices;
+        certify(t, outFd, stopped);
+        S->prefixLen = stopped;
+        continue;
+      }
+      ++C->runs;
+      if (S->status != StRedundant || S->ignoredDrop)
+        for (size_t k = 0; k < O.ignore.size(); ++k) S->ignored[k] += S->ignoredNow >> k & 1;
+      if (S->status == StRedundant) {
+        ++w.redundant;
+        if (O.stats) noteDiscarded(S->msg);
+      } else ++w.execs;
+      if (S->status == StBound) ++w.pruned;
+      else if (S->status != StOk && S->status != StRedundant) {
+        std::string out = readFd(outFd);
+        w.outLen = std::min(out.size(), sizeof w.out);
+        memcpy(w.out, out.data(), w.outLen);
+        w.failed = true;
+        lockC();
+        C->stop = true;
+        unlockC();
+        goto done;
+      }
+      int i = (int)S->nchoices - 1;
+      while (i >= (int)floor && S->choices[i].idx + 1 >= S->choices[i].count) --i;
+      if (i >= (int)floor && C->idle && !C->nitems) {
+        donate(floor);
+        while (i >= (int)floor && S->choices[i].idx + 1 >= S->choices[i].count) --i;
+      }
+      if (i < (int)floor) break;
+      S->choices[i].idx++;
+      S->prefixLen = i + 1;
+      if (C->stop || C->runs >= O.maxExecs || (deadline && now() > deadline)) {
+        w.cut = true;
+        lockC();
+        C->stop = true;
+        unlockC();
+        goto done;
+      }
+    }
+  }
+done:
+  w.certRuns = certRuns;
+  w.certifications = certifications;
+  memcpy(w.discarded, discarded, sizeof discarded);
+  _exit(0);
+}
+
+// Adds a worker's findings in this round to S.
+void mergeWorker(const Shared &w) {
+  S->boundHit |= w.boundHit;
+  S->capped |= w.capped;
+  S->nondeterministic |= w.nondeterministic;
+  S->hbChecks += w.hbChecks;
+  for (int k = 0; k < kMaxIgnore; ++k) S->ignored[k] += w.ignored[k];
+  for (const char *c : w.covered)
+    for (size_t h = (uintptr_t)c >> 3, n = 0; c && n < kMaxLocs; ++h, ++n) {
+      const char *&d = S->covered[h % kMaxLocs];
+      if (d == c) break;
+      if (!d) { d = c; break; }
+    }
+  for (const AnalysedRead &a : w.analysed)
+    if (a.src) noteRead(a.src, a.bits);
+  for (int i = 0; i < w.nreach; ++i) {
+    int k = 0;
+    while (k < S->nreach && S->reach[k].name != w.reach[i].name) ++k;
+    if (k < S->nreach) S->reach[k].hit |= w.reach[i].hit;
+    else if (S->nreach < kMaxReach) S->reach[S->nreach++] = w.reach[i];
+  }
+  for (uint32_t i = 0; i < w.noutcomes; ++i) addOutcome(w.outcomes[i]);
+  S->outcomesFull |= w.outcomesFull;
+  for (const WideVal &v : w.wide)
+    if (WideVal *d = v.key ? wideSlot(v.key) : nullptr; d && !d->key) *d = v;
+  for (const CertEntry &c : w.certs)
+    for (uint32_t i = c.key % kMaxCerts, n = 0; c.key && n < kMaxCerts; ++n, i = (i + 1) % kMaxCerts) {
+      if (S->certs[i].key == c.key) break;
+      if (!S->certs[i].key) { S->certs[i] = c; break; }
+    }
+  for (const FutureSet &f : w.newFutures)
+    for (uint32_t i = 0; f.addr && i < f.n; ++i) addValue(S->newFutures, f.addr, f.size, f.vals[i], f.tids[i]);
+  for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= w.spawners[k];
+}
+
+void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
+  if (!C) {
+    C = (Coord *)mmap(nullptr, sizeof(Coord), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    for (int j = 0; j < O.jobs; ++j)
+      Sw[j] = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  }
+  C->runs = r.execs + r.redundant;
+  for (;;) {
+    C->idle = 0;
+    C->finished = C->stop = false;
+    C->nitems = 1;
+    C->items[0].len = 0;
+    for (int k = 0; k < kMaxThreads; ++k) C->spawners[k] = S->spawners[k];
+    memset(C->out, 0, sizeof C->out);
+    fflush(nullptr);
+    pid_t pids[kMaxJobs];
+    for (int j = 0; j < O.jobs; ++j) {
+      memcpy(Sw[j], S, sizeof(Shared));
+      Sw[j]->hbChecks = 0;
+      memset(Sw[j]->ignored, 0, sizeof Sw[j]->ignored);
+      memset(Sw[j]->newFutures, 0, sizeof Sw[j]->newFutures);
+      if ((pids[j] = fork()) == 0) worker(t, j, deadline);
+    }
+    bool cut = false, lost = false;
+    int failed = -1;
+    for (int j = 0; j < O.jobs; ++j) {
+      int ws = 0;
+      waitpid(pids[j], &ws, 0);
+      lost |= !WIFEXITED(ws) || WEXITSTATUS(ws) != 0;
+      const WorkerOut &w = C->out[j];
+      r.execs += w.execs, r.pruned += w.pruned, r.redundant += w.redundant;
+      certRuns += w.certRuns, certifications += w.certifications;
+      for (const Discarded &d : w.discarded)
+        for (uint64_t n = 0; n < d.n; ++n) noteDiscarded(d.why);
+      if (w.failed && failed < 0) failed = j;
+      cut |= w.cut;
+      mergeWorker(*Sw[j]);
+    }
+    if (lost && failed < 0) {
+      S->status = StError, S->nevents = 0, S->failSrc = nullptr;
+      snprintf(S->msg, sizeof S->msg, "a --jobs worker process died");
+      ftruncate(outFd, 0);
+      r.failed = true;
+      return;
+    }
+    if (failed >= 0) {
+      uint64_t hb = S->hbChecks;
+      memcpy(S, Sw[failed], sizeof(Shared));
+      S->hbChecks = hb;
+      ftruncate(outFd, 0);
+      pwrite(outFd, C->out[failed].out, C->out[failed].outLen, 0);
+      r.failed = true;
+      return;
+    }
+    if (cut) return;
+    if (O.cxx && mergeFutures()) {
+      if (++r.rounds < kMaxRounds) { ++vGen; continue; }
+      S->capped |= CapFuture;
+    }
+    r.complete = true;
+    return;
+  }
+}
+
 // Depth-first search over all choices with the current preemption bound,
 // until a failure, the end of the search, --max-execs or `deadline`.
 void search(const Test &t, int outFd, Search &r, double deadline) {
@@ -2846,6 +3104,8 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
   S->boundHit = false;
   r.rounds = 0;
   r.complete = false;
+  S->random = O.randomRuns > 0;
+  if (O.jobs > 1 && !S->random) return searchParallel(t, outFd, r, deadline);
   for (;;) {
     S->random = O.randomRuns > 0;
     S->seed = O.seed * 1000003 + r.execs;

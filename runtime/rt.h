@@ -14,6 +14,7 @@ constexpr int kMaxReach = 64;
 constexpr int kMaxIgnore = 32;
 constexpr int kMaxObs = 32;          // ADBG_OBSERVE values per execution
 constexpr uint32_t kMaxOutcomes = 4096;
+constexpr int kMaxJobs = 64;            // --jobs
 
 enum Order : uint8_t { Relaxed = 0, Consume = 1, Acquire = 2, Release = 3, AcqRel = 4, SeqCst = 5 };
 inline bool isAcq(int o) { return o == Acquire || o == Consume || o == AcqRel || o == SeqCst; }
@@ -183,6 +184,7 @@ struct Options {
   std::string model = "rc11"; // --model as given
   bool quiet = false;
   bool stats = false; // --stats: count runs by what became of them
+  int jobs = 1;       // --jobs: worker processes for the search
   std::vector<std::string> ignore; // --ignore specs
 };
 
