@@ -757,7 +757,10 @@ bool foundBefore() {
   }
   uint64_t h = 0;
   for (int i = 0; i < nthreads; ++i) h += mix(th[i], i);
-  for (Loc *L : AllLocs) h += moHash(*L, L->key, false, graphId);
+  // A location never written adds nothing to its reads, and accesses of two
+  // sizes leave one behind in some interleavings only (dropUnwritten).
+  for (Loc *L : AllLocs)
+    if (L->mo.size() > 1) h += moHash(*L, L->key, false, graphId);
   // --jobs: other workers' executions use F at the same time. A slot is
   // claimed by setting gen to sGen | kBusy, then filled.
   constexpr uint32_t kBusy = 1u << 31;

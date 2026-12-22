@@ -263,6 +263,11 @@ def heap_identity():
     return "heap_in_threads  2 executions" in a and "heap_in_main  2 executions" in b, a + b
 
 
+def mixed_size_counted_once():
+    # reads of two sizes, no writes: one execution graph
+    _, out = adbg("check", FIX / "jobs" / "mixed_size.cpp", "--model", "rc11")
+    return "PASS  mixed_size_reads  1 executions" in out, out
+
 def jobs_same_result():
     # --jobs: the same verdicts and counts as one process
     f, outs = FIX / "jobs" / "lb_rmw.cpp", ""
@@ -333,4 +338,4 @@ CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_s
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed,
-         jobs_same_result, checkpoint_resume, jobs_workers_end]
+         jobs_same_result, checkpoint_resume, jobs_workers_end, mixed_size_counted_once]
