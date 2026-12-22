@@ -4,9 +4,9 @@
 #include "atomicdbg.h"
 using namespace std;
 
-// An RMW reads the write just before it in modification order, which need
-// not be the newest write at the time it runs: here the fetch_add reads 0
-// although T1's store of 1 was already visible through y.
+// An RMW reads the write just before it in modification order. That need not
+// be the newest write when it runs. Here the fetch_add reads 0, although T1's
+// store of 1 was already visible through y.
 ADBG_TEST(rmw_before_older_store) {
   atomic<int> x{0}, y{0};
   int a = -1, b = -1;

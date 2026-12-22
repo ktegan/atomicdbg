@@ -73,9 +73,9 @@ ADBG_TEST(reused_stack) {
   t2.join();
 }
 
-// libstdc++ frees exception objects without instrumentation; glibc may give
-// that memory to an allocation (std::thread's state) by a thread that does
-// not happen after the free. It is new memory all the same. (From
+// libstdc++ frees exception objects without instrumentation. glibc may give
+// that memory to another thread's allocation (std::thread's state), although
+// the free does not happen before it. It is new memory all the same. (From
 // validate/hard.py; the heap and thread_local use set glibc's arenas up.)
 namespace reuse {
 static atomic<int> X, *gp;

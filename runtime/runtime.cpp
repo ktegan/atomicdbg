@@ -1,26 +1,26 @@
 // atomicdbg runtime: explores executions of an instrumented test under a
-// view-based model of the C++ memory model: RC11, or with --model c++ the
-// C++ standard's model, which also allows load buffering.
+// view-based model of the C++ memory model. The model is RC11. With --model
+// c++ it is the C++ standard's model, which also allows load buffering.
 //
-// Each execution runs in a forked child. Threads are real pthreads but only
-// one runs at a time; the runtime picks which thread performs the next atomic
-// operation and which write each atomic load reads from. Every choice is
-// recorded so the parent can enumerate alternatives depth-first.
+// Each execution runs in a forked child. Threads are real pthreads, but only
+// one runs at a time. The runtime picks which thread performs the next atomic
+// operation, and which write each atomic load reads from. It records every
+// choice, so the parent can enumerate alternatives depth-first.
 //
 // Model summary:
 //  * Each location has a modification order (mo) of writes. A load may read
-//    any write not older than what the thread must already see (coherence
-//    and happens-before). A store may be placed anywhere in mo after what the
-//    thread has seen. An RMW is placed directly after the write it reads.
+//    any write not older than what coherence and happens-before make the
+//    thread see. A store may be placed anywhere in mo after what the thread
+//    has seen. An RMW is placed directly after the write it reads.
 //  * Happens-before is tracked with vector clocks. Release writes carry the
-//    writer's clock; acquire reads join it. Release/acquire fences use the
-//    usual fence rules.
-//  * seq_cst: executions are generated without the single total order S and
-//    discarded as soon as the constraints C++20 puts on S form a cycle.
-//  * --model c++: a load, RMW or CAS may also read a value that a write
-//    executed later will provide (a promise, see "load buffering").
-//  * Plain accesses are not scheduling points. They are checked for data
-//    races (FastTrack-style shadow state) and read real memory.
+//    writer's clock, and acquire reads join it. Release and acquire fences use
+//    the usual fence rules.
+//  * seq_cst: executions are generated without the single total order S. They
+//    are discarded once the constraints C++20 puts on S form a cycle.
+//  * --model c++: a load, RMW or CAS may also read a promise: a value that a
+//    write executed later will provide (see "load buffering").
+//  * Plain accesses are not scheduling points. They are checked for data races
+//    (FastTrack-style shadow state) and read real memory.
 
 #include "rt.h"
 
@@ -131,8 +131,9 @@ struct Thread {
   VC fenceRel;         // clock at the last release fence
   bool hasFenceRel = false;
   int fenceRelEv = -1;
-  // The thread's last read of a location, to detect spin loops. stk, nw and
-  // ns: the thread's stack hash, write signature and stale read count then.
+  // The thread's last read of a location, to detect spin loops. stk, nw and ns
+  // are the thread's stack hash, write signature and stale read count at that
+  // read.
   struct LastRead { uint64_t val; const char *src; int stale; int w; uint64_t stk, nw, ns; }; // stale: in a row
   std::unordered_map<uintptr_t, LastRead> lastRead; // by location address
   struct Spurious { int n; uint64_t stk, nw; };
@@ -143,9 +144,9 @@ struct Thread {
   int spins = 0;       // times in a row a spinning thread was continued
   int freeSpins = 0;   // spin reads left before it yields again
   uint64_t nstale = 0;     // stale and promised reads
-  // Sum of hashes of what the thread's writes changed: a write of v over u at
-  // L adds h(L, v) - h(L, u), so a guard set and cleared again leaves it as
-  // it was. sigs: its last values.
+  // Sum of hashes of what the thread's writes changed. A write of v over u at
+  // L adds h(L, v) - h(L, u). So setting a guard and clearing it again leaves
+  // the sum as it was. sigs: its last values.
   uint64_t wsig = 0, curStk = 0;
   uint64_t sigs[8] = {};
   uint8_t nsig = 0;
@@ -213,10 +214,10 @@ std::vector<Promise> Promises; // open ones
 int nextPromise;
 struct KeptRead { int tid, ev, w; };
 std::vector<KeptRead> Kept;    // reads of kept promises and the writes that kept them
-// Failures found while promises are open, reported once they are kept. A
-// race is between the access at failEvent by thread tid at clock clk and an
-// earlier one by raceTid at clock raceClk, event raceEv or later; it stops
-// no thread.
+// Failures found while promises are open, reported once they are kept. For a
+// race, the later access is at failEvent, by thread tid at clock clk. The
+// earlier one is by raceTid at clock raceClk, at event raceEv or later. A race
+// stops no thread.
 struct Deferred {
   int st;
   const char *src;
@@ -451,13 +452,13 @@ void deferFailure(int st, const char *src, const char *msg, uint32_t raceClk = 0
 
 // ---------------------------------------------------------------- --ignore
 //
-// A spec KIND[:PLACE] matches a failure of that kind ("*": any) where the
-// failing operation, the other access of a data race, or a stuck thread is
-// at PLACE ("file" or "file:line", matching whole path components).
+// A spec KIND[:PLACE] matches a failure of that kind; "*" matches any. PLACE
+// is "file" or "file:line" and matches whole path components. It matches the
+// failing operation, the other access of a data race, or a stuck thread.
 // libstdc++-notify matches a deadlock or livelock in which a load of
-// libstdc++'s waiter count read a stale value. A matching data race is not
-// reported and the thread goes on; any other matching failure drops the
-// execution.
+// libstdc++'s waiter count read a stale value. After a matching data race the
+// thread goes on, and nothing is reported. Any other matching failure drops
+// the execution.
 
 const char *const kIgnoreNotify = "libstdc++-notify";
 
@@ -654,10 +655,10 @@ const char *waitDesc(Thread *t) {
 
 // ---------------------------------------------------------------- state caching
 //
-// The future of an execution depends only on its execution graph so far:
-// each thread's events (with the writes they read from) and the modification
-// order of each location. Interleavings that reach a graph already explored,
-// with no fewer preemptions left, are pruned.
+// The future of an execution depends only on its execution graph so far. The
+// graph is each thread's events, the writes they read from, and the
+// modification order of each location. An interleaving is pruned if it reaches
+// a graph already explored with at least as many preemptions left.
 
 struct Visited { uint64_t key; uint32_t gen; int32_t preempt; };
 constexpr size_t kVisited = 1 << 22;
@@ -733,12 +734,12 @@ uint64_t graphId(int ev) { return ev < 0 ? (uint64_t)(ev + 3) : graphIds[ev]; }
 
 // True if the search found this execution graph before, e.g. in an earlier round.
 bool foundBefore() {
-  // Hashed afresh: keeping a promise sets a read's rf and sync after the
-  // read was folded into its thread's hash, and locations, and values that
-  // point into heap blocks, are named by heapKey. Plain accesses (logged for
-  // --graphs) and frees are left out: race-free plain reads follow from the
-  // rest, and frees and the threads' own heap bookkeeping depend on the
-  // order threads allocated in.
+  // Hashed afresh, for two reasons. Keeping a promise sets a read's rf and
+  // sync after the read was folded into its thread's hash. And heapKey names
+  // the locations, and the values that point into heap blocks.
+  // Plain accesses (logged for --graphs) and frees are left out. Race-free
+  // plain reads follow from the rest. Frees, and the threads' own heap
+  // bookkeeping, depend on the order threads allocated in.
   std::vector<uint64_t> th(nthreads);
   std::vector<uint32_t> n(nthreads);
   graphIds.resize(S->nevents);
@@ -822,9 +823,9 @@ int pos(const Loc &L, int w);
 int lowBound(const Loc &L, const Thread &t);
 
 // The promise analysis (pass/PromiseAnalysis.cpp) puts its verdict above an
-// atomic read's order: no later write may depend on the read, or the
-// analysis does not cover it (unanalysedWhy has the reason). It holds only
-// for a whole program in one instrumented module.
+// atomic read's order. Either no later write may depend on the read, or the
+// analysis does not cover it (unanalysedWhy has the reason). The verdict holds
+// only for a whole program in one instrumented module.
 enum { NoPromises = 1, NotAnalysed = 2 };
 int analysedModules;
 std::map<const char *, const char *> &unanalysedWhy() { // filled by constructors
@@ -873,10 +874,10 @@ void markSpread() {
   for (Promise &p : Promises) p.spread = p.spread || mayDepend(self->id, p);
 }
 
-// Discards the execution once no thread can still keep some promise: one
-// that may write and may depend on the first read, now or through what a
-// thread that depends on it passed on, or still may (running, or not joined);
-// or once a promise stays open for --promise-events events.
+// Discards the execution once no thread can still keep some promise. A thread
+// can if it may still write, and may depend on the first read. The dependency
+// may exist now, or come later through a thread that is running or not joined.
+// Also discards it once a promise stays open for --promise-events events.
 void checkKeepable() {
   for (const Promise &p : Promises) {
     if (O.promiseEvents && !S->certifying && S->nevents - p.rd[0].ev > (uint32_t)O.promiseEvents) {
@@ -1059,10 +1060,10 @@ bool blockUntil(WaitKind k, const void *obj, const timespec *abs, clockid_t clk)
   return self->timedOut;
 }
 
-// Something changed that spinning threads may be waiting for. A write that
-// only restores the writer's earlier state (`restorer`: a guard cleared after
-// a poll) leaves the writer spinning, and counts toward a livelock unless
-// another thread may be waiting for the value in between.
+// Something changed that spinning threads may be waiting for. A `restorer`
+// write only restores the writer's earlier state, such as a guard cleared
+// after a poll. It leaves the writer spinning. It counts toward a livelock
+// unless another thread may be waiting for the value in between.
 void progress(const Thread *restorer = nullptr) {
   for (int i = 0; i < nthreads; ++i) {
     Thread &x = *T[i];
@@ -1268,10 +1269,10 @@ Loc *findOverlap(uintptr_t a, uint64_t n) {
   return nullptr;
 }
 
-// Heap blocks the test allocated, by start, freed ones too until a new block
-// overlaps them. An address in one is named, in execution graphs, by the
-// allocating thread, its count of allocations and the offset: unlike the
-// address, these do not depend on the order in which threads allocated.
+// Heap blocks the test allocated, by start. Freed ones stay until a new block
+// overlaps them. Execution graphs name an address in a block by the allocating
+// thread, its count of allocations and the offset. The address itself depends
+// on the order in which threads allocated, and these do not.
 struct Block { uintptr_t end; int tid; uint32_t n; };
 std::map<uintptr_t, Block> Blocks;
 
@@ -1428,23 +1429,26 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
 // or CAS may read a value from a promise: a write that has not executed yet.
 // An execution with promises counts if
 //  * a later write keeps each promise (fulfill);
-//  * the writing thread could have promised the value: running alone from
-//    the first read, it writes it (certified; no out-of-thin-air values);
-//  * once all are kept, the execution satisfies coherence, RMW atomicity
+//  * the writing thread could have promised the value. Running alone from the
+//    first read, it must write it (certified). This rules out out-of-thin-air
+//    values;
+//  * the execution, with all promises kept, satisfies coherence, RMW atomicity
 //    (incoherent) and the seq_cst order (scCyclic). Failures found while
 //    promises are open are reported only then.
-// A keeping write synchronizes with the readers that acquire only through a
-// release that came before them (lateSync).
+// A keeping write may carry a release. It synchronizes with a reader that
+// acquires only if the release came before the acquire (lateSync).
 //
-// The rest prunes the search. Promises are for sb/rf cycles only: a later
-// write that does not depend on the read gives an execution the search
-// reaches by running it first (mayDepend). Offered values are those written
-// to the location in earlier executions (S->futures) by threads that had
-// read something; the search repeats while it finds new ones. Bounds on each
-// promised write's place in modification order (Promise::low, high, adj,
-// before) keep accesses that happen after a promised read from reading or
-// writing what coherence would reject at the end; without them, loops after
-// a promised read run on through stale values.
+// The rest prunes the search.
+//  * Promises are for sb/rf cycles only. If a later write does not depend on
+//    the read, the search reaches the same execution by running that write
+//    first (mayDepend).
+//  * The values offered for a location are those written to it in earlier
+//    executions (S->futures), by threads that had read something. The search
+//    repeats while it finds new ones.
+//  * Each promised write has bounds on its place in modification order
+//    (Promise::low, high, adj, before). They stop accesses after a promised
+//    read from reading or writing what coherence would reject at the end.
+//    Without them, loops after a promised read run on through stale values.
 
 void opDone();
 bool scRecheck;  // a seq_cst read got its write: check the seq_cst order again
@@ -1608,8 +1612,9 @@ void checkCertifiable(const Promise &p) {
   finish(StRedundant, nullptr, "a promised value cannot be certified");
 }
 
-// The current access (event ev, just logged, after the promises H) reads v
-// from promise k, or from a new one if k < 0. Returns the promise's index.
+// The current access reads v from promise k, or from a new promise if k < 0.
+// The access is event ev, just logged, after the promises H. Returns the
+// promise's index.
 int readPromise(Loc &L, const std::vector<int> &H, int k, uint64_t v, int order, int ev) {
   Thread &t = *self;
   int low = L.mo[lowBound(L, t)];
@@ -1648,10 +1653,10 @@ void promisesKept() {
   finish(d.st, d.src, "%s", d.msg.c_str());
 }
 
-// Thread u's next write may depend on p's first read through sb and rf,
-// including rf from kept promises, or on an open promised read, whose write
-// may depend on p. If not, running u first gives the same execution without
-// a promise.
+// Whether thread u's next write may depend on p's first read through sb and
+// rf. This includes rf from kept promises. It also includes an open promised
+// read, whose write may depend on p. If there is no dependency, running u
+// first gives the same execution without a promise.
 bool mayDepend(int u, const Promise &p) {
   VC d = T[u]->dep;
   d.c[u] = S->nevents;
@@ -1699,20 +1704,19 @@ bool ownRelease(const WriteRec &w, const Promise &p) {
   return true;
 }
 
-// Thread tid acquired, at event `at` (a read or acquire fence), what a write
-// executed only now releases (msg, from event relEv). Patching the clocks of
-// what the thread did since is exact only if it passed nothing on since.
-// Its plain accesses since must not race with what now happens before
-// them: they would have seen it. Coherence is checked once all promises are
-// kept (see incoherent).
+// A write executed only now releases msg (from event relEv). Thread tid
+// acquired it earlier, at event `at` (a read or acquire fence). This patches
+// the clocks of what tid did since. That is exact only if tid passed nothing
+// on since. Its plain accesses since must not race with what now happens
+// before them, because they would have seen it. Coherence is checked once all
+// promises are kept (see incoherent).
 bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
-  // A release after `at` would happen before what the thread ran since,
-  // including what the runtime does not see (a frame's end, say). The
-  // search reaches the execution by running the release first: what it
-  // releases is never promised, as in the promising semantics.
-  // The cycle then needs a promise at another read; loads of racy locations
-  // or atomics over 16 bytes take none, so with such loads the search is not
-  // complete.
+  // A release after `at` would happen before what the thread ran since. The
+  // runtime does not see all of that (a frame's end, say). The search reaches
+  // the execution by running the release first instead. A release is never
+  // promised, as in the promising semantics, so the cycle then needs a promise
+  // at another read. Loads of racy locations, or of atomics over 16 bytes,
+  // take no promises. With such loads the search is not complete.
   if (relEv > at) {
     if (unpromisedLoad) S->capped |= CapLateSync;
     return false;
@@ -1753,11 +1757,12 @@ bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
   return true;
 }
 
-// No out-of-thin-air values (as in the promising semantics): the thread that
-// writes p's value could have promised it at p's first read, so running
-// alone from there (with the threads it spawns) it writes the value. A thread
-// spawned after that read counts through its ancestor that existed. The
-// parent finds out by replaying to the read (see certify) and caches it.
+// No out-of-thin-air values, as in the promising semantics. The thread that
+// writes p's value must have been able to promise it at p's first read. So it
+// must write the value when it runs alone from there, with the threads it
+// spawns. A thread spawned after that read counts through its ancestor that
+// existed. The parent finds out by replaying to the read (see certify), and
+// caches the answer.
 bool certified(const Promise &p, int k) {
   const Reader &r = p.rd[0];
   while (k && T[k]->spawnEv > r.ev) k = S->events[T[k]->spawnEv].tid;
@@ -1769,8 +1774,8 @@ bool certified(const Promise &p, int k) {
   finish(StCert, nullptr, "a promise needs certification");
 }
 
-// Certifying, at the promise's first read: the reading thread stops, and
-// only the writing thread and the threads it spawns run, without promises.
+// Certifying, at the promise's first read. The reading thread stops. Only the
+// writing thread and the threads it spawns run on, without promises.
 [[noreturn]] void startSolo() {
   Promises.clear();
   heldVals.clear();
@@ -1787,10 +1792,10 @@ bool certified(const Promise &p, int k) {
 void fulfill(Loc &L, int id) {
   const WriteRec &w = W[id];
   int q = pos(L, id);
-  // If w releases: the readers of p that acquire it now, as (thread, event
-  // of the read or a later acquire fence), and the relaxed ones that get it
-  // for a later fence. An RMW reading p passes it on to its readers, and so
-  // on along the RMWs that read them (release sequence).
+  // Used if w releases. acq: the readers of p that acquire it now, as (thread,
+  // event of the read or of a later acquire fence). rlx: the relaxed readers,
+  // which get it at a later fence. An RMW that reads p passes it on to its own
+  // readers, and so on along the release sequence.
   std::vector<std::pair<int, int>> acq, rlx;
   std::vector<int> chain;
   auto readers = [&](const Promise &p) {
@@ -1927,18 +1932,18 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = f
 // ---------------------------------------------------------------- seq_cst
 //
 // C++20 [atomics.order] requires a single total order S over seq_cst
-// operations and fences that is consistent with
+// operations and fences. S must be consistent with
 //  * "strongly happens before" between seq_cst operations, and
-//  * coherence order between operations A, B on one object, where a seq_cst
-//    fence X that happens before A stands in for A and a seq_cst fence Y
-//    that B happens before stands in for B.
-// Such an S exists iff these constraints are acyclic. The graph below has
-// a node per operation (only seq_cst ones get real edges), plus helper
-// nodes that keep it linear in size:
-//  * Src(A) -> V(k) -> V(k+1) -> ... -> Dst(B): per object, coherence is a
-//    strict weak order by mo position, so V nodes chain its levels.
-//  * a seq_cst fence X with X hb A feeds Src(A); Dst(B) feeds a fence Y with
-//    B hb Y. Only the nearest fence per thread is linked; sb covers the rest.
+//  * coherence order between operations A and B on one object. A seq_cst fence
+//    X that happens before A can stand in for A. A seq_cst fence Y that B
+//    happens before can stand in for B.
+// Such an S exists iff these constraints are acyclic. The graph below has a
+// node per operation, and only seq_cst ones get real edges. Helper nodes keep
+// it linear in size:
+//  * Src(A) -> V(k) -> V(k+1) -> ... -> Dst(B): within an object, coherence is
+//    a strict weak order by mo position. The V nodes chain its levels.
+//  * A seq_cst fence X with X hb A feeds Src(A). Dst(B) feeds a fence Y with B
+//    hb Y. Only the nearest fence per thread is linked; sb covers the rest.
 
 // a happens before b
 bool hbOp(const AOp &a, const AOp &b) {
@@ -1971,8 +1976,8 @@ bool scCyclic() {
         if (it != sc[u].begin()) adj[*(it - 1)].push_back(sc[t][k]);
       }
     }
-  // Coherence order: a write (or RMW) at mo position p has key 2p, a read of
-  // it 2p+1, and A is coherence-ordered before B iff key(A) < key(B).
+  // Coherence order: a write (or RMW) at mo position p has key 2p, and a read
+  // of it has key 2p+1. A is coherence-ordered before B iff key(A) < key(B).
   for (Loc *L : AllLocs) {
     std::vector<int> ops; // without loads of open promises
     for (int i : L->ops)
@@ -2032,24 +2037,29 @@ bool cyclic(const std::vector<std::vector<int>> &adj) {
 
 // ---------------------------------------------------------------- --model mca
 //
-// The compiler may reorder operations as far as their memory orders allow,
-// and multi-copy-atomic hardware (x86, AArch64, RISC-V) then makes each write
-// visible to all other threads at once. Any reordering such hardware does
-// within a thread is one the compiler may make as well. So an execution is possible iff one order of all operations fits
-//  * what the compiler must keep in program order: everything after an
-//    acquire load or RMW, reads before an acquire fence, everything before
-//    a release store or RMW, everything before a release fence relative to
-//    later writes, seq_cst operations among themselves, and operations on
-//    one location; a seq_cst fence keeps everything;
+// The compiler may reorder operations as far as their memory orders allow.
+// Multi-copy-atomic hardware (x86, AArch64, RISC-V) then makes each write
+// visible to all other threads at once. Such hardware may also reorder within
+// a thread, but the compiler may make those reorderings too. So an execution
+// is possible iff one order of all operations fits
+//  * what the compiler must keep in program order (below);
 //  * happens-before between threads;
-//  * reads-from between threads (a thread may read its own write early),
-//    modification order, and from-reads (a read comes before the writes
-//    after the one it read).
-// An RMW that the hardware runs as a load-exclusive/store-exclusive pair
-// (LDAXR/STLXR on AArch64 without LSE atomics, LR/SC for compare-exchange on
-// RISC-V) has its read and its write placed separately: acquire orders what
-// follows the read, release what precedes the write, and nothing orders
-// later operations after the write. Single-instruction RMWs (x86 locked
+//  * reads-from between threads (a thread may read its own write early);
+//  * modification order;
+//  * from-reads: a read comes before the writes after the one it read.
+// The compiler must keep these in program order:
+//  * an acquire load or RMW, then anything;
+//  * anything, then a release store or RMW;
+//  * a read, an acquire fence, then anything;
+//  * anything, a release fence, then a write;
+//  * anything, a seq_cst fence, then anything;
+//  * two seq_cst operations;
+//  * two operations on one location.
+// Some RMWs run as a load-exclusive/store-exclusive pair: LDAXR/STLXR on
+// AArch64 without LSE atomics, and LR/SC for compare-exchange on RISC-V. The
+// read and the write of a pair are placed separately. Acquire orders what
+// follows the read, and release what precedes the write. Nothing orders later
+// operations after the write. Single-instruction RMWs (x86 locked
 // instructions, RISC-V AMOs) are one point.
 bool mcaCyclic() {
   int n = Ops.size();
@@ -2101,9 +2111,10 @@ bool mcaCyclic() {
       if (!fresh) { adj[it->second].push_back(i); it->second = wn[i]; }
     }
   }
-  // Happens-before from thread u: its operations with clock k feed H(u, k),
-  // which reaches H(u, k+1), ...; an operation of another thread that knows
-  // clock k of u takes from H(u, k).
+  // Happens-before from thread u goes through a chain of nodes H(u, k).
+  // Operations of u with clock k feed H(u, k), which reaches H(u, k+1) and so
+  // on. An operation of another thread that knows clock k of u takes from H(u,
+  // k).
   for (int u = 0; u < nthreads; ++u) {
     std::map<uint32_t, int> h;
     for (int i : byThread[u])
@@ -2149,10 +2160,10 @@ bool mcaCyclic() {
 }
 
 // C++20 [intro.races] coherence (write-write, write-read, read-write and
-// read-read) and RMW atomicity over the atomic operations so far. With keys
-// as in scCyclic (a write at mo position p: 2p, a read of it: 2p+1), an
-// operation A that happens before B must have its last key at most B's
-// first key; reads of one write share a key.
+// read-read) and RMW atomicity over the atomic operations so far. Keys are as
+// in scCyclic: 2p for a write at mo position p, and 2p+1 for a read of it. If
+// operation A happens before B, A's last key must be at most B's first key.
+// Reads of one write share a key.
 bool incoherent() {
   for (Loc *L : AllLocs) {
     std::unordered_map<int, int> mpos;
@@ -2245,9 +2256,10 @@ void eraseRange(uintptr_t a, uint64_t n) {
   eraseLocs(a, n);
 }
 
-// A load overlapping atomic locations of other sizes (std::shared_ptr reads
-// both counts at once) reads the newest value of each, so that all bytes are
-// from one instant, and memory elsewhere. False if there is no such overlap.
+// A load that overlaps atomic locations of other sizes reads the newest value
+// of each. For example, std::shared_ptr reads both counts at once. All bytes
+// are then from one instant. Bytes in no atomic location come from memory.
+// False if there is no such overlap.
 bool mixedLoad(uintptr_t a, uint64_t n, int order, void *out, const char *src) {
   auto it = Locs.find(a);
   if (n > 8 || (it != Locs.end() && it->second->size == (int)n && !it->second->racy)) return false;
@@ -2325,11 +2337,11 @@ void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src, bool
   t.strOpen = false;
 }
 
-// x86 may store a byte of a fast-string instruction (REP MOVS, REP STOS)
-// again after another processor's store to it, until the instruction ends
-// (Rattle's x86 hardware notes, entry 6). At each scheduling point during a
-// string operation, and at the thread's first one after it, each unit that
-// another thread wrote after this one's write may be stored again.
+// A fast-string instruction (REP MOVS, REP STOS) may store a byte again after
+// another processor's store to it, until the instruction ends (Rattle's x86
+// hardware notes, entry 6). So a unit may be stored again if another thread
+// wrote it after this thread's write. That can happen at each scheduling point
+// during a string operation, and at the thread's first one after it.
 void strRepeat() {
   Thread &t = *self;
   for (auto &u : t.str) {
@@ -2351,10 +2363,12 @@ bool active() { return g_active && self; }
 void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src);
 
 // x86 orders non-temporal stores (MOVNT*) only by SFENCE, MFENCE and locked
-// instructions, and keeps their order only against accesses to the same
-// bytes (SDM 3A §11.2.2, APM 2 Table 7-4). A thread's non-temporal store is
-// performed at any later point up to its next fence, RMW, seq_cst store,
-// synchronisation call or end, and before its next access to those bytes.
+// instructions. It keeps their order only against accesses to the same bytes
+// (SDM 3A §11.2.2, APM 2 Table 7-4). So a thread's non-temporal store may be
+// performed at any later point, up to the first of these:
+//  * the thread's next fence, RMW, seq_cst store or synchronisation call;
+//  * its next access to those bytes;
+//  * its end.
 // The non-x86 hardware models order them as plain stores (O.ntPlain).
 void ntPerform(size_t i) {
   Thread &t = *self;
@@ -2374,8 +2388,8 @@ void ntDrain() {
   while (!self->nt.empty()) ntPerform(choose(self->nt.size(), ChNt));
 }
 
-// Before the thread accesses [a, a+n) (n = 0: no bytes): its stores to those
-// bytes land, and any others may.
+// Called before the thread accesses [a, a+n); n = 0 means no bytes. Its stores
+// to those bytes land, and any others may.
 void ntBefore(uintptr_t a, uint64_t n, uintptr_t a2 = 0, uint64_t n2 = 0) {
   Thread &t = *self;
   for (size_t i = 0; i < t.nt.size();) {
@@ -2728,9 +2742,10 @@ void noteDiscarded(const char *why) {
 }
 
 // Runs one execution with the current choice prefix.
-// A child that died or hung with promises open, beyond the reach of its own
-// handlers (a stray write through a promised pointer can wreck its stack):
-// the failure counts only once the promises are kept, which they cannot be.
+// A child may die or hang with promises open, where its own handlers cannot
+// help. For example, a stray write through a promised pointer can wreck its
+// stack. Such a failure would count only once the promises are kept, and they
+// cannot be.
 void unconfirmed() {
   if (!S->promisesOpen) return;
   S->status = StRedundant;
@@ -2739,9 +2754,9 @@ void unconfirmed() {
 }
 
 // The test runs on the explorer's stack, below runOne's frame. Its stack
-// variables must have the same addresses in every execution, whichever path
-// (search, certify, a --jobs worker) called runOne, so runOne starts the
-// child at this fixed address.
+// variables must have the same addresses in every execution. But runOne has
+// several callers: search, certify, and the --jobs workers. So runOne starts
+// the child at this fixed address.
 char *runBase;
 constexpr size_t kRunDepth = 1 << 20; // below main's frame
 
@@ -2868,17 +2883,18 @@ struct Search {
 };
 
 // --jobs N: the search runs in N worker processes. Each takes a subtree (a
-// choice prefix) from a shared stack and, when another worker is idle, gives
+// choice prefix) from a shared stack. When another worker is idle, it gives
 // away the other choices at its shallowest open choice point. A round ends
-// when every worker is idle; the explorer then merges what the workers found
+// when every worker is idle. The explorer then merges what the workers found
 // (later writes' values, certifications, outcomes) and starts the next round.
-// F is shared, so each execution graph counts once. Workers do not allocate
-// on the heap: executions forked from any of them must see the same addresses.
+// F is shared, so each execution graph counts once. Workers do not allocate on
+// the heap, because executions forked from any of them must see the same
+// addresses.
 //
-// --checkpoint FILE: every --checkpoint-every seconds, and on SIGINT or
-// SIGTERM, the workers put the rest of their subtrees back on the stack and
-// stop; the explorer saves the search to FILE and goes on (or exits). The
-// same command resumes from FILE.
+// --checkpoint FILE: the explorer saves the search to FILE every
+// --checkpoint-every seconds, and on SIGINT or SIGTERM. The workers first put
+// the rest of their subtrees back on the stack and stop. The explorer then
+// goes on, or exits after a signal. The same command resumes from FILE.
 constexpr uint32_t kMaxItems = 1 << 16, kPool = 1 << 22;
 struct Item { uint32_t off, len; }; // prefix: pool[off, off + len)
 struct WorkerOut {
@@ -3095,9 +3111,10 @@ bool ckHit = true;
 bool resuming;
 uint64_t layout[5];
 
-// Maps the workers' memory far below where the kernel places new mappings,
-// so that the test's thread stacks, mapped later, get the addresses they get
-// without --jobs: programs may hash thread-local addresses.
+// Maps the workers' memory far below where the kernel places new mappings. The
+// test's thread stacks are mapped later, and so get the same addresses as
+// without --jobs. This matters because programs may hash thread-local
+// addresses.
 void mapWorkers() {
   if (C) return;
   size_t nc = (sizeof(Coord) + 4095) & ~(size_t)4095, n = nc + sizeof(Shared) * kMaxJobs;
@@ -4196,12 +4213,13 @@ int pthread_cond_broadcast(pthread_cond_t *c) {
 // Futex wait/wake, used by std::atomic::wait/notify and through them by
 // std::latch, std::barrier and std::counting_semaphore.
 // abs: absolute deadline on clk, or null.
-// The kernel runs a full barrier (smp_mb) before reading *addr in wait and
-// before looking for waiters in wake: both are modeled as seq_cst fences.
-// Wait reads *addr and queues the thread under a lock that wake also takes,
-// so no other thread runs in between. Wait adds itself to a waiter count
-// before its barrier, and wake checks that count after its own, so a wait
-// after a wake reads at least the newest write to *addr that the wake saw.
+// The kernel runs a full barrier (smp_mb) before reading *addr in wait, and
+// before looking for waiters in wake. Both are modeled as seq_cst fences. Wait
+// reads *addr and queues the thread under a lock that wake also takes, so no
+// other thread runs in between.
+// A wait after a wake reads the newest write to *addr that the wake saw, or a
+// newer one. This is because wait adds itself to a waiter count before its
+// barrier, and wake checks that count after its own.
 static long futexWait(int *addr, int val, const timespec *abs, clockid_t clk) {
   const char *src = self->lastSrc;
   __adbg_fence(SeqCst, src);

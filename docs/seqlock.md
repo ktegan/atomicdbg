@@ -1,17 +1,17 @@
 # Is this seqlock correct? A worked example
 
 Seqlocks start a lot of arguments. The usual answers are "it works on x86",
-"the standard says it's UB", and "the Linux kernel does it this way", and
-all three can be true at once. They answer different questions. This page
+"the standard says it's UB", and "the Linux kernel does it this way". All
+three can be true at once, because they answer different questions. This page
 asks each question separately for ten seqlock variants, using several
 independent tools.
 
-The code is in `examples/seqlock_cases.c` (C11 atomics and pthreads, so
-that GenMC checks the same file). Each variant is also in
+The code is in `examples/seqlock_cases.c`. It uses C11 atomics and pthreads,
+so GenMC can check the same file. Each variant is also in
 `validate/seqlock/*.litmus`, cut down to one writer update and one reader
-attempt so that herd7, litmus7 and compiled code can check it. The question
-in every case is the same: can a reader return a torn pair, half old and
-half new, after its sequence-number check passed?
+attempt. herd7 and litmus7 check those versions. The question is always the
+same. A reader's sequence-number check passes. Can it still return a torn
+pair, half old and half new?
 
 ## The layers
 
@@ -47,22 +47,25 @@ possible, or none was seen.
 
 How these were reached:
 
-- **C++.** For the C file, atomicdbg `--model rc11` and GenMC v0.20.0 give
-  the same verdict on all ten variants (`validate/cases.py`). atomicdbg's
-  passes are exhaustive up to 2 stale reads in a row in the reader's retry
-  loop, and GenMC's are unbounded. For the litmus versions, atomicdbg
-  `--model rc11` and `--model c++` (which adds load buffering) produce the
-  same outcome sets as herd7 with `rc11-cpp20.cat` and
-  `cpp20-promising.cat`. On the looping C file, `--model c++` gives the
-  same verdict on all ten variants, and finds no execution that rc11 does
-  not have: the promise analysis clears the reader's loads, so the search is
-  exhaustive (up to `--stale-repeat 2`) in about 15 minutes for all ten.
+- **C++.**
+  - C file: atomicdbg `--model rc11` and GenMC v0.20.0 give the same verdict
+    on all ten variants (`validate/cases.py`). atomicdbg's passes are
+    exhaustive up to 2 stale reads in a row in the reader's retry loop.
+    GenMC's are unbounded.
+  - C file with load buffering: `--model c++` also gives the same verdicts,
+    and finds no execution that rc11 does not have. The search is exhaustive
+    up to `--stale-repeat 2`, and takes about 15 minutes for all ten. It can
+    finish because the promise analysis clears the reader's loads.
+  - Litmus versions: atomicdbg `--model rc11` and `--model c++` produce the
+    same outcome sets as herd7 with `rc11-cpp20.cat` and
+    `cpp20-promising.cat`.
 - **Compiler + hardware.** atomicdbg `--model x86/aarch64/riscv` on the
-  litmus tests. On AArch64 and RISC-V its outcome sets equal herd7's on the
-  textbook mappings, except that `--model aarch64` also allows what an
-  LL/SC exchange allows (see `rmw_odd_increment`). On x86 it allows more
-  than herd7's x86-TSO, because the compiler may reorder what TSO would
-  not.
+  litmus tests, compared with herd7 on the textbook mappings.
+  - AArch64 and RISC-V: the outcome sets are equal, with one exception.
+    `--model aarch64` also allows what an LL/SC exchange allows (see
+    `rmw_odd_increment`).
+  - x86: atomicdbg allows more than herd7's x86-TSO. The compiler may make
+    reorderings that TSO does not.
 - **Compiled code.** `validate/compiled.py --arch A [--cflags=-march=armv8.1-a]
   --conditions validate/seqlock`. herd7's verdict on each test's
   condition, for clang 21.1.8 -O2.
@@ -75,23 +78,22 @@ How these were reached:
 
 **`no_fences`, `acquire_second_load`: broken in C++, fine on x86 as
 compiled.** In the reader, the payload loads are relaxed and come before
-the second counter load. An acquire load orders what comes *after* it, not
-before, so the payload loads may be satisfied after the counter is
-re-read. On x86 no reordering of loads is visible, and clang does not move
+the second counter load. An acquire load only orders what comes *after* it.
+So the payload loads may run after the counter is re-read. On x86 no reordering of loads is visible, and clang does not move
 them, so these variants work there by accident. The column "compiler +
 x86" shows that a conforming compiler could still break them on x86.
 
-**`seq_cst_counter`: broken everywhere except where it happens not to be.**
+**`seq_cst_counter`: broken in C++, though some compiled code happens to work.**
 seq_cst on the counter does not order the relaxed payload accesses. clang's
-RISC-V mapping puts a full fence *before* each seq_cst load, and that fence
+RISC-V mapping puts a full fence *before* each seq_cst load. That fence
 happens to order the payload loads before the second counter load. Its
 AArch64 mapping (`LDAR`) does not, so the reader can tear on AArch64. The
 same source therefore works on RISC-V and fails on AArch64.
 
 **`rmw_odd_increment`: depends on the AArch64 core.** The writer makes the
 counter odd with `fetch_add(1, acq_rel)` instead of a store followed by a
-release fence. C++ does not order the later relaxed payload stores after
-the RMW's write as seen by a reader that has not synchronized with it.
+release fence. The payload stores that follow are relaxed. A reader that has
+not synchronized with the RMW may see them before the RMW's write.
 - On x86 the locked instruction is a full barrier.
 - On RISC-V `amoadd.w.aqrl` is a single instruction ordered both ways.
 - On AArch64 with LSE atomics (v8.1+, `LDADDAL`) herd7's model forbids
@@ -107,15 +109,18 @@ on a Cortex-A72 (Raspberry Pi 4, ARMv8.0).
 
 **`read_dont_modify_write`: incorrect in C++, but every compiled version
 here is safe.** Boehm's read-dont-modify-write reader replaces the second
-counter load with `fetch_add(0, release)`. In C++ the release half orders
-the payload loads only for a thread that acquires from this RMW. Here the
-writer never reads the counter with acquire, so nothing synchronizes, and
-the RMW may read the old even value. On hardware, a release RMW orders
-earlier loads before its write, and the RMW's atomicity then makes its read
-current. clang turns `fetch_add(0)` into an RMW that writes back the value it
-read: `MFENCE; MOV` on x86, an `LDXR`/`STLXR` loop (v8.0) or `LDSETL`
-(LSE) on AArch64, and `amoor.w.rl` on RISC-V. All of them are safe. So C++ says no and every architecture says yes. The
-standard leaves the door open for a compiler to break it.
+counter load with `fetch_add(0, release)`.
+- In C++, a release orders the payload loads only for a thread that acquires
+  from this RMW. The writer never reads the counter with acquire, so nothing
+  synchronizes. The RMW may then read the old even value.
+- On hardware, a release RMW keeps earlier loads before its write. The RMW is
+  atomic, so its read is then current too.
+- clang turns `fetch_add(0)` into `MFENCE; MOV` on x86. On AArch64 it emits an
+  `LDXR`/`STLXR` loop (v8.0) or `LDSETL` (LSE). On RISC-V it emits
+  `amoor.w.rl`. All of them are safe.
+
+So C++ says no, and every architecture says yes. A future compiler could break
+this reader and still conform to the standard.
 
 ## Answers to the usual claims
 
@@ -129,9 +134,10 @@ standard leaves the door open for a compiler to break it.
   in C++, and the code tears on ARMv8.0 cores.
 - "Streaming the payload with `_mm_stream_si64` is fine on x86": not
   without `_mm_sfence` before the closing counter store. The release fence
-  emits no instruction on x86 and does not order non-temporal stores; this
-  machine returned 10M torn or stale values in 122M reads without the
-  `SFENCE` and none in 114M with it (`tests/litmus/nontemporal.cpp`).
+  emits no instruction on x86, and does not order non-temporal stores.
+  Without the `SFENCE`, this machine returned 10M torn or stale values in
+  122M reads. With it, there were none in 114M
+  (`tests/litmus/nontemporal.cpp`).
 - "It passed millions of runs on my x86 box": this machine never showed a
   torn read for any variant, including four that C++ does not allow.
   Testing on x86 says nothing about the standard or about other
@@ -142,18 +148,18 @@ standard leaves the door open for a compiler to break it.
 - The C file's passes are exhaustive only up to `--stale-repeat 2`, and
   only for one writer making two updates. The litmus versions are
   exhaustive, but use one update and one reader attempt.
-- `--model c++` (load buffering) on the looping C file rests on the
-  promise analysis: the reader writes nothing the writer reads, so no later
-  write can depend on its loads and they take no guessed values. Without
-  the analysis (`--no-promise-analysis`) those guesses stay open until the
-  writer finishes and the search stops at `--max-execs`; with
-  `--promise-events 10` it finishes (about an hour per variant) with the
-  same verdicts and execution counts.
+- `--model c++` (load buffering) on the looping C file relies on the promise
+  analysis. The reader writes nothing that the writer reads. So no later write
+  can depend on the reader's loads, and they need no guessed values. Without
+  the analysis (`--no-promise-analysis`), the guesses stay open until the
+  writer finishes, and the search stops at `--max-execs`. Adding
+  `--promise-events 10` lets it finish in about an hour per variant. The
+  verdicts and execution counts are then the same.
 - Every model assumes a store is performed even if a later store to the
-  same location overwrites it. Read literally, AMD's manual (APM 2 §7.2)
-  lets such a store be dropped, which would hide the writer's odd counter
-  from readers. No chip is known to do this, and x86-TSO, herd7 and
-  Rattle's x86 model make the same assumption.
+  same location overwrites it. AMD's manual (APM 2 §7.2), read literally,
+  lets the CPU drop such a store. That would hide the writer's odd counter
+  from readers. No chip is known to do this. x86-TSO, herd7 and Rattle's x86
+  model make the same assumption.
 - No AArch64 or RISC-V hardware was available. Those columns rest on the
   vendors' models as herd7 implements them, not on observation.
 - The compiled-code columns are for one compiler version and these flags.

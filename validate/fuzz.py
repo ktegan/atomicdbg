@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Differential tests of the promise analysis (pass/PromiseAnalysis.cpp).
 
-Runs each test under --model c++ twice, with the analysis (no promised
-values at reads it clears) and with --no-promise-analysis (the search it
-must match), and compares the verdict, the outcomes and the number of
-distinct executions. Stops at the first difference, or at a failure of the
-analysis's run-time check, or when the time is up.
+Runs each test under --model c++ twice. With the analysis, reads it clears get
+no promised values. With --no-promise-analysis, all reads may. The verdict, the
+outcomes and the number of distinct executions must be the same. Stops at the
+first difference, at a failure of the analysis's run-time check, or when the
+time is up.
 
   validate/fuzz.py OUTDIR [--hours 36] [--jobs N] [--seed S]
 

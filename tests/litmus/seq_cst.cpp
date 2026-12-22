@@ -42,9 +42,9 @@ ADBG_TEST(sc_load_reads_older) {
   ADBG_REACHABLE(r == 1, "1");
 }
 
-// Fences: a relaxed store before a seq_cst fence, and a seq_cst fence
-// before a relaxed load, are ordered through S (SB with one fence and one
-// seq_cst access on the other side).
+// Fences: S orders a relaxed store before a seq_cst fence, and a seq_cst fence
+// before a relaxed load. This is SB with one fence, and one seq_cst access on
+// the other side.
 ADBG_TEST(sb_fence_and_sc_access) {
   atomic<int> x{0}, y{0};
   int r1 = -1, r2 = -1;

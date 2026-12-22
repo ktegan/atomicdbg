@@ -1,7 +1,7 @@
 // Seqlock variants, in C11 atomics and pthreads so that both atomicdbg and
-// GenMC check the same code. One writer publishes {1,1} then {2,2}; a reader
-// retries until it sees the same even sequence number before and after
-// copying, and must never return a torn pair.
+// GenMC check the same code. One writer publishes {1,1} then {2,2}. A reader
+// copies the pair, and retries until the sequence number is even and the same
+// before and after. It must never return a torn pair.
 //
 //   adbg check examples/seqlock_cases.c                       (atomicdbg)
 //   genmc -- -DRUN_CASE=fences_atomic_data examples/seqlock_cases.c  (GenMC)
@@ -105,8 +105,9 @@ READER(acq2_reader, ACQ, 0, ACQ)
 // unordered with it.
 WRITER(sc_writer, SC, 0, SC)
 READER(sc_reader, SC, 0, SC)
-// Linux style: relaxed counter loads with acquire fences (smp_rmb) on both
-// sides of the payload, release fences (smp_wmb) in the writer.
+// Linux style. The reader uses relaxed counter loads, with acquire fences
+// (smp_rmb) on both sides of the payload. The writer uses release fences
+// (smp_wmb).
 WRITER(linux_writer, RLX, 1, REL)
 READER(linux_reader, RLX, 1, RLX)
 static void linux_reader_full(void) {
@@ -142,10 +143,10 @@ static void acq_payload_reader(void) {
     if (atomic_load_explicit(&seq, RLX) == s0) return;
   }
 }
-// The odd increment as an acq_rel RMW instead of a store and a release
-// fence. Its acquire half orders the payload stores after it only for a
-// thread that synchronizes with the writer, and the reader's payload loads
-// are relaxed, so a reader can see a new payload and the old counter.
+// The odd increment as an acq_rel RMW instead of a store and a release fence.
+// Its acquire half orders the later payload stores only for a thread that
+// synchronizes with the writer. The reader's payload loads are relaxed, so
+// they do not. A reader can see a new payload and the old counter.
 static void *rmw_writer(void *p) {
   for (int v = 1; v <= 2; ++v) {
     atomic_fetch_add_explicit(&seq, 1, memory_order_acq_rel);
@@ -155,10 +156,10 @@ static void *rmw_writer(void *p) {
   }
   return p;
 }
-// Boehm's read-don't-modify-write: the second counter read is
-// fetch_add(0, release). In C++ its release half orders the payload loads
-// only for a thread that acquires from it, and this writer's counter
-// accesses are relaxed, so the RMW may read the old even value.
+// Boehm's read-don't-modify-write: the second counter read is fetch_add(0,
+// release). In C++ its release half orders the payload loads only for a thread
+// that acquires from it. This writer's counter accesses are relaxed, so the
+// RMW may read the old even value.
 static void rdmw_reader(void) {
   for (;;) {
     unsigned s0 = atomic_load_explicit(&seq, ACQ);

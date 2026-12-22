@@ -5,9 +5,10 @@ tests/tools.py. Arguments filter by file or case name.
 
 Each test is expected to pass unless the file has a line
     // expect <test_name>: <status>
-where <status> is a report status such as data_race, deadlock or assertion,
-`incomplete` (no execution finished), or `bounded` (passes, but the search
-must not claim to be exhaustive). A line
+<status> is a report status such as data_race, deadlock or assertion, or one of
+    incomplete  no execution finished
+    bounded     passes, but the search must not claim to be exhaustive
+A line
     // args <test_name>: <flags>
 runs that test with extra `adbg check` flags. Tests run in parallel.
 """

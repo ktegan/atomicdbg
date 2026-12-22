@@ -3,10 +3,12 @@
 
     ui/render.py report.json [-o out.html]
 
-Accepts the output of `adbg check --json` (an execution graph: threads as
-columns, reads-from / synchronizes-with / modification-order edges) and of
-`adbg reorder --json` (per function: which operations must stay ordered and
-which may swap). It only reads the JSON; the core tools do not depend on it.
+Accepts two kinds of report:
+- `adbg check --json`: drawn as an execution graph. Threads are columns, with
+  reads-from, synchronizes-with and modification-order edges.
+- `adbg reorder --json`: shows which operations of each function must stay
+  ordered, and which may swap.
+It only reads the JSON. The core tools do not depend on it.
 """
 import argparse, html, json, pathlib, sys
 

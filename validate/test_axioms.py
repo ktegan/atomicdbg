@@ -98,9 +98,9 @@ def test():
     g = graph(iriw, rf={(3, 0): (1, 0), (3, 1): None, (4, 0): (2, 0), (4, 1): None})
     cases.append(("IRIW acq c++", g, []))
     cases.append(("IRIW acq mca", g, ["mca"], "mca"))
-    # IRIW with seq_cst loads and relaxed stores: forbidden by C++20, since
-    # coherence-ordered-before is transitive ([atomics.order] p3.4); RC11's
-    # scb (fr only, not fr;rf) allows it.
+    # IRIW with seq_cst loads and relaxed stores. C++20 forbids it, because
+    # coherence-ordered-before is transitive ([atomics.order] p3.4). RC11
+    # allows it: its scb has fr, but not fr;rf.
     iriw_sc = [[W("relaxed", 0, 1)], [W("relaxed", 1, 1)], [R("seq_cst", 0, 1), R("seq_cst", 1, 0)], [R("seq_cst", 1, 1), R("seq_cst", 0, 0)]]
     g = graph(iriw_sc, rf={(3, 0): (1, 0), (3, 1): None, (4, 0): (2, 0), (4, 1): None})
     cases.append(("IRIW sc loads, relaxed stores", g, ["sc"]))
@@ -114,9 +114,9 @@ def test():
     cases.append(("SB acq_rel fences mca", g, [], "mca"))
     g = graph(sbf("seq_cst"), rf={(1, 2): None, (2, 2): None})
     cases.append(("SB seq_cst fences mca", g, ["mca", "sc"], "mca"))
-    # An acq_rel RMW then a store, read in the other order behind an acquire
-    # fence: one instruction orders the store after the RMW's write; a
-    # load/store-exclusive pair does not.
+    # An acq_rel RMW then a store. Another thread reads them in the other order,
+    # with an acquire fence between. A single-instruction RMW orders the store
+    # after its write. A load/store-exclusive pair does not.
     rs = [[("rmw", "acq_rel", 0, 1, 0), W("relaxed", 1, 1)], [R("relaxed", 1, 1), F("acquire"), R("relaxed", 0, 0)]]
     g = graph(rs, rf={(1, 0): None, (2, 0): (1, 1), (2, 2): None})
     cases.append(("RMW then store mca", g, ["mca"], "mca"))

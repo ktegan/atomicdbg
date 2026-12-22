@@ -86,16 +86,16 @@ struct FutureSet {
   uint32_t tids[kMaxFutureVals]; // mask of threads that wrote each value
 };
 
-// --model c++: the bytes of offered values of 9 to 16 bytes, by their
-// hash (toVal), for executions that read them before anything writes them.
+// --model c++: the bytes of offered values of 9 to 16 bytes, by their hash
+// (toVal). An execution may read such a value before anything writes it.
 constexpr uint32_t kMaxWide = 4096, kMaxPromised = 16;
 struct WideVal { uint64_t key; uint8_t bytes[kMaxPromised]; }; // key 0: empty
 
-// --model c++: a promised value is certified if the thread that writes it,
-// running alone from where it was at the promise's first read, writes it.
-// The parent checks by replaying the choices before that read (n0); the
-// reading thread stops at its event index nev and only ktid and the threads
-// it spawns run.
+// --model c++: a promised value is certified if the thread that writes it can
+// write it running alone, from where it was at the promise's first read. The
+// parent checks this by replaying the choices before that read (n0). The
+// reading thread then stops at its event index nev. Only ktid and the threads
+// it spawns run on.
 struct CertReq {
   uint64_t key;
   uint32_t n0, nev;

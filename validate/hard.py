@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """Hard cases for the promise analysis (pass/PromiseAnalysis.cpp).
 
-Every generated test is a probe with a real flow: thread R reads X (the
-target read) and then, by some route, writes Y = a + 1; thread W reads Y by
-some route and writes X = 1. W's read of what R wrote after the target read
-is exactly what the analysis must see, so it must never clear the target: a
-"prune" verdict for it is a bug, found by compiling alone. "unknown" means
-the analysis saw something it cannot follow and keeps the read (safe).
+Every generated test is a probe with a real flow. Thread R reads X (the target
+read) and then writes Y = a + 1 by some route. Thread W reads Y by some route
+and writes X = 1. So W reads what R wrote after the target read. The analysis
+must see this, and must never clear the target. A "prune" verdict for it is a
+bug, and compiling is enough to find it. "unknown" is safe: the analysis saw
+something it cannot follow, and keeps the read.
 
-A route is a pointer route (how the code gets at Y: struct fields, heap,
-memcpy, integers, atomics, containers, unions, byte copies, pthread_join...)
-inside up to two control routes (helpers, function pointers, virtual and
-member calls, std::function, std::bind, lambdas made before the read,
-branches, exceptions, destructors, recursion, coroutines, std::sort
-callbacks, spawned threads, thread_local destructors, locks). R and W run in
-one of several placements (main, std::thread, pthread, jthread, std::async,
-nested threads, the same function as each other, the read in a callee with
-the write after it returns, the write in the next loop iteration).
+A probe combines:
+- a pointer route, which is how the code gets at Y: struct fields, heap,
+  memcpy, integers, atomics, containers, unions, byte copies, pthread_join...
+- up to two control routes around it: helpers, function pointers, virtual and
+  member calls, std::function, std::bind, lambdas made before the read,
+  branches, exceptions, destructors, recursion, coroutines, std::sort
+  callbacks, spawned threads, thread_local destructors, locks
+- a placement of R and W: main, std::thread, pthread, jthread, std::async,
+  nested threads, both in the same function, the read in a callee with the
+  write after it returns, the write in the next loop iteration
 
   hard.py static OUTDIR [--plan write|read|ops|pairs|cover] [--jobs N] [--opt -O0,-O1,-O2] [--mutant N]
       compile every probe of the plan with the analysis log; report each

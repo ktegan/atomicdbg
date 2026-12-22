@@ -1,28 +1,32 @@
 // Which atomic reads need promises under --model c++.
 //
 // A read r of thread R takes a value from a later write only if that write
-// depends on r: R writes something after r that another thread reads, and
-// that thread (or one it passes it on to) then makes the write. So r needs
-// no promises if nothing R may write after r -- in program order, through
-// calls and returns -- may be read by another thread, and R starts no thread
-// after r. Promises at such reads stay open until every thread that could
-// keep them finishes, which in loops (a seqlock reader) is most of the cost.
+// depends on r. For that, R must write something after r that another thread
+// reads. So r needs no promises if two things hold:
+//  * No other thread reads what R may write after r. "After" is in program
+//    order, through calls and returns.
+//  * R starts no thread after r.
+// A promise stays open until every thread that could keep it finishes. In
+// loops, such as a seqlock reader's, that is most of the cost of the search.
 //
 // Points-to is inclusion-based (Andersen), context-insensitive and
-// field-sensitive by byte offset, over abstract objects: globals, stack
-// slots, allocation sites and functions. Whatever the analysis cannot follow
-// -- calls to external functions it does not know, integers turned into
-// pointers, inline assembly -- yields an unknown object that may be any
-// object, and a verdict that depends on one is Unknown, with the reason.
-// Assumes the module is the whole instrumented program (the runtime checks
-// that only one module registered) and that uninstrumented code calls back
-// into it only through function pointers it was given.
+// field-sensitive by byte offset. The abstract objects are globals, stack
+// slots, allocation sites and functions. The analysis cannot follow calls to
+// external functions it does not know, integers turned into pointers, or
+// inline assembly. These yield an unknown object that may be any object. A
+// verdict that depends on one is Unknown, with the reason.
 //
-// ADBG_ANALYSIS_MUTANT=n plants bug n, for checking that the differential
-// tests (validate/fuzz.py) catch analysis bugs: 1 stores through loaded
-// pointers lost, 2 a thread's own reads ignored, 3 memcpy lost, 4 indirect
-// calls lost, 5 callees' effects lost, 6 branches and loops after the read
-// ignored, 7 callers' rest ignored, 8 every read pruned.
+// The analysis assumes two things:
+//  * The module is the whole instrumented program. The runtime checks that
+//    only one module registered.
+//  * Uninstrumented code calls back into the module only through function
+//    pointers it was given.
+//
+// ADBG_ANALYSIS_MUTANT=n plants bug n, to check that the differential tests
+// (validate/fuzz.py) catch analysis bugs: 1 stores through loaded pointers
+// lost, 2 a thread's own reads ignored, 3 memcpy lost, 4 indirect calls lost,
+// 5 callees' effects lost, 6 branches and loops after the read ignored, 7
+// callers' rest ignored, 8 every read pruned.
 
 #include "PromiseAnalysis.h"
 #include "llvm/Analysis/CaptureTracking.h"
@@ -172,8 +176,8 @@ bool errorDtor(StringRef N) {
       if (N == ("_ZN" + C + D).str()) return true;
   return false;
 }
-// Constructors of those exceptions from a message (const char *, or a
-// std::string: the C++11 and the old ABI's): they read the message and write
+// Constructors of those exceptions from a message: a const char *, or a
+// std::string of the C++11 or the old ABI. They read the message, and write
 // the object's libstdc++ vtable and string.
 bool errorCtor(StringRef N) {
   for (StringRef C : {"St11logic_error", "St12length_error", "St12out_of_range", "St16invalid_argument",
@@ -189,8 +193,9 @@ bool bytesOnly(StringRef N) { return N == "_ZNSt7__cxx1112basic_stringIcSt11char
 bool runsThrowDtors(StringRef N) {
   return N == "__cxa_end_catch" || N == "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv";
 }
-// libatomic's generic calls for atomics that are not lock-free, as the
-// copies (destination, source argument) they make; arg 0 is the size.
+// libatomic's generic calls, for atomics that are not lock-free. Each is
+// listed as the copies it makes (destination, source argument). Arg 0 is the
+// size.
 std::vector<std::pair<unsigned, unsigned>> atomicCopies(StringRef N) {
   if (N == "__atomic_load") return {{2, 1}};
   if (N == "__atomic_store") return {{1, 2}};
@@ -281,9 +286,9 @@ struct Analysis {
   }
   static void merge(Pts &d, const Pts &s) { d.insert(s.begin(), s.end()); }
 
-  // Adds p to d; true if d grew. An object's cells in d become one cell at an
-  // unknown offset once there are more than kMaxOffsets of them: pointer
-  // arithmetic in a loop would otherwise make new offsets without end.
+  // Adds p to d; true if d grew. Pointer arithmetic in a loop could make new
+  // offsets without end. So an object with more than kMaxOffsets cells in d
+  // gets one cell at an unknown offset instead.
   static constexpr int kMaxOffsets = 8;
   static bool insert(Pts &d, const Pts &p) {
     bool grew = false;
@@ -426,11 +431,11 @@ struct Analysis {
         }
     } else if (F->getName().starts_with("_ZNSt6thread15_M_start_thread")) {
       // std::thread runs the virtual _M_run of the state its unique_ptr
-      // argument owns, then deletes it: every function of the state's vtable
-      // is taken as an entry. libstdc++ allocates the state in the function
-      // that calls _M_start_thread; states allocated there are the ones it
-      // passes, if pointers merged in shared helpers (unique_ptr<_State>)
-      // offer others too.
+      // argument owns, then deletes the state. So every function of the
+      // state's vtable is taken as an entry. libstdc++ allocates the state in
+      // the function that calls _M_start_thread. Pointers merged in shared
+      // helpers (unique_ptr<_State>) may offer other states too. The states
+      // allocated in that function are then the ones it passes.
       Pts states;
       for (Cell u : pts(CB.getArgOperand(1))) merge(states, load(u, 8));
       Pts here;
@@ -477,9 +482,9 @@ struct Analysis {
     }
     return r;
   }
-  // LLVM's model of the C library: the attributes -O1 gives the declaration,
-  // unless the caller turned the builtin off. errno (thread-local) and memory
-  // the module cannot reach are not the test's.
+  // LLVM's model of the C library: the attributes -O1 gives the declaration.
+  // It does not apply if the caller turned the builtin off. errno
+  // (thread-local) and memory the module cannot reach are not the test's.
   std::optional<MemoryEffects> libEffects(const CallBase &CB, const Function *F) {
     const Function *C = CB.getFunction();
     if (C->hasFnAttribute("no-builtins") || C->hasFnAttribute(("no-builtin-" + F->getName()).str())) return {};
@@ -717,12 +722,13 @@ struct Analysis {
       int o = obj(Object::Global, &G);
       if (G.hasInitializer()) initGlobal(o, G.getInitializer(), 0);
       // Vtables of libstdc++ classes whose virtual functions have no effect
-      // here or are pure (std::thread::_State, std::__future_base::
-      // _Result_base, the standard exceptions, the ABI's type_info classes):
-      // no call targets.
-      // type_info objects and their names are constant, read only by the ABI.
-      // std::call_once's callable and caller, libstdc++ thread_locals, are
-      // read only by __once_proxy (onceRuns) and the caller.
+      // here or are pure: std::thread::_State,
+      // std::__future_base::_Result_base, the standard exceptions, and the
+      // ABI's type_info classes. They give no call targets.
+      // type_info objects and their names are constant. Only the ABI reads
+      // them.
+      // std::call_once keeps its callable and its caller in libstdc++
+      // thread_locals. Only __once_proxy (onceRuns) and the caller read them.
       else if (!named(G.getName(), {"_ZTVNSt6thread6_StateE", "_ZTVNSt13__future_base12_Result_baseE",
                                     "_ZSt15__once_callable", "_ZSt11__once_call", "_ZTVSt9exception",
                                     "_ZTVSt9bad_alloc", "_ZTVSt20bad_array_new_length", "_ZTVSt11logic_error",
