@@ -8,6 +8,7 @@ answers a different question:
 | `herd_diff.py` | does atomicdbg find exactly the outcomes the model allows? | herd7 with `cat/rc11-cpp20.cat` (`--model rc11`) or `cat/cpp20-promising.cat` (`--model c++`) |
 | `herd_diff.py --arch A` | does the hardware model allow anything atomicdbg forbids? | herd7's aarch64 / x86 / riscv models, on the test compiled with the standard mappings (`asm.py`) |
 | `compiled.py --arch A` | does the code a real compiler emits allow anything atomicdbg forbids? | herd7's hardware models, on clang -O2's assembly for each thread |
+| `bounds.py` | does `--model c++` lie between two published models? | the C++20 axioms (herd7, `cat/cpp20.cat`) above, IMM (GenMC `--imm`) below |
 | `check.py` | is every explored execution consistent? | `axioms.py`, written from [intro.races] and [atomics.order] |
 | `cases.py` | do verdicts on programs with loops agree? | GenMC (RC11, loops unbounded) |
 | `hw_run.py` | does this machine show any outcome atomicdbg forbids? | litmus7, compiled by gcc -O2 and run natively |
@@ -21,7 +22,7 @@ herdtools7 (herd7, diyone7, litmus7) from opam:
     opam switch create adbg 5.2.1 && opam install herdtools7
     export PATH=~/.opam/adbg/bin:$PATH
 
-GenMC (optional, for `cases.py`): built from source into
+GenMC (optional, for `cases.py` and `bounds.py`): built from source into
 `build/genmc-src/Release/bin/genmc` (LLVM 21).
 
 ## Running
@@ -58,22 +59,32 @@ validates), for every layer:
 (`--no-check` skips it). Known differences, with reasons, are in
 `expected-MODEL.txt`; any other difference makes it exit 1.
 
+Tests with dependencies between a load and a later store have their own
+corpus and model:
+
+    validate/gen_corpus.py build/litmus/deps --deps
+    validate/herd_diff.py --model c++ --cat cpp20-promising-ctrl.cat build/litmus/deps
+
+`models/` has one small test for each point where the models differ, with the
+verdict expected from each model. `bounds.py` checks these. On other tests it
+checks only the bounds. It can take atomicdbg's results from a report:
+
+    validate/bounds.py
+    validate/bounds.py --adbg-from build/litmus/c++.json build/litmus/gen
+
 ## The reference models
 
-`cat/rc11-cpp20.cat` is herd7's RC11 (Lahav et al., PLDI 2017) with two
-changes that the C++20 standard makes:
-- release sequences: only RMWs continue one, not later writes of the
-  releasing thread (P0982);
-- the seq_cst order: coherence-ordered-before is transitive
-  ([atomics.order] p3.4), so `scb` uses `eco` where RC11 has `mo | rb`.
-  Without this, RC11 allows IRIW with seq_cst loads and non-seq_cst stores
-  (`IRIW+poscscs+RelRlx` and 11 others), which C++20 forbids. atomicdbg and
-  `axioms.py` follow the standard.
+- `cat/cpp20.cat` is the C++20 axioms. It starts from herd7's RC11. It makes
+  the two changes that C++20 makes, to release sequences and to the seq_cst
+  order. It drops RC11's axiom against load buffering.
+- `cat/rc11-cpp20.cat` keeps that axiom.
+- `cat/cpp20-promising.cat` has a different rule instead: releases are never
+  promised. This comes from the promising semantics. The model cannot detect
+  out-of-thin-air values, so it matches `--model c++` only on tests without
+  dependencies.
 
-`cat/cpp20-promising.cat` replaces RC11's no-thin-air axiom (po ∪ rf
-acyclic) with one that allows load buffering unless dependencies, or reads
-before a release write or a release fence of their thread, form the cycle. atomicdbg's `--model c++` finds load buffering by promises; the cat
-model approximates the same set on litmus tests.
+`cat/CHANGES.md` explains every change, with its source and its tests. It also
+lists where `--model c++` differs from the published models.
 
 ## Results
 

@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Compares atomicdbg with herd7 on C11 litmus tests.
 
-For each test, herd7 lists the final states the reference model allows and
-whether a data race makes it undefined; atomicdbg (exhaustive search, outcomes
-via ADBG_OBSERVE) must list the same states, or report the race.
+For each test, herd7 lists the final states the reference model allows, and
+says whether a data race makes the test undefined. atomicdbg must list the same
+states, or report the race. It searches exhaustively, and records states with
+ADBG_OBSERVE.
 
   validate/herd_diff.py [--model rc11|c++] [--cat FILE] [--jobs N] DIR_OR_FILE...
   validate/herd_diff.py --arch aarch64|x86|riscv DIR_OR_FILE...
 
-A state atomicdbg finds and herd7 does not is unsound; one it misses is
-incomplete. With --arch, each test is compiled to that architecture with the
-standard mappings (asm.py) and run on herd7's model of it; atomicdbg runs with
---model ARCH and must allow every state the hardware model allows (it may
-allow more: the compiler may reorder). Known differences are listed with
-their reason in validate/expected-MODEL.txt; others make the run fail.
+"unsound" means atomicdbg finds a state that herd7 does not. "incomplete" means
+it misses one.
+
+With --arch, herd7 runs its model of that architecture, on the test compiled
+with the standard mappings (asm.py). atomicdbg runs with --model ARCH, and must
+allow every state the hardware model allows. It may allow more, because the
+compiler may reorder.
+
+validate/expected-MODEL.txt lists the known differences with their reasons. Any
+other difference makes the run fail.
 """
 import argparse, concurrent.futures, hashlib, json, os, pathlib, re, subprocess, sys, tempfile, threading
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
@@ -59,7 +64,10 @@ def herd(path, cat, t=None, arch=None, work=None):
     for i, l in enumerate(lines):
         if l.startswith("States "):
             n = int(l.split()[1])
-            states = {frozenset((names.get(k, k), v) for k, v in state(x)) for x in lines[i + 1:i + 1 + n]}
+            try:
+                states = {frozenset((names.get(k, k), v) for k, v in state(x)) for x in lines[i + 1:i + 1 + n]}
+            except ValueError:  # a symbolic value: it depends only on itself
+                return dict(error="a value out of thin air")
             pn = re.search(r"Positive: (\d+) Negative: (\d+)", r.stdout)
             return dict(states=states, undef=any(x.strip() in ("Undef", "Flag *undef*") for x in lines),
                         execs=pn and int(pn[1]) + int(pn[2]))

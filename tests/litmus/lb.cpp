@@ -39,9 +39,9 @@ ADBG_TEST(lb_one_acq_cxx) {
   ADBG_ASSERT(!(r1 == 1 && r2 == 1), "load buffering");
 }
 
-// A release store, or a store after a release fence, is not promised (as
-// in the promising semantics; hardware keeps the loads before it), so the
-// cycle needs a relaxed store.
+// A release store is not promised, and neither is a store after a release
+// fence. This is the promising semantics' rule, and hardware keeps the loads
+// before a release. So the cycle needs a relaxed store.
 // args lb_release_cxx: --model c++
 ADBG_TEST(lb_release_cxx) {
   atomic<int> x{0}, y{0};
@@ -302,9 +302,9 @@ ADBG_TEST(lb3_one_acq_cxx) {
   ADBG_REACHABLE(r1 == 1 && r2 == 1 && r3 == 1, "(1,1,1)");
 }
 
-// As lb3_one_acq_cxx with y and z too wide for promises: the only promise
-// left would be the release's, so the outcome is not reached and the result
-// says the search is not complete.
+// As lb3_one_acq_cxx, with y and z too wide for promises. Only the release
+// could then be promised, and releases are not. So the outcome is not reached,
+// and the result says the search is not complete.
 // args lb3_one_acq_wide_cxx: --model c++
 // expect lb3_one_acq_wide_cxx: assertion
 ADBG_TEST(lb3_one_acq_wide_cxx) {
@@ -318,10 +318,10 @@ ADBG_TEST(lb3_one_acq_wide_cxx) {
   ADBG_REACHABLE(r1 == 1 && r2 == 1 && r3 == 1, "(1,1,1)");
 }
 
-// An acquire load reads the RMW's write before the release store the RMW
-// read executes. Every other write in the cycle copies a value read in it,
-// so no thread running alone writes it: only a promise of the release
-// would do, and as in the promising semantics releases are not promised.
+// An acquire load reads the RMW's write before the release store that the RMW
+// read has executed. Every other write in the cycle copies a value read in it,
+// so no thread running alone writes that value. Only a promise of the release
+// would do, and releases are not promised.
 // (With 16-byte y and z the search takes 10 minutes and gives the same.)
 // args lb_rmw_release_early_cxx: --model c++
 ADBG_TEST(lb_rmw_release_early_cxx) {
@@ -341,8 +341,9 @@ ADBG_TEST(lb_rmw_release_early_cxx) {
   ADBG_ASSERT(!(a == 1 && s == 2 && u == 2), "acquired before the store ran");
 }
 
-// The release store's earlier write to y happens before the acquire load,
-// so the later relaxed load of y, which ran before that write, may not miss it.
+// The release store's thread writes y first. That write happens before the
+// acquire load. The later relaxed load of y must see it, even though the load
+// ran before the write.
 // args lb_late_sync_coherence_cxx: --model c++
 ADBG_TEST(lb_late_sync_coherence_cxx) {
   atomic<int> x{0}, y{0};
@@ -354,9 +355,9 @@ ADBG_TEST(lb_late_sync_coherence_cxx) {
   ADBG_ASSERT(!(r1 == 1 && t == 1), "acquire load read a store whose earlier write was missed");
 }
 
-// Out of thin air: each store depends on the other thread's load, so the
-// value 42, written elsewhere only when f was not 0, cannot appear here
-// (LB+datas; forbidden on Arm and POWER, and by [atomics.order]p8).
+// Out of thin air: each store depends on the other thread's load. The value 42
+// is written elsewhere only when f was not 0, so it cannot appear here. This
+// is LB+datas. Arm and POWER forbid it, and so does [atomics.order] p8.
 // args oota_data_cxx: --model c++
 ADBG_TEST(oota_data_cxx) {
   atomic<int> x{0}, y{0}, f{0};
@@ -443,8 +444,8 @@ ADBG_TEST(lb_promised_release_cxx) {
   ADBG_REACHABLE(b == 2, "load buffering");
 }
 
-// A CAS succeeds on a later write although a visible write with the
-// expected value was already read by an RMW (x: 0, 1, 0, 5).
+// A CAS succeeds by reading a later write. An RMW had already read a visible
+// write with the same expected value (x: 0, 1, 0, 5).
 // args lb_cas_taken_cxx: --model c++
 ADBG_TEST(lb_cas_taken_cxx) {
   atomic<int> x{0};
@@ -483,4 +484,39 @@ ADBG_TEST(lb_race_cxx) {
   thread a([&] { if (x.load(RLX)) data = 1; y.store(1, RLX); });
   thread b([&] { t = data; x.store(y.load(RLX), RLX); });
   a.join(); b.join();
+}
+
+// A real address dependency on both sides: b's load finds 1 only if a's load did.
+// args lb_addr_cxx: --model c++
+ADBG_TEST(lb_addr_cxx) {
+  atomic<int> x{0}, y[2]{};
+  int r1 = 0, r2 = 0;
+  thread a([&] { r1 = x.load(RLX); y[r1 & 1].store(1, RLX); });
+  thread b([&] { r2 = y[1].load(RLX); x.store(r2, RLX); });
+  a.join(); b.join();
+  ADBG_ASSERT(!(r1 == 1 && r2 == 1), "1 out of thin air");
+}
+
+// A fake one: the address is y[0] for every value of the load.
+// args lb_fake_addr_cxx: --model c++
+ADBG_TEST(lb_fake_addr_cxx) {
+  atomic<int> x{0}, y[2]{};
+  int r1 = 0, r2 = 0;
+  thread a([&] { r1 = x.load(RLX); y[r1 & 0].store(1, RLX); });
+  thread b([&] { r2 = y[0].load(RLX); x.store(r2, RLX); });
+  a.join(); b.join();
+  ADBG_REACHABLE(r1 == 1 && r2 == 1, "(1,1)");
+}
+
+// A load whose address depends on the first load comes before the store.
+// Hardware keeps the store after it (IMM, Podkopaev et al. 2019, example 3.5).
+// C++ does not.
+// args lb_addr_load_cxx: --model c++
+ADBG_TEST(lb_addr_load_cxx) {
+  atomic<int> x{0}, y{0}, z[2]{};
+  int r1 = 0, r2 = 0;
+  thread a([&] { r1 = x.load(RLX); z[r1 & 1].load(RLX); y.store(1, RLX); });
+  thread b([&] { r2 = y.load(RLX); x.store(r2, RLX); });
+  a.join(); b.join();
+  ADBG_REACHABLE(r1 == 1 && r2 == 1, "(1,1)");
 }

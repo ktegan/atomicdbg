@@ -1,0 +1,18 @@
+C lb_release_one
+Source=Kang et al. 2017 section 4.1
+Why=The relaxed store on the other side can be promised.
+Expect=rc11.cat=F rc11=F cpp20=A promising=A imm=A c++=A
+
+{ }
+
+P0(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(x, memory_order_relaxed);
+  atomic_store_explicit(y, 1, memory_order_release);
+}
+
+P1(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(y, memory_order_relaxed);
+  atomic_store_explicit(x, 1, memory_order_relaxed);
+}
+
+exists (0:r0=1 /\ 1:r0=1)

@@ -1,0 +1,18 @@
+C lb_sc_store_both
+Source=Kang et al. 2017 section 4.1
+Why=A seq_cst store is also a release store.
+Expect=rc11.cat=F rc11=F cpp20=A promising=F imm=F c++=F
+
+{ }
+
+P0(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(x, memory_order_relaxed);
+  atomic_store_explicit(y, 1, memory_order_seq_cst);
+}
+
+P1(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(y, memory_order_relaxed);
+  atomic_store_explicit(x, 1, memory_order_seq_cst);
+}
+
+exists (0:r0=1 /\ 1:r0=1)

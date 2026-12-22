@@ -1,0 +1,19 @@
+C lb_rmw_then_store
+Source=Podkopaev et al. 2019 section 3.3 (normal and strong RMWs)
+Why=A store may pass an earlier relaxed RMW, as on Arm. GenMC treats every RMW as strong.
+Paper=A
+Expect=rc11.cat=F rc11=F cpp20=A promising=A imm=F c++=A
+
+{ }
+
+P0(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_fetch_add_explicit(x, 1, memory_order_relaxed);
+  atomic_store_explicit(y, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_fetch_add_explicit(y, 1, memory_order_relaxed);
+  atomic_store_explicit(x, 1, memory_order_relaxed);
+}
+
+exists (0:r0=1 /\ 1:r0=1)

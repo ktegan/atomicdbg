@@ -1,0 +1,9 @@
+C cpp20-promising-ctrl
+
+(* cpp20-promising.cat for tests in which control dependencies are real (the
+ * write happens on one branch only) and data dependencies are not (the value
+ * written is constant), as in gen_corpus.py --deps. *)
+
+include "cpp20-promising.cat"
+
+acyclic (ctrl | relord | rf) as no-thin-air

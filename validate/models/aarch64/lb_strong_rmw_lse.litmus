@@ -1,0 +1,14 @@
+AArch64 lb_strong_rmw_lse
+(* lb_strong_rmw as compiled with LSE atomics. Expect: Sometimes *)
+{ 0:X1=y; 0:X3=z; 1:X1=y; 1:X3=z; 1:X5=x; }
+ P0          | P1               ;
+ LDR W0,[X1] | LDR W0,[X3]      ;
+ CMP W0,#1   | MOV W7,#1 ;
+ B.NE L0     | LDADDL W7,W6,[X5] ;
+ MOV W2,#1   | CBNZ W6,L1 ;
+ STR W2,[X3] |  ;
+ L0:         |  ;
+             | MOV W2,#1        ;
+             | STR W2,[X1]      ;
+             | L1:              ;
+exists (0:X0=1 /\ 1:X0=1 /\ 1:X6=0)

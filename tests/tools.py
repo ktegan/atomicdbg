@@ -195,8 +195,8 @@ def analysis_thread_exit():
 
 
 def analysis_unmodelled_code():
-    # exceptions' destructors (run by the catch or the last exception_ptr),
-    # std::call_once's body and a pointer from the C library reach gy
+    # three things reach gy: an exception's destructor (run by the catch or the last
+    # exception_ptr), std::call_once's body, and a pointer from the C library
     out = ""
     for test, opt in (("exception_dtor", "-O1"), ("exception_dtor", "-O0"), ("external_pointer", "-O0"),
                       ("exception_ptr_made", "-O1"), ("exception_ptr_made", "-O0"), ("exception_ptr_caught", "-O1"),
@@ -268,6 +268,12 @@ def mixed_size_counted_once():
     _, out = adbg("check", FIX / "jobs" / "mixed_size.cpp", "--model", "rc11")
     return "PASS  mixed_size_reads  1 executions" in out, out
 
+def model_bounds():
+    # validate/models: one litmus test per point where the models differ. Checks atomicdbg's verdicts, and
+    # those of herd7 and GenMC if they are installed
+    r = subprocess.run([sys.executable, ROOT / "validate" / "bounds.py"], capture_output=True, text=True)
+    return r.returncode == 0, r.stdout + r.stderr[-2000:]
+
 def jobs_same_result():
     # --jobs: the same verdicts and counts as one process
     f, outs = FIX / "jobs" / "lb_rmw.cpp", ""
@@ -338,4 +344,4 @@ CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_s
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed,
-         jobs_same_result, checkpoint_resume, jobs_workers_end, mixed_size_counted_once]
+         jobs_same_result, checkpoint_resume, jobs_workers_end, mixed_size_counted_once, model_bounds]

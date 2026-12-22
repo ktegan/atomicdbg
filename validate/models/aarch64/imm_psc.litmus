@@ -1,0 +1,11 @@
+AArch64 imm_psc
+(* imm_psc as compiled. Expect: Never *)
+{ 0:X1=y; 0:X3=z; 1:X1=z; 1:X3=x; 2:X1=x; 2:X3=y; }
+ P0          | P1          | P2          ;
+ LDR W0,[X1] | MOV W0,#1   | LDR W0,[X1] ;
+ DMB ISH     | STR W0,[X1] | CMP W0,#1   ;
+ LDR W2,[X3] | DMB ISH     | B.NE L2     ;
+             | STR W0,[X3] | MOV W2,#1   ;
+             |             | STR W2,[X3] ;
+             |             | L2:         ;
+exists (0:X0=1 /\ 0:X2=0 /\ 2:X0=1)

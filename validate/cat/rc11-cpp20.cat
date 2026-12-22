@@ -1,38 +1,8 @@
 C rc11-cpp20
 
-(* RC11 (Lahav et al., PLDI 2017; herd7's rc11.cat) with the C++20 release
- * sequence: only RMWs continue it, not later writes of the releasing thread
- * (P0982), and C++20 coherence-ordered-before in the seq_cst order (see scb).
- * Reference for atomicdbg --model rc11. *)
+(* The C++20 axioms and RC11's no-thin-air axiom, which forbids all load
+ * buffering. Reference for atomicdbg --model rc11. *)
 
-include "cos.cat"
+include "cpp20.cat"
 
-let mo = co
-let sb = po
-let myrmw = [RMW] | rmw
-
-let rb = (rf^-1; mo) \ id
-let eco = (rf | mo | rb)+
-let rs = [W & (RLX | REL | ACQ_REL | ACQ | SC)]; (rf; myrmw)*
-let sw = [(REL | ACQ_REL | SC)]; ([F]; sb)?; rs; rf; [R & (RLX | REL | ACQ | ACQ_REL | SC)]; (sb; [F])?; [(ACQ | ACQ_REL | SC)]
-let hb = (sb | sw)+
-
-let sbl = sb \ loc
-let hbl = hb & loc
-(* C++20 [atomics.order] p3.4: coherence-ordered-before is transitive, so
-   eco (which includes rb;rf through a non-SC write) where RC11 has mo | rb *)
-let scb = sb | sbl; hb; sbl | hbl | (eco & (A * A))
-let pscb = ([SC] | [F & SC]; hb?); scb; ([SC] | hb? ; [F & SC])
-let pscf = [F & SC]; (hb | hb; eco; hb); [F & SC]
-let psc = pscb | pscf
-
-let cnf = ((W * _) | (_ * W)) & loc \ ((IW * _) | (_ * IW))
-let dr = (cnf & ext) \ (hb | hb^-1 | A * A)
-
-undefined_unless empty dr as Dr
-
-irreflexive hb; eco? as coherence1
-irreflexive (myrmw; eco) as coherencermw
-empty (myrmw & (rb; mo)) as atomicity
-acyclic psc as SC
 acyclic (sb | rf) as no-thin-air
