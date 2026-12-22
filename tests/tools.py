@@ -2,7 +2,7 @@
 
 Each case returns (ok, detail). Run through tests/run.py.
 """
-import os, pathlib, re, shutil, subprocess, sys, tempfile
+import os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADBG = ROOT / "adbg"
@@ -277,10 +277,27 @@ def jobs_same_result():
         outs += dep + unused + seq
     return ok, outs[-2000:]
 
+def checkpoint_resume():
+    # a run stopped by SIGTERM resumes from its checkpoint, with other --jobs, to the full count
+    with tempfile.TemporaryDirectory() as d:
+        ck = pathlib.Path(d) / "ck"
+        args = ["check", ROOT / "examples" / "seqlock_test.cpp", "--test", "seqlock_with_fences", "--model", "c++",
+                "--bound", "3", "--checkpoint", ck]
+        adbg(*args[:6], "--bound", "0")  # compiles the test, so the signal reaches the search
+        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args), "--jobs", "2"], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        time.sleep(1)
+        p.send_signal(signal.SIGTERM)
+        first = p.communicate(timeout=600)[0]
+        saved = ck.exists()
+        rc, out = adbg(*args, "--jobs", "3")
+        return (p.returncode == 3 and "STOPPED  seqlock_with_fences" in first and saved and rc == 0 and
+                "seqlock_with_fences  845 executions" in out and not ck.exists()), first + out
+
 CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed,
-         jobs_same_result]
+         jobs_same_result, checkpoint_resume]

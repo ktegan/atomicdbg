@@ -185,6 +185,8 @@ struct Options {
   bool quiet = false;
   bool stats = false; // --stats: count runs by what became of them
   int jobs = 1;       // --jobs: worker processes for the search
+  std::string checkpoint; // --checkpoint: save the search here
+  int checkpointSec = 600;
   std::vector<std::string> ignore; // --ignore specs
 };
 

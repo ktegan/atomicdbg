@@ -49,6 +49,7 @@
 #include <signal.h>
 #include <string>
 #include <sys/mman.h>
+#include <sys/personality.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -2595,6 +2596,9 @@ void usage() {
           "  --json FILE         write a machine-readable report\n"
           "  --graphs FILE       append each execution's graph to FILE, one JSON object per line\n"
           "  --jobs N            search in N processes (default 1)\n"
+          "  --checkpoint FILE   save the search to FILE every 10 minutes and on SIGINT or SIGTERM;\n"
+          "                      the same command resumes from it (needs --test)\n"
+          "  --checkpoint-every SEC  save every SEC seconds instead\n"
           "  --quiet             only print the result line\n",
           "adbg-test");
 }
@@ -2642,6 +2646,8 @@ bool parseArgs(int argc, char **argv) {
     else if (a == "--quiet") O.quiet = true;
     else if (a == "--stats") O.stats = true;
     else if (a == "--jobs") O.jobs = std::clamp(atoi(next()), 1, kMaxJobs);
+    else if (a == "--checkpoint") O.checkpoint = next();
+    else if (a == "--checkpoint-every") O.checkpointSec = std::max(1, atoi(next()));
     else if (a == "--ignore") {
       std::string s = next(), kind = s.substr(0, s.find(':'));
       bool ok = s == kIgnoreNotify || kind == "*";
@@ -2654,6 +2660,10 @@ bool parseArgs(int argc, char **argv) {
       O.ignore.push_back(s);
     }
     else { usage(); return false; }
+  }
+  if (!O.checkpoint.empty() && (O.test.empty() || O.randomRuns)) {
+    fprintf(stderr, "--checkpoint needs --test and no --random\n");
+    return false;
   }
   if (O.racyGranule != 1 && O.racyGranule != 2 && O.racyGranule != 4 && O.racyGranule != 8) {
     fprintf(stderr, "--granule must be 1, 2, 4 or 8\n");
@@ -2860,8 +2870,13 @@ struct Search {
 // (later writes' values, certifications, outcomes) and starts the next round.
 // F is shared, so each execution graph counts once. Workers do not allocate
 // on the heap: executions forked from any of them must see the same addresses.
-constexpr uint32_t kMaxItemDepth = 256, kMaxItems = 1024;
-struct Item { uint32_t len; Choice c[kMaxItemDepth]; };
+//
+// --checkpoint FILE: every --checkpoint-every seconds, and on SIGINT or
+// SIGTERM, the workers put the rest of their subtrees back on the stack and
+// stop; the explorer saves the search to FILE and goes on (or exits). The
+// same command resumes from FILE.
+constexpr uint32_t kMaxItems = 1 << 16, kPool = 1 << 22;
+struct Item { uint32_t off, len; }; // prefix: pool[off, off + len)
 struct WorkerOut {
   uint64_t execs, pruned, redundant, certRuns, certifications;
   bool failed, cut; // cut: --max-execs or --time stopped it
@@ -2872,28 +2887,46 @@ struct WorkerOut {
 struct Coord {
   std::atomic<int> lock;
   int idle;
-  bool finished, stop;
+  bool finished, stop, pause;
   std::atomic<uint64_t> runs;
   std::atomic<uint32_t> spawners[kMaxThreads];
-  uint32_t nitems;
+  uint32_t nitems, poolUsed; // the items' prefixes lie in pool in stack order
   Item items[kMaxItems];
   WorkerOut out[kMaxJobs];
+  Choice pool[kPool];
 };
 Coord *C;
 Shared *Sw[kMaxJobs];
+volatile sig_atomic_t stopSignal; // SIGINT or SIGTERM: save the checkpoint and exit
 
 void lockC() {
   for (int z = 0; !C->lock.compare_exchange_weak(z, 1, std::memory_order_acquire); z = 0) sched_yield();
 }
 void unlockC() { C->lock.store(0, std::memory_order_release); }
 
-bool takeItem(Item &it) {
+// Pushes the prefix S->choices[0, d) followed by choice d with index k; false if full.
+bool pushItem(uint32_t d, uint32_t k) {
+  if (C->nitems == kMaxItems || C->poolUsed + d + 1 > kPool) return false;
+  Item &it = C->items[C->nitems++];
+  it = {C->poolUsed, d + 1};
+  Choice *c = C->pool + it.off;
+  std::copy(S->choices, S->choices + d + 1, c);
+  c[d].idx = k;
+  C->poolUsed += d + 1;
+  return true;
+}
+
+// Takes an item into S->choices; false when the round is over or stopped.
+bool takeItem(uint32_t &len) {
   lockC();
   ++C->idle;
   for (;;) {
-    if (C->stop || C->finished) break;
+    if (C->stop || C->finished || C->pause) break;
     if (C->nitems) {
-      it = C->items[--C->nitems];
+      const Item &it = C->items[--C->nitems];
+      std::copy(C->pool + it.off, C->pool + it.off + it.len, S->choices);
+      len = it.len;
+      C->poolUsed = it.off;
       --C->idle;
       unlockC();
       return true;
@@ -2913,37 +2946,34 @@ bool takeItem(Item &it) {
 // above it.
 void donate(uint32_t &floor) {
   lockC();
-  for (uint32_t d = floor; d < S->nchoices && d < kMaxItemDepth; ++d) {
+  for (uint32_t d = floor; d < S->nchoices; ++d) {
     const Choice &c = S->choices[d];
     if (c.idx + 1 >= c.count) continue;
-    if (C->nitems + (c.count - c.idx - 1) <= kMaxItems) {
-      for (uint32_t k = c.count - 1; k > c.idx; --k) {
-        Item &it = C->items[C->nitems++];
-        it.len = d + 1;
-        std::copy(S->choices, S->choices + d + 1, it.c);
-        it.c[d].idx = k;
-      }
-      floor = d + 1;
-    }
+    uint32_t n0 = C->nitems, p0 = C->poolUsed;
+    bool ok = true;
+    for (uint32_t k = c.count - 1; ok && k > c.idx; --k) ok = pushItem(d, k);
+    if (ok) floor = d + 1;
+    else C->nitems = n0, C->poolUsed = p0;
     break;
   }
   unlockC();
 }
 
 [[noreturn]] void worker(const Test &t, int j, double deadline) {
+  signal(SIGINT, SIG_IGN); // the explorer saves and stops the search
+  signal(SIGTERM, SIG_IGN);
   S = Sw[j];
-  V = (Visited *)mmap(nullptr, sizeof(Visited) * kVisited, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (V == MAP_FAILED) _exit(3);
+  // The worker's own state cache, in place of the explorer's: the same layout.
+  if (mmap(V, sizeof(Visited) * kVisited, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+    _exit(3);
   if (doneFd[0] >= 0) close(doneFd[0]), close(doneFd[1]), doneFd[0] = doneFd[1] = -1;
   int outFd = memfd_create("adbg-output", 0);
   WorkerOut &w = C->out[j];
   certRuns = certifications = 0;
   memset(discarded, 0, sizeof discarded);
-  static Item it;
-  while (takeItem(it)) {
-    std::copy(it.c, it.c + it.len, S->choices);
-    S->prefixLen = it.len;
-    uint32_t floor = it.len;
+  uint32_t floor;
+  while (takeItem(floor)) {
+    S->prefixLen = floor;
     for (;;) {
       for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= C->spawners[k].load(std::memory_order_relaxed);
       runOne(t, outFd);
@@ -2972,6 +3002,14 @@ void donate(uint32_t &floor) {
         unlockC();
         goto done;
       }
+      if (C->pause) { // the rest of the subtree goes back on the stack
+        lockC();
+        for (uint32_t d = floor; d < S->nchoices; ++d)
+          for (uint32_t k = S->choices[d].idx + 1; k < S->choices[d].count; ++k)
+            if (!pushItem(d, k)) C->stop = w.cut = true; // cannot be saved: the search is cut
+        unlockC();
+        goto done;
+      }
       int i = (int)S->nchoices - 1;
       while (i >= (int)floor && S->choices[i].idx + 1 >= S->choices[i].count) --i;
       if (i >= (int)floor && C->idle && !C->nitems) {
@@ -2997,7 +3035,7 @@ done:
   _exit(0);
 }
 
-// Adds a worker's findings in this round to S.
+// Adds a worker's findings to S.
 void mergeWorker(const Shared &w) {
   S->boundHit |= w.boundHit;
   S->capped |= w.capped;
@@ -3032,18 +3070,126 @@ void mergeWorker(const Shared &w) {
   for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= w.spawners[k];
 }
 
-void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
-  if (!C) {
-    C = (Coord *)mmap(nullptr, sizeof(Coord), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    for (int j = 0; j < O.jobs; ++j)
-      Sw[j] = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+// The checkpoint: the search state between explore's bounds and rounds.
+struct Checkpoint {
+  char magic[8];
+  char test[256];
+  uint64_t layout[5];   // addresses that executions depend on; must match to resume
+  int bound, done;      // explore: the bound being searched, the largest searched completely
+  bool hit;
+  Search r;
+  uint32_t vGen, sGen;
+  double left;          // --time seconds left
+  uint64_t certRuns, certifications;
+  uint32_t nitems, poolUsed;
+};
+constexpr char kMagic[8] = "adbgck1";
+int ckDone = -2;
+bool ckHit = true;
+bool resuming;
+uint64_t layout[5];
+
+// Maps the workers' memory far below where the kernel places new mappings,
+// so that the test's thread stacks, mapped later, get the addresses they get
+// without --jobs: programs may hash thread-local addresses.
+void mapWorkers() {
+  if (C) return;
+  size_t nc = (sizeof(Coord) + 4095) & ~(size_t)4095, n = nc + sizeof(Shared) * kMaxJobs;
+  int fl = MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE;
+  char *m = (char *)mmap((void *)0x100000000000, n, PROT_READ | PROT_WRITE, fl | MAP_FIXED_NOREPLACE, -1, 0);
+  if (m == MAP_FAILED) m = (char *)mmap(nullptr, n, PROT_READ | PROT_WRITE, fl, -1, 0);
+  if (m == MAP_FAILED) { perror("mmap"); _exit(2); }
+  C = (Coord *)m;
+  for (int j = 0; j < kMaxJobs; ++j) Sw[j] = (Shared *)(m + nc + j * sizeof(Shared));
+}
+
+void noteLayout() {
+  mapWorkers();
+  void *m = malloc(64), *pm = mmap(nullptr, 1 << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  layout[0] = (uint64_t)runBase, layout[1] = (uint64_t)sbrk(0), layout[2] = (uint64_t)m, layout[3] = (uint64_t)&noteLayout;
+  layout[4] = (uint64_t)pm;
+  free(m);
+  munmap(pm, 1 << 20);
+}
+
+bool writeAll(int fd, const void *p, size_t n) {
+  for (const char *c = (const char *)p; n;) {
+    ssize_t k = write(fd, c, n);
+    if (k <= 0) return false;
+    c += k, n -= k;
   }
+  return true;
+}
+bool readAll(int fd, void *p, size_t n) {
+  for (char *c = (char *)p; n;) {
+    ssize_t k = read(fd, c, n);
+    if (k <= 0) return false;
+    c += k, n -= k;
+  }
+  return true;
+}
+
+void saveCheckpoint(const Test &t, const Search &r, double deadline) {
+  Checkpoint h{};
+  memcpy(h.magic, kMagic, sizeof kMagic);
+  snprintf(h.test, sizeof h.test, "%s", t.name);
+  memcpy(h.layout, layout, sizeof layout);
+  h.bound = O.bound, h.done = ckDone, h.hit = ckHit, h.r = r;
+  h.vGen = vGen, h.sGen = sGen;
+  h.left = deadline ? deadline - now() : 0;
+  h.certRuns = certRuns, h.certifications = certifications;
+  h.nitems = C->nitems, h.poolUsed = C->poolUsed;
+  static char tmp[4096]; // not on the heap (see the --jobs comment)
+  snprintf(tmp, sizeof tmp, "%s.tmp", O.checkpoint.c_str());
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  bool ok = fd >= 0 && writeAll(fd, &h, sizeof h) && writeAll(fd, S, sizeof *S) && writeAll(fd, F, sizeof(Found) * kFound) &&
+            writeAll(fd, discarded, sizeof discarded) && writeAll(fd, C->items, sizeof(Item) * h.nitems) &&
+            writeAll(fd, C->pool, sizeof(Choice) * h.poolUsed) && fsync(fd) == 0;
+  if (fd >= 0) close(fd);
+  if (!ok || rename(tmp, O.checkpoint.c_str()) != 0) fprintf(stderr, "adbg: could not write the checkpoint %s\n", O.checkpoint.c_str());
+}
+
+// Loads the checkpoint for test t if there is one; exits if it does not fit.
+bool loadCheckpoint(const Test &t, Search &r, double &deadline) {
+  int fd = open(O.checkpoint.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  static Checkpoint h;
+  auto bad = [&](const char *why) {
+    fprintf(stderr, "adbg: cannot resume from %s: %s\n", O.checkpoint.c_str(), why);
+    _exit(2);
+  };
+  if (!readAll(fd, &h, sizeof h) || memcmp(h.magic, kMagic, sizeof kMagic)) bad("not a checkpoint of this version");
+  if (strcmp(h.test, t.name)) bad("it is for another test");
+  if (memcmp(h.layout, layout, sizeof layout))
+    bad("the memory layout differs (another build, command line or environment; runs with a checkpoint need "
+        "address randomization off, which adbg sets)");
+  if (!readAll(fd, S, sizeof *S) || !readAll(fd, F, sizeof(Found) * kFound) || !readAll(fd, discarded, sizeof discarded) ||
+      h.nitems > kMaxItems || h.poolUsed > kPool || !readAll(fd, C->items, sizeof(Item) * h.nitems) ||
+      !readAll(fd, C->pool, sizeof(Choice) * h.poolUsed))
+    bad("the file is truncated");
+  close(fd);
+  O.bound = h.bound, ckDone = h.done, ckHit = h.hit, r = h.r;
+  vGen = h.vGen, sGen = h.sGen;
+  if (deadline) deadline = now() + h.left;
+  certRuns = h.certRuns, certifications = h.certifications;
+  C->nitems = h.nitems, C->poolUsed = h.poolUsed;
+  resuming = true;
+  return true;
+}
+
+void onStopSignal(int) { stopSignal = 1; }
+
+void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
+  mapWorkers();
   C->runs = r.execs + r.redundant;
+  bool fresh = !resuming;
+  resuming = false;
+  double nextSave = now() + O.checkpointSec;
   for (;;) {
     C->idle = 0;
-    C->finished = C->stop = false;
-    C->nitems = 1;
-    C->items[0].len = 0;
+    C->finished = C->stop = C->pause = false;
+    if (fresh) C->nitems = 1, C->poolUsed = 0, C->items[0] = {0, 0};
+    fresh = true;
     for (int k = 0; k < kMaxThreads; ++k) C->spawners[k] = S->spawners[k];
     memset(C->out, 0, sizeof C->out);
     fflush(nullptr);
@@ -3057,9 +3203,12 @@ void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
     }
     bool cut = false, lost = false;
     int failed = -1;
-    for (int j = 0; j < O.jobs; ++j) {
-      int ws = 0;
-      waitpid(pids[j], &ws, 0);
+    for (int j = 0, ws; j < O.jobs; ++j) {
+      while (waitpid(pids[j], &ws, WNOHANG) == 0) {
+        if (!O.checkpoint.empty() && !C->pause && (stopSignal || now() >= nextSave)) C->pause = true;
+        timespec ts{0, 50000000};
+        nanosleep(&ts, nullptr);
+      }
       lost |= !WIFEXITED(ws) || WEXITSTATUS(ws) != 0;
       const WorkerOut &w = C->out[j];
       r.execs += w.execs, r.pruned += w.pruned, r.redundant += w.redundant;
@@ -3087,6 +3236,18 @@ void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
       return;
     }
     if (cut) return;
+    if (C->pause && !C->finished) { // saved mid-round: the items are the rest of it
+      saveCheckpoint(t, r, deadline);
+      if (stopSignal) {
+        printf("STOPPED  %s  %lu executions so far; the same command resumes from %s\n", t.name, (unsigned long)r.execs,
+               O.checkpoint.c_str());
+        fflush(nullptr);
+        _exit(3);
+      }
+      nextSave = now() + O.checkpointSec;
+      fresh = false;
+      continue;
+    }
     if (O.cxx && mergeFutures()) {
       if (++r.rounds < kMaxRounds) { ++vGen; continue; }
       S->capped |= CapFuture;
@@ -3099,13 +3260,14 @@ void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
 // Depth-first search over all choices with the current preemption bound,
 // until a failure, the end of the search, --max-execs or `deadline`.
 void search(const Test &t, int outFd, Search &r, double deadline) {
+  if (resuming) return searchParallel(t, outFd, r, deadline);
   ++vGen, ++sGen;
   S->prefixLen = 0;
   S->boundHit = false;
   r.rounds = 0;
   r.complete = false;
   S->random = O.randomRuns > 0;
-  if (O.jobs > 1 && !S->random) return searchParallel(t, outFd, r, deadline);
+  if ((O.jobs > 1 || !O.checkpoint.empty()) && !S->random) return searchParallel(t, outFd, r, deadline);
   for (;;) {
     S->random = O.randomRuns > 0;
     S->seed = O.seed * 1000003 + r.execs;
@@ -3165,7 +3327,14 @@ bool explore(const Test &t, int outFd) {
   Search r;
   int done = -2;     // largest bound searched completely
   bool hit = true;   // that search was cut off by its bound
+  if (!O.checkpoint.empty()) {
+    noteLayout();
+    if (loadCheckpoint(t, r, deadline)) done = ckDone, hit = ckHit;
+    signal(SIGINT, onStopSignal);
+    signal(SIGTERM, onStopSignal);
+  }
   for (;;) {
+    ckDone = done, ckHit = hit;
     search(t, outFd, r, deadline);
     if (r.failed) {
       std::string out = readFd(outFd);
@@ -4085,11 +4254,20 @@ int main(int argc, char **argv) {
   // and with them pointer values and state hashes, would then differ between
   // runs. Run without it.
   constexpr const char *kNoTcache = "glibc.malloc.tcache_count=0";
-  if (const char *e = getenv("GLIBC_TUNABLES"); !e || !strstr(e, kNoTcache)) {
-    setenv("GLIBC_TUNABLES", (e && *e ? std::string(e) + ":" + kNoTcache : std::string(kNoTcache)).c_str(), 1);
-    execv("/proc/self/exe", argv); // if it fails, run with the cache
+  // A checkpoint is resumed in another process, which must lay out memory
+  // the same way: no address randomization.
+  bool ck = false;
+  for (int i = 1; i < argc; ++i) ck |= !strcmp(argv[i], "--checkpoint");
+  int pers = personality(0xffffffff);
+  const char *e = getenv("GLIBC_TUNABLES");
+  if (!e || !strstr(e, kNoTcache) || (ck && pers != -1 && !(pers & ADDR_NO_RANDOMIZE))) {
+    if (!e || !strstr(e, kNoTcache))
+      setenv("GLIBC_TUNABLES", (e && *e ? std::string(e) + ":" + kNoTcache : std::string(kNoTcache)).c_str(), 1);
+    if (ck && pers != -1) personality(pers | ADDR_NO_RANDOMIZE);
+    execv("/proc/self/exe", argv); // if it fails, run as it is
   }
-  runBase = (char *)__builtin_frame_address(0) - kRunDepth;
+  // 64 KB aligned: the same for command lines of slightly different length.
+  runBase = (char *)(((uintptr_t)__builtin_frame_address(0) - kRunDepth) & ~(uintptr_t)0xffff);
   if (!parseArgs(argc, argv)) return 2;
   initReal();
   initClocks();
@@ -4105,6 +4283,7 @@ int main(int argc, char **argv) {
     if (!O.test.empty() && O.test != t.name) continue;
     ++ran;
     failed += !explore(t, outFd);
+    if (!O.checkpoint.empty()) unlink(O.checkpoint.c_str());
   }
   if (!ran) fprintf(stderr, "no tests found%s%s\n", O.test.empty() ? "" : " named ", O.test.c_str());
   // Not exit(): the tests' global destructors would run instrumented code
