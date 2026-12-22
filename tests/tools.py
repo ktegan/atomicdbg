@@ -263,7 +263,6 @@ def heap_identity():
     return "heap_in_threads  2 executions" in a and "heap_in_main  2 executions" in b, a + b
 
 
-
 def jobs_same_result():
     # --jobs: the same verdicts and counts as one process
     f, outs = FIX / "jobs" / "lb_rmw.cpp", ""
@@ -294,10 +293,44 @@ def checkpoint_resume():
         return (p.returncode == 3 and "STOPPED  seqlock_with_fences" in first and saved and rc == 0 and
                 "seqlock_with_fences  845 executions" in out and not ck.exists()), first + out
 
+def jobs_workers_end():
+    # --jobs workers end with their explorer, and the search ends when a worker dies
+    f = ROOT / "examples" / "seqlock_test.cpp"
+    args = ["check", f, "--test", "seqlock_with_fences", "--model", "c++", "--granule", "1", "--jobs", "3"]
+    adbg(*args[:6], "--bound", "0")  # compiles the test
+
+    def children(pid):
+        return [int(c) for c in pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+
+    def start():
+        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args)], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        for _ in range(200):
+            time.sleep(0.05)
+            for e in children(p.pid):
+                if len(w := children(e)) == 3: return p, e, w
+        os.killpg(p.pid, signal.SIGKILL)
+        raise AssertionError("no --jobs workers started")
+
+    ok, out = True, ""
+    for victim in ("explorer", "worker"):
+        p, explorer, workers = start()
+        try:
+            if victim == "explorer": os.kill(p.pid, signal.SIGTERM)
+            else: os.kill(workers[1], signal.SIGKILL)
+            try: got = p.communicate(timeout=30)[0]  # a live worker keeps the pipe open
+            except subprocess.TimeoutExpired: ok, got = False, f"still running after the {victim} died\n"
+        finally:
+            try: os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+        if victim == "worker": ok &= "a --jobs worker process died" in got
+        out += got
+    return ok, out
+
 CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed,
-         jobs_same_result, checkpoint_resume]
+         jobs_same_result, checkpoint_resume, jobs_workers_end]

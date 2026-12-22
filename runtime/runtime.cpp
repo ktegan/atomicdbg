@@ -50,6 +50,7 @@
 #include <string>
 #include <sys/mman.h>
 #include <sys/personality.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -2959,7 +2960,9 @@ void donate(uint32_t &floor) {
   unlockC();
 }
 
-[[noreturn]] void worker(const Test &t, int j, double deadline) {
+[[noreturn]] void worker(const Test &t, int j, double deadline, pid_t explorer) {
+  prctl(PR_SET_PDEATHSIG, SIGKILL); // do not outlive the explorer
+  if (getppid() != explorer) _exit(3);
   signal(SIGINT, SIG_IGN); // the explorer saves and stops the search
   signal(SIGTERM, SIG_IGN);
   S = Sw[j];
@@ -3193,23 +3196,32 @@ void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
     for (int k = 0; k < kMaxThreads; ++k) C->spawners[k] = S->spawners[k];
     memset(C->out, 0, sizeof C->out);
     fflush(nullptr);
-    pid_t pids[kMaxJobs];
+    pid_t pids[kMaxJobs], self = getpid();
     for (int j = 0; j < O.jobs; ++j) {
       memcpy(Sw[j], S, sizeof(Shared));
       Sw[j]->hbChecks = 0;
       memset(Sw[j]->ignored, 0, sizeof Sw[j]->ignored);
       memset(Sw[j]->newFutures, 0, sizeof Sw[j]->newFutures);
-      if ((pids[j] = fork()) == 0) worker(t, j, deadline);
+      if ((pids[j] = fork()) == 0) worker(t, j, deadline, self);
     }
     bool cut = false, lost = false;
     int failed = -1;
-    for (int j = 0, ws; j < O.jobs; ++j) {
-      while (waitpid(pids[j], &ws, WNOHANG) == 0) {
-        if (!O.checkpoint.empty() && !C->pause && (stopSignal || now() >= nextSave)) C->pause = true;
-        timespec ts{0, 50000000};
-        nanosleep(&ts, nullptr);
+    for (int left = O.jobs, ws; left;) {
+      for (int j = 0; j < O.jobs; ++j) {
+        if (!pids[j] || waitpid(pids[j], &ws, WNOHANG) == 0) continue;
+        pids[j] = 0, --left;
+        if (WIFEXITED(ws) && WEXITSTATUS(ws) == 0) continue;
+        if (!lost) // the others would wait for it, for its lock or for it to be idle
+          for (int k = 0; k < O.jobs; ++k)
+            if (pids[k]) kill(pids[k], SIGKILL);
+        lost = true;
       }
-      lost |= !WIFEXITED(ws) || WEXITSTATUS(ws) != 0;
+      if (!left) break;
+      if (!O.checkpoint.empty() && !C->pause && (stopSignal || now() >= nextSave)) C->pause = true;
+      timespec ts{0, 50000000};
+      nanosleep(&ts, nullptr);
+    }
+    for (int j = 0; j < O.jobs; ++j) {
       const WorkerOut &w = C->out[j];
       r.execs += w.execs, r.pruned += w.pruned, r.redundant += w.redundant;
       certRuns += w.certRuns, certifications += w.certifications;
