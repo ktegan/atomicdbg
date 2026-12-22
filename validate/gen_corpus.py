@@ -12,7 +12,7 @@ stores, as in a seqlock writer.
 
 --deps writes tests with dependencies instead. It uses the shapes that have a
 load before a store, and puts one of two dependencies between them:
-- data: the stored value is 1 + (r & 128), which is always 1
+- data: the stored value is 1 + (r ^ r), which is always 1
 - control: the load decides whether the store happens
 Compare these with cat/cpp20-promising-ctrl.cat.
 """
@@ -123,6 +123,8 @@ def main():
             name = text.split()[1]
             if name in names: continue
             names.add(name)
+            # diyone7 writes r & 128. herd7 cannot solve a cycle of those, even without axioms.
+            if a.deps: text = re.sub(r"\((\w+) & 128\)", r"(\1 ^ \1)", text)
             (out / (re.sub(r"[^\w+.=-]", "_", name) + ".litmus")).write_text(text)
             for new, body in (xchg_variants(text) if a.rmw else ()):
                 names.add(new)

@@ -45,6 +45,28 @@ seqlock writer.
 - Every explored execution of every run was also checked by `axioms.py`;
   none broke an axiom of its model.
 
+## Model bounds
+
+`bounds.py` checks `--model c++` against two models. Every state it finds must
+be one the C++20 axioms allow (herd7, `cpp20.cat`). It must find every state
+the IMM hardware model allows (GenMC `--imm`). Both held on every test. The
+exception is a few states that GenMC allows only through RC11's weaker seq_cst
+rule.
+
+| tests | count | beyond RC11, IMM allows | beyond RC11, IMM forbids | only RC11's seq_cst rule allows | only the axioms allow |
+|---|---|---|---|---|---|
+| main corpus, generated part | 4699 | 394 | 145 | 12 | 113 |
+| RMW corpus | 2033 | 40 | 32 | 0 | 24 |
+| dependency tests (`gen_corpus.py --deps`) | 119 | 18 | 24 | 0 | 15 |
+
+- The columns count states. The first two are the states that `--model c++`
+  finds and RC11 forbids.
+- `validate/models` has a test for each kind of difference.
+  `cat/CHANGES.md` explains them.
+- The atomicdbg results for the two corpora are from commit 63767f7.
+- On the dependency tests, `--model c++` also has the same states as
+  `cpp20-promising-ctrl.cat` in all 119.
+
 ## Compiled code and hardware
 
 | check | tests | result |
