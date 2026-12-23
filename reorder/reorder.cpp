@@ -228,19 +228,24 @@ public:
 
 private:
   int cur = -1;                                // last node of the chain being built
-  std::set<const Stmt *> *Elems = nullptr;     // statements the current CFG lists itself
   std::vector<const FunctionDecl *> Stack;     // functions being inlined
-  std::string ThisKey = "this", InFunc;
-  std::map<const Decl *, std::string> Alias;   // references and inlined parameters -> key
-  std::map<const Decl *, int> Share;           // inlined parameters: sharedness of the object referred / pointed to
-  std::map<const Decl *, std::string> Order;   // inlined memory_order parameters -> constant order
+  // The function whose body is being built, and what its names mean there. An
+  // inlined function starts with its caller's names: a lambda body uses them.
+  struct Frame {
+    std::string in;                            // its name if inlined
+    std::string self = "this";                 // key of *this
+    const CXXRecordDecl *closure = nullptr;    // its lambda
+    bool racy = false;                         // called inside a racy scope
+    std::set<const Stmt *> elems;              // statements its CFG lists itself
+    std::map<const Decl *, std::string> alias; // references and parameters -> key
+    std::map<const Decl *, int> share;         // parameters: sharedness of the object referred / pointed to
+    std::map<const Decl *, std::string> order; // memory_order parameters -> constant order
+  } Fr;
   std::set<const Decl *> Mutated;              // locals assigned after their initialization
-  int RacyCalls = 0;                           // inlining a call made inside a racy scope
   int Unknown = 0;                             // counter for keys that match nothing
   std::map<const FunctionDecl *, std::unique_ptr<CFG>> Cfgs;
   std::set<const Stmt *> RacyDone;
   std::set<const Decl *> Escaped;              // locals other threads may reach
-  const CXXRecordDecl *Closure = nullptr;      // lambda whose body is being built
 
   int node(int op) {
     F.nodeOp.push_back(op);
@@ -250,7 +255,7 @@ private:
   void edge(int a, int b) { F.succ[a].push_back(b); }
 
   int add(Op o) {
-    o.in = InFunc;
+    o.in = Fr.in;
     F.ops.push_back(std::move(o));
     int n = node(F.ops.size() - 1);
     edge(cur, n);
@@ -258,34 +263,28 @@ private:
     return F.ops.size() - 1;
   }
 
-  // Graph of one function body: returns (entry node, exit node).
+  // Graph of the body of Fr's function: returns (entry node, exit node).
   std::pair<int, int> build(const FunctionDecl *FD, Stmt *Body) {
     if (RacyDone.insert(Body).second) {
       RacyFinder(SM, Racy).TraverseStmt(Body);
       EscapeFinder(Escaped).TraverseStmt(Body);
       MutationFinder(Ctx, Mutated).TraverseStmt(Body);
     }
-    const CXXRecordDecl *savedClosure = Closure;
     auto *MD = dyn_cast<CXXMethodDecl>(FD);
-    Closure = MD && MD->getParent()->isLambda() ? MD->getParent() : nullptr;
-    struct Restore { const CXXRecordDecl *&c, *v; ~Restore() { c = v; } } restore{Closure, savedClosure};
+    Fr.closure = MD && MD->getParent()->isLambda() ? MD->getParent() : nullptr;
+    Fr.elems.clear();
     CFG::BuildOptions BO;
     auto &G = Cfgs[FD];
     if (!G) G = CFG::buildCFG(FD, Body, &Ctx, BO);
     int in = node(-1);
     cur = in;
     if (!G) { // no CFG: straight-line code
-      std::set<const Stmt *> none, *saved = Elems;
-      Elems = &none;
       walk(Body, true);
-      Elems = saved;
       return {in, cur};
     }
-    std::set<const Stmt *> elems, *saved = Elems;
     for (const CFGBlock *B : *G)
       for (const CFGElement &E : *B)
-        if (auto S = E.getAs<CFGStmt>()) elems.insert(S->getStmt());
-    Elems = &elems;
+        if (auto S = E.getAs<CFGStmt>()) Fr.elems.insert(S->getStmt());
     // Reverse post-order: forward edges go to later blocks, then-branches first.
     std::vector<const CFGBlock *> order;
     std::set<const CFGBlock *> seen;
@@ -307,7 +306,6 @@ private:
     for (const CFGBlock *B : order)
       for (const CFGBlock::AdjacentBlock &S : B->succs())
         if (S.getReachableBlock() && bn.count(S.getReachableBlock())) edge(bn[B].second, bn[S.getReachableBlock()].first);
-    Elems = saved;
     int out = bn.count(&G->getExit()) ? bn[&G->getExit()].second : node(-1);
     return {in, out};
   }
@@ -315,7 +313,7 @@ private:
   // Post-order walk of a statement; sub-statements the CFG lists separately
   // are visited at their own place.
   void walk(Stmt *S, bool top) {
-    if (!S || (!top && Elems->count(S))) return;
+    if (!S || (!top && Fr.elems.count(S))) return;
     if (isa<LambdaExpr>(S)) return; // analysed separately
     for (Stmt *C : S->children()) walk(C, false);
     visit(S);
@@ -334,7 +332,7 @@ private:
     } else if (auto *D = dyn_cast<DeclStmt>(S)) {
       for (Decl *X : D->decls())
         if (auto *V = dyn_cast<VarDecl>(X); V && V->getInit() && V->getType()->isReferenceType())
-          Alias[V->getCanonicalDecl()] = key(V->getInit());
+          Fr.alias[V->getCanonicalDecl()] = key(V->getInit());
     }
   }
 
@@ -352,7 +350,7 @@ private:
     E = E->IgnoreParenImpCasts();
     if (auto *D = dyn_cast<DeclRefExpr>(E)) {
       auto *V = dyn_cast<VarDecl>(D->getDecl());
-      if (!V || Alias.count(V->getCanonicalDecl())) return false;
+      if (!V || Fr.alias.count(V->getCanonicalDecl())) return false;
       return V->hasGlobalStorage() || V->getType()->isReferenceType() || Mutated.count(V->getCanonicalDecl());
     }
     if (isa<CXXThisExpr>(E)) return false;
@@ -373,10 +371,10 @@ private:
     E = E->IgnoreParenImpCasts();
     if (auto *D = dyn_cast<DeclRefExpr>(E)) {
       const Decl *d = D->getDecl()->getCanonicalDecl();
-      auto it = Alias.find(d);
-      return it != Alias.end() ? it->second : "D" + ptr(d);
+      auto it = Fr.alias.find(d);
+      return it != Fr.alias.end() ? it->second : "D" + ptr(d);
     }
-    if (isa<CXXThisExpr>(E)) return "&" + ThisKey;
+    if (isa<CXXThisExpr>(E)) return "&" + Fr.self;
     if (auto *M = dyn_cast<MemberExpr>(E)) {
       std::string b = M->isArrow() ? derefKey(M->getBase()) : key(M->getBase());
       return b + "." + ptr(M->getMemberDecl()->getCanonicalDecl());
@@ -403,7 +401,7 @@ private:
   // runtime does (and as P1478 atomic memcpy would make them).
   bool inRacy(const Expr *E) {
     SourceLocation L = SM.getExpansionLoc(E->getExprLoc());
-    return RacyCalls || std::any_of(Racy.begin(), Racy.end(), [&](SourceRange R) {
+    return Fr.racy || std::any_of(Racy.begin(), Racy.end(), [&](SourceRange R) {
              return !SM.isBeforeInTranslationUnit(L, R.getBegin()) && SM.isBeforeInTranslationUnit(L, R.getEnd());
            });
   }
@@ -491,8 +489,8 @@ private:
   std::string constOrder(Expr *E) {
     static const char *names[] = {"relaxed", "consume", "acquire", "release", "acq_rel", "seq_cst"};
     if (auto *D = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts())) {
-      auto it = Order.find(D->getDecl()->getCanonicalDecl());
-      if (it != Order.end()) return it->second;
+      auto it = Fr.order.find(D->getDecl()->getCanonicalDecl());
+      if (it != Fr.order.end()) return it->second;
     }
     Expr::EvalResult R;
     if (!E->isValueDependent() && E->EvaluateAsRValue(R, Ctx) && R.Val.isInt()) {
@@ -635,37 +633,30 @@ private:
     if (!Body || !Def || SM.isInSystemHeader(SM.getExpansionLoc(Def->getLocation())) || Stack.size() >= 4 ||
         std::find(Stack.begin(), Stack.end(), Def) != Stack.end())
       return;
-    auto savedAlias = Alias;
-    auto savedShare = Share;
-    auto savedOrder = Order;
-    bool racy = inRacy(C);
-    std::string savedThis = ThisKey, savedIn = InFunc;
+    Frame callee = Fr;
+    callee.in = Def->getQualifiedNameAsString();
+    callee.racy = inRacy(C);
     if (isa<CXXMethodDecl>(Def) && !cast<CXXMethodDecl>(Def)->isStatic() && Obj) {
       Expr *O = Obj->IgnoreParenImpCasts();
-      ThisKey = isa<CXXThisExpr>(O) ? ThisKey : O->getType()->isPointerType() ? derefKey(O) : key(O);
+      callee.self = isa<CXXThisExpr>(O) ? Fr.self : O->getType()->isPointerType() ? derefKey(O) : key(O);
     }
     for (unsigned i = 0; i < Def->getNumParams() && i < args.size(); ++i) {
       const ParmVarDecl *P = Def->getParamDecl(i);
-      if (P->getType()->isReferenceType()) Share[P->getCanonicalDecl()] = sharedness(args[i]);
-      if (P->getType()->isPointerType()) Share[P->getCanonicalDecl()] = pointee(args[i]);
-      if (P->getType()->isPointerType() && varies(args[i])) Mutated.insert(P->getCanonicalDecl());
-      else if (P->getType()->isReferenceType() || P->getType()->isPointerType()) Alias[P->getCanonicalDecl()] = key(args[i]);
-      if (isMemoryOrder(P->getType())) Order[P->getCanonicalDecl()] = constOrder(args[i]);
+      const Decl *D = P->getCanonicalDecl();
+      bool isRef = P->getType()->isReferenceType(), isPtr = P->getType()->isPointerType();
+      if (isRef || isPtr) callee.share[D] = isPtr ? pointee(args[i]) : sharedness(args[i]);
+      if (isPtr && varies(args[i])) Mutated.insert(D);
+      else if (isRef || isPtr) callee.alias[D] = key(args[i]);
+      if (isMemoryOrder(P->getType())) callee.order[D] = constOrder(args[i]);
     }
-    InFunc = Def->getQualifiedNameAsString();
     Stack.push_back(Def);
-    RacyCalls += racy;
+    std::swap(Fr, callee);
     int from = cur;
     auto [in, out] = build(Def, Body);
     edge(from, in);
     cur = out;
-    RacyCalls -= racy;
+    std::swap(Fr, callee);
     Stack.pop_back();
-    Alias = std::move(savedAlias);
-    Share = std::move(savedShare);
-    Order = std::move(savedOrder);
-    ThisKey = savedThis;
-    InFunc = savedIn;
   }
 
   // Classifies an lvalue: 0 = not shared (local), 1 = this->member scalar,
@@ -677,16 +668,16 @@ private:
       auto *V = dyn_cast<VarDecl>(D->getDecl());
       if (!V) return 0;
       const Decl *C = V->getCanonicalDecl();
-      if (V->getType()->isReferenceType() && Share.count(C)) return Share[C];
+      if (V->getType()->isReferenceType() && Fr.share.count(C)) return Fr.share[C];
       if (V->hasGlobalStorage()) return !V->getType().isConstQualified() && !V->getTLSKind() ? 2 : 0;
-      if (Closure && D->refersToEnclosingVariableOrCapture())
-        for (const LambdaCapture &LC : Closure->captures())
+      if (Fr.closure && D->refersToEnclosingVariableOrCapture())
+        for (const LambdaCapture &LC : Fr.closure->captures())
           if (LC.capturesVariable() && LC.getCapturedVar()->getCanonicalDecl() == C) return LC.getCaptureKind() == LCK_ByRef ? 2 : 0;
       return Escaped.count(C) || D->refersToEnclosingVariableOrCapture() ? 2 : 0;
     }
     if (auto *M = dyn_cast<MemberExpr>(E)) {
       Expr *B = M->getBase()->IgnoreParenImpCasts();
-      if (isa<CXXThisExpr>(B)) return ThisKey == "this" ? 1 : 2;
+      if (isa<CXXThisExpr>(B)) return Fr.self == "this" ? 1 : 2;
       if (M->isArrow()) return pointee(B);
       return sharedness(B);
     }
@@ -704,8 +695,8 @@ private:
     P = P->IgnoreParenImpCasts();
     if (auto *U = dyn_cast<UnaryOperator>(P); U && U->getOpcode() == UO_AddrOf) return sharedness(U->getSubExpr());
     if (auto *D = dyn_cast<DeclRefExpr>(P)) {
-      auto it = Share.find(D->getDecl()->getCanonicalDecl());
-      if (it != Share.end() && D->getType()->isPointerType()) return it->second;
+      auto it = Fr.share.find(D->getDecl()->getCanonicalDecl());
+      if (it != Fr.share.end() && D->getType()->isPointerType()) return it->second;
     }
     return 2;
   }
