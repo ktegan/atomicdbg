@@ -2683,16 +2683,21 @@ int mutexLock(const void *m, const char *src, bool recursive = false, bool tryOn
   return 0;
 }
 
+// obj was unlocked, posted or initialized: the threads waiting for it try again.
+void wakeWaiters(const void *obj) {
+  for (int i = 0; i < nthreads; ++i)
+    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == obj) wake(T[i]);
+  progress();
+}
+
 void mutexUnlock(const void *m, const char *src) {
   MutexState &M = Mx[m];
   if (M.owner == self->id && --M.count > 0) return;
   M.relEv = logEv(EvUnlock, Release, nullptr, (uintptr_t)m, sizeof(pthread_mutex_t), 0, src);
   M.rel = self->vc;
-  self->vc.c[self->id]++;
   M.owner = -1;
-  for (int i = 0; i < nthreads; ++i)
-    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == m) wake(T[i]);
-  progress();
+  self->vc.c[self->id]++;
+  wakeWaiters(m);
 }
 
 struct Test { const char *name; void (*fn)(); };
@@ -4157,9 +4162,7 @@ int pthread_rwlock_unlock(pthread_rwlock_t *l) {
     R.rrel.join(self->vc);
   }
   self->vc.c[self->id]++;
-  for (int i = 0; i < nthreads; ++i)
-    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == l) wake(T[i]);
-  progress();
+  wakeWaiters(l);
   return 0;
 }
 
@@ -4200,9 +4203,7 @@ static void onceEnd(const void *o, bool done, const char *src) {
     Ob.rel = self->vc;
     self->vc.c[self->id]++;
   }
-  for (int i = 0; i < nthreads; ++i)
-    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == o) wake(T[i]);
-  progress();
+  wakeWaiters(o);
 }
 
 int pthread_once(pthread_once_t *o, void (*fn)()) {
@@ -4272,9 +4273,7 @@ int sem_post(sem_t *s) {
   X.relEv = logEv(EvUnlock, Release, nullptr, (uintptr_t)s, sizeof *s, X.value, self->lastSrc);
   X.rel.join(self->vc);
   self->vc.c[self->id]++;
-  for (int i = 0; i < nthreads; ++i)
-    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == s) wake(T[i]);
-  progress();
+  wakeWaiters(s);
   return 0;
 }
 
