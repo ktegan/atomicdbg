@@ -231,6 +231,12 @@ def analysis_unmodelled_code():
     return True, out
 
 
+def analysis_library_effects():
+    # an exception's destructor in libstdc++, thrd_join and free write nothing that another thread reads
+    out = [analysis(t) for t in ("library_exception", "c11_join_result", "free_after_read")]
+    return all("PASS  " in r and "1 reads need no later writes' values, 0 may, 0 not covered" in r for r in out), "".join(out)
+
+
 def analysis_caught_pointer():
     # a handler for a pointer type gets the thrown pointer, through which it writes gy
     f = ROOT / "tests" / "tools" / "analysis" / "caught_pointer.cpp"
@@ -446,6 +452,7 @@ CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_s
          explain_claim_limits, graphs_consistent_cxx, graphs_consistent_locks, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
-         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, rounds_only_if_useful, kernel_threads_same_search, heap_identity, stuck_child_killed,
+         analysis_containers_and_exit, analysis_library_and_integer_pointers, analysis_library_effects, cutoff_warning,
+         stats_counts, rounds_only_if_useful, kernel_threads_same_search, heap_identity, stuck_child_killed,
          jobs_same_result, checkpoint_resume, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, explain_names_limits]

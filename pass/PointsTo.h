@@ -1,0 +1,119 @@
+// Which memory pointers may point to, for the promise analysis.
+//
+// Inclusion-based (Andersen), context-insensitive and field-sensitive by byte
+// offset. The abstract objects are globals, stack slots, allocation sites and
+// functions. The analysis cannot follow calls to external functions it does
+// not know (External.h), integers turned into pointers, or inline assembly.
+// These yield an unknown object that may be any object.
+#pragma once
+
+#include "External.h"
+#include "llvm/IR/Instructions.h"
+#include <functional>
+#include <map>
+#include <set>
+#include <unordered_map>
+
+namespace adbg {
+
+constexpr int64_t AnyOffset = INT64_MIN; // an unknown offset into the object
+
+struct Cell {
+  int obj;
+  int64_t off;
+  bool operator<(const Cell &o) const { return obj != o.obj ? obj < o.obj : off < o.off; }
+};
+using Pts = std::set<Cell>;
+
+struct Object {
+  enum Kind { Global, Stack, Heap, Func, Unknown } kind;
+  const llvm::Value *v;                                  // global, alloca, allocating call or function
+  std::string why;                                   // Unknown: what the analysis could not follow
+  std::map<int64_t, std::pair<uint64_t, Pts>> mem;   // contents: offset -> (bytes, pointers)
+  std::string escaped;                               // reason, if code the analysis cannot see may reach it
+  bool shared = true;                                // false for stack slots whose address is never captured
+};
+
+using Functions = std::set<const llvm::Function *>;
+
+class PointsTo {
+public:
+  using Where = std::function<std::string(const llvm::Instruction *)>;
+  // mutant: a planted bug, see PromiseAnalysis.cpp.
+  PointsTo(llvm::Module &M, Where where, int mutant);
+  void solve();
+
+  std::string giveUp; // set if the module as a whole is beyond the analysis
+
+  const Pts &pts(const llvm::Value *V);
+  const Object &object(int o) const { return Objs[o]; }
+  std::string name(int o);
+  // The unknown object with this reason.
+  int unknown(const std::string &why);
+  int exceptions() const { return excObj; }
+  // The function that is object o, or null.
+  const llvm::Function *function(int o) const {
+    return Objs[o].kind == Object::Func ? llvm::cast<llvm::Function>(Objs[o].v) : nullptr;
+  }
+  // Why code the analysis cannot see may call F; empty if it cannot.
+  std::string calledBack(const llvm::Function &F) const;
+
+  // What the call CB of the external function F does.
+  const External &external(const llvm::CallBase &CB, const llvm::Function &F) {
+    auto [it, fresh] = Calls.try_emplace({&CB, &F});
+    if (fresh) it->second = Ext.classify(CB, F);
+    return it->second;
+  }
+  // Functions CB may call, and an unknown object it may call.
+  std::vector<const llvm::Function *> targets(const llvm::CallBase &CB, int *unknownTarget = nullptr);
+  // Threads spawn call CB may start, binding their argument: per thread,
+  // the entries it runs one after another. Sets hidden if there may be others.
+  std::vector<Functions> spawned(const llvm::CallBase &CB, bool *hidden = nullptr);
+  // Functions registered by CB, an external call of kind k, to run when the
+  // calling thread ends: destructors of thread_locals and of thread-specific
+  // values. Their argument is CB's second.
+  Pts atExit(const llvm::CallBase &CB, External::Kind k);
+  // Functions that CB, an external call of kind k, runs or registers.
+  Pts runs(const llvm::CallBase &CB, External::Kind k);
+
+private:
+  llvm::Module &M;
+  const llvm::DataLayout &DL;
+  Where where;
+  int mutant;
+  Externals Ext;
+  std::map<std::pair<const llvm::CallBase *, const llvm::Function *>, External> Calls;
+
+  std::vector<Object> Objs;
+  llvm::DenseMap<const llvm::Value *, int> ObjOf;
+  std::map<std::string, int> UnknownOf;
+  std::unordered_map<const llvm::Value *, Pts> P; // node-based: pts() references stay valid
+  std::unordered_map<const llvm::Constant *, Pts> ConstP;
+  llvm::DenseMap<const llvm::Function *, Pts> Ret;
+  bool changed = false;
+  bool settled = false;  // the rest has converged: integers still without pointees become unknown
+  int excObj;            // all exception objects
+  int catObj;            // libstdc++'s error categories: no contents, so no call targets
+  Pts ThreadRets;        // what pthread entries return or pass to pthread_exit
+  Pts ThrowDtors;        // destructors of exceptions
+  Pts KeyDtors, KeyVals; // of all thread-specific keys: destructors, values
+
+  int newObj(Object::Kind k, const llvm::Value *v);
+  int obj(Object::Kind k, const llvm::Value *v);
+  Pts unknownPts(const std::string &why) { return {{unknown(why), 0}}; }
+  void add(const llvm::Value *V, const Pts &p);
+  Pts constPts(const llvm::Constant *C);
+  Pts load(Cell c, uint64_t bytes);
+  void store(Cell c, uint64_t bytes, const Pts &p);
+  void escape(const Pts &p, const std::string &why);
+  void spreadEscapes();
+  void copy(const llvm::Value *Dst, const llvm::Value *Src, uint64_t n);
+  void bind(Cell c, const Pts &arg);
+  void unknownCall(const llvm::CallBase &CB, const std::string &what);
+  void externalCall(const llvm::CallBase &CB, const llvm::Function &F);
+  void call(const llvm::CallBase &CB);
+  void step(const llvm::Instruction &I);
+  void initGlobal(int o, const llvm::Constant *C, int64_t off);
+};
+
+} // namespace adbg

@@ -10,6 +10,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <threads.h>
 #include <vector>
 
 using namespace std;
@@ -150,6 +151,34 @@ ADBG_TEST(exception_dtor) {
   w.join();
 }
 
+// The catch runs std::runtime_error's destructor, which is in libstdc++ and
+// touches only the exception. thrd_join writes only its result. free writes
+// nothing that a test may read.
+ADBG_TEST(library_exception) {
+  gx.store(0, RLX);
+  thread w([] { gx.store(1, RLX); });
+  int a = gx.load(RLX);
+  try { throw runtime_error("r"); } catch (runtime_error &) {}
+  ADBG_OBSERVE("a", a);
+  w.join();
+}
+ADBG_TEST(c11_join_result) {
+  gx.store(0, RLX);
+  thrd_t t;
+  int res = -1;
+  thrd_create(&t, [](void *) { return gx.load(RLX); }, nullptr);
+  gx.store(1, RLX);
+  thrd_join(t, &res);
+  ADBG_OBSERVE("res", res);
+}
+ADBG_TEST(free_after_read) {
+  gx.store(0, RLX);
+  void *p = malloc(4);
+  thread r([&] { int a = gx.load(RLX); free(p); ADBG_OBSERVE("a", a); });
+  gx.store(1, RLX);
+  r.join();
+}
+
 // Releasing the last std::exception_ptr to an exception runs its destructor,
 // which writes gy = 2 after the read. Only the exception, a copy, writes.
 // (The release also writes the exception's reference count, which already
@@ -191,7 +220,7 @@ ADBG_TEST(exception_ptr_caught) {
 
 // std::call_once's body, run by libstdc++ through pthread_once, writes
 // gy = a + 1.
-static once_flag onceFlag;
+static std::once_flag onceFlag;
 ADBG_TEST(call_once_body) {
   gx.store(0, RLX);
   gy.store(0, RLX);

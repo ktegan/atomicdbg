@@ -12,10 +12,10 @@ find_package(LLVM 21.1 REQUIRED CONFIG HINTS /usr/lib/llvm-21/lib/cmake/llvm)
 message(STATUS "LLVM ${LLVM_PACKAGE_VERSION} at ${LLVM_DIR}")
 
 # Instrumentation pass, loaded into clang with -fpass-plugin.
-add_library(AtomicDbgPass MODULE pass/AtomicDbgPass.cpp pass/PromiseAnalysis.cpp)
-target_include_directories(AtomicDbgPass PRIVATE ${LLVM_INCLUDE_DIRS})
+add_library(AtomicDbgPass MODULE pass/AtomicDbgPass.cpp pass/External.cpp pass/PointsTo.cpp pass/PromiseAnalysis.cpp)
+target_include_directories(AtomicDbgPass SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(AtomicDbgPass PRIVATE ${LLVM_DEFINITIONS})
-target_compile_options(AtomicDbgPass PRIVATE -fno-rtti)
+target_compile_options(AtomicDbgPass PRIVATE -fno-rtti -Wall -Wextra -Wno-unused-parameter)
 
 # Runtime linked into instrumented test binaries.
 add_library(adbg_rt STATIC runtime/runtime.cpp runtime/report.cpp)
@@ -24,7 +24,7 @@ target_compile_options(adbg_rt PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 # Static reorder analyzer (clang tool).
 add_executable(adbg-reorder reorder/reorder.cpp)
-target_include_directories(adbg-reorder PRIVATE ${LLVM_INCLUDE_DIRS})
+target_include_directories(adbg-reorder SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(adbg-reorder PRIVATE ${LLVM_DEFINITIONS})
-target_compile_options(adbg-reorder PRIVATE -fno-rtti)
+target_compile_options(adbg-reorder PRIVATE -fno-rtti -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(adbg-reorder PRIVATE ${LLVM_LIBRARY_DIR}/libclang-cpp.so.21.1 LLVM)
