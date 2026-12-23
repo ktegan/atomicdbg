@@ -7,6 +7,14 @@ reports. `README.md` has the commands. The herd7 comparisons, `hw_run.py` and
 tables were the same. All 27 axiom tests passed. No hardware state was outside
 atomicdbg's (below).
 
+The herd7 comparisons except riscv were run again at commit 63767f7
+(2026-12-22), with the same results. atomicdbg alone was then run again at
+8c8bc70, which has `--jobs`, `--checkpoint` and the full futex model. For
+`c++`, `rc11` and x86 it ran both corpora. For aarch64 it ran the RMW corpus,
+because without RMWs the aarch64 model is the same as x86. Every test had the
+same verdict, states and execution count. This run did not check the
+executions with `axioms.py`.
+
 ## atomicdbg against herd7
 
 The main corpus is diyone7's classic shapes with every combination of
@@ -63,7 +71,8 @@ rule.
   finds and RC11 forbids.
 - `validate/models` has a test for each kind of difference.
   `cat/CHANGES.md` explains them.
-- The atomicdbg results for the two corpora are from commit 63767f7.
+- The atomicdbg results for the two corpora are from commit 63767f7. They are
+  the same at 8c8bc70.
 - On the dependency tests, `--model c++` also has the same states as
   `cpp20-promising-ctrl.cat` in all 119.
 
