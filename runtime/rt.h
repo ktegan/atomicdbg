@@ -48,6 +48,7 @@ struct Event {
   uint8_t stale;      // a load returned a value that was not the newest in modification order
   uint8_t racy;       // access inside an adbg::RacyScope
   uint8_t pair;       // --model mca: an RMW the hardware runs as a load/store-exclusive pair
+  uint8_t shared;     // a rwlock locked or unlocked by a reader
   int32_t loc;        // index into Shared::locs, -1 if none
   uint64_t addr, size;
   uint64_t value;     // value read or written
@@ -229,6 +230,7 @@ struct Options {
   int jobs = 1;       // --jobs: worker processes for the search
   std::string checkpoint; // --checkpoint: save the search here
   int checkpointSec = 600;
+  std::string fixedArgs; // the arguments that must be the same to resume from a checkpoint
   std::vector<std::string> ignore; // --ignore specs
 };
 

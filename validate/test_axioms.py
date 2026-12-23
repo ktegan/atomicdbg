@@ -16,7 +16,7 @@ def graph(threads, rf=None, mo=None):
 
     def add(tid, kind, order="relaxed", loc=-1, value=0, old=0, other=-1):
         ev.append(dict(id=len(ev), tid=tid, kind=kind, order=order, loc=loc, addr=ADDR.get(loc, 0), size=4 if loc >= 0 else 0,
-                       value=value, old=old, rf=-2, stale=False, racy=False, sync=-1, mo_next=-1, other=other, label=kind))
+                       value=value, old=old, rf=-2, stale=False, racy=False, shared=False, sync=-1, mo_next=-1, other=other, label=kind))
         return len(ev) - 1
     add(0, "start")
     for t in range(1, len(threads) + 1): add(0, "spawn", "release", other=t)
@@ -123,6 +123,16 @@ def test():
     g = graph(rs, rf={(1, 0): None, (2, 0): (1, 1), (2, 2): None})
     next(e for e in g["events"] if e["kind"] == "rmw")["pair"] = True
     cases.append(("RMW pair then store mca", g, [], "mca"))
+    # Threads 1 and 2 hold a rwlock around a plain read and write; thread 1's section comes first.
+    def rwlock(first, shared):
+        hold = lambda x: [("lock", "acquire", 1, 0), x, ("unlock", "release", 1, 0)]
+        g = graph([hold(first), hold(("write", "relaxed", 0, 1))])
+        for e in g["events"]:
+            if e["kind"] in ("lock", "unlock"): e["shared"] = e["tid"] in shared
+        return g
+    read = ("read", "relaxed", 0, 0)
+    cases.append(("rwlock: reader then writer", rwlock(read, {1}), []))
+    cases.append(("rwlock: two readers do not exclude", rwlock(read, {1, 2}), ["race"]))
     # Reads that take their value from something other than a write to their location.
     cases.append(("reads from another location", graph([[W("relaxed", 0, 1)], [R("relaxed", 1, 1)]], rf={(2, 0): (1, 0)}), ["rf"]))
     cases.append(("reads from a load", graph([[R("relaxed", 0, 0)], [R("relaxed", 0, 0)]], rf={(2, 0): (1, 0)}), ["rf"]))

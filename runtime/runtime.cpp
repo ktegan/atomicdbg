@@ -48,6 +48,7 @@
 #include <random>
 #include <sched.h>
 #include <semaphore.h>
+#include <set>
 #include <signal.h>
 #include <string>
 #include <sys/auxv.h>
@@ -56,6 +57,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <threads.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -293,14 +295,14 @@ struct Promise {
   bool spread = false;    // a write, unlock or notify that may depend on rd[0] was made
   // Open promises on L whose write comes before this one's in mo, or (not
   // strict) may also be the same write.
-  std::vector<std::pair<int, bool>> before; // (id, strict)
+  std::vector<std::pair<int, bool>> before = {}; // (id, strict)
   bool lowEq = false, highEq = false; // while a write is kept: it may be low or high itself
   bool tried = false;     // considered for the write being kept
   uint32_t cannot = 0;    // threads whose certification failed (see certified)
   uint64_t base = 0;      // if a thread not yet spawned may keep it: hash of what ran before its first read
   // Thread k may keep it only after making the early stores of one of the sets.
   struct Need { int k; std::vector<std::vector<EarlyStore>> sets; };
-  std::vector<Need> needs;
+  std::vector<Need> needs = {};
 };
 std::vector<Promise> Promises; // open ones
 int nextPromise;
@@ -1355,6 +1357,7 @@ int logEv(EvKind k, int order, Loc *L, uintptr_t addr, uint64_t size, uint64_t v
       if (!c) { c = src; break; }
     }
   e.addr = addr;
+  e.shared = false;
   e.size = size;
   e.value = val;
   e.rf = -2;
@@ -2722,6 +2725,16 @@ void strRepeat() {
 
 bool active() { return g_active && self; }
 
+// For instrumented code. A thread that pthread_create here did not start would
+// run unchecked, so it is an error.
+bool checked() {
+  if (!g_active || self) return g_active;
+  S->status = StError;
+  snprintf(S->msg, sizeof S->msg, "instrumented code runs in a thread that adbg did not start");
+  signalDone();
+  _exit(1);
+}
+
 // ---------------------------------------------------------------- non-temporal stores
 
 void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src);
@@ -3000,8 +3013,12 @@ void usage() {
 bool parseArgs(int argc, char **argv) {
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
+    static const std::set<std::string> free = {"--jobs", "--checkpoint-every", "--max-execs", "--timeout", "--quiet", "--stats"};
+    bool fixed = !free.count(a);
+    if (fixed) O.fixedArgs += a + '\n';
     auto next = [&]() -> const char * {
       if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(2); }
+      if (fixed) O.fixedArgs += argv[i + 1] + std::string("\n");
       return argv[++i];
     };
     if (a == "--test") O.test = next();
@@ -3539,6 +3556,7 @@ struct Checkpoint {
   char magic[8];
   char test[256];
   uint64_t layout[5];   // addresses that executions depend on; must match to resume
+  uint64_t args;        // hash of Options::fixedArgs; must match too
   int bound, done;      // explore: the bound being searched, the largest searched completely
   bool hit;
   Search r;
@@ -3547,7 +3565,7 @@ struct Checkpoint {
   uint64_t certRuns, certifications;
   uint32_t nitems, poolUsed;
 };
-constexpr char kMagic[8] = "adbgck3";
+constexpr char kMagic[8] = "adbgck4";
 int ckDone = -2;
 bool ckHit = true;
 bool resuming;
@@ -3599,6 +3617,7 @@ void saveCheckpoint(const Test &t, const Search &r, double deadline) {
   memcpy(h.magic, kMagic, sizeof kMagic);
   snprintf(h.test, sizeof h.test, "%s", t.name);
   memcpy(h.layout, layout, sizeof layout);
+  h.args = std::hash<std::string>()(O.fixedArgs);
   h.bound = O.bound, h.done = ckDone, h.hit = ckHit, h.r = r;
   h.vGen = vGen, h.sGen = sGen;
   h.left = deadline ? deadline - now() : 0;
@@ -3625,6 +3644,7 @@ bool loadCheckpoint(const Test &t, Search &r, double &deadline) {
   };
   if (!readAll(fd, &h, sizeof h) || memcmp(h.magic, kMagic, sizeof kMagic)) bad("not a checkpoint of this version");
   if (strcmp(h.test, t.name)) bad("it is for another test");
+  if (h.args != std::hash<std::string>()(O.fixedArgs)) bad("the options differ");
   if (memcmp(h.layout, layout, sizeof layout))
     bad("the memory layout differs (another build, command line or environment; runs with a checkpoint need "
         "address randomization off, which adbg sets)");
@@ -3765,7 +3785,7 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
     else if (S->status != StOk && S->status != StRedundant) { r.failed = true; return; }
     if (S->random) {
       if (O.cxx) mergeFutures();
-      if (r.execs >= O.randomRuns || r.execs + r.redundant >= O.maxExecs) return;
+      if (r.execs >= O.randomRuns || r.execs + r.redundant >= O.maxExecs || (deadline && now() > deadline)) return;
       S->prefixLen = 0;
       continue;
     }
@@ -3790,7 +3810,7 @@ bool explore(const Test &t, int outFd) {
   memset(discarded, 0, sizeof discarded);
   // With --time, search with bound 0, 1, 2, ... until the budget is spent.
   double deadline = O.timeSec > 0 ? now() + O.timeSec : 0;
-  if (deadline) O.bound = 0;
+  if (deadline && !O.randomRuns) O.bound = 0;
   Search r;
   int done = -2;     // largest bound searched completely
   bool hit = true;   // that search was cut off by its bound
@@ -3921,7 +3941,7 @@ void __adbg_analysis(const char *const *tab, int n) {
 }
 
 void __adbg_assert_fail(const char *msg, const char *src) {
-  if (!active()) { fprintf(stderr, "assertion failed: %s at %s\n", msg, src); abort(); }
+  if (!checked()) { fprintf(stderr, "assertion failed: %s at %s\n", msg, src); abort(); }
   S->failEvent = logEv(EvAssert, Relaxed, nullptr, 0, 0, 0, src);
   finish(StAssert, src, "assertion failed: %s", msg);
 }
@@ -3934,7 +3954,7 @@ void __adbg_reachable(const char *name, int hit, const char *src) {
 }
 
 void __adbg_observe(const char *name, long long value) {
-  if (!active() || S->certifying) return;
+  if (!checked() || S->certifying) return;
   Outcome &o = S->obs;
   uint32_t k = std::find_if(o.names, o.names + o.n, [&](const char *s) { return !strcmp(s, name); }) - o.names;
   if (k == kMaxObs) return;
@@ -4003,7 +4023,7 @@ extern "C" {
 void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
   int bits = order >> kReadBitsShift;
   order &= 0xff;
-  if (!active()) { memcpy(out, p, n); return; }
+  if (!checked()) { memcpy(out, p, n); return; }
   ntBefore((uintptr_t)p, n);
   sched(false);
   analysedRead(bits, src);
@@ -4021,7 +4041,7 @@ void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
 }
 
 void __adbg_store(void *p, uint64_t n, int order, void *in, const char *src) {
-  if (!active()) { memcpy(p, in, n); return; }
+  if (!checked()) { memcpy(p, in, n); return; }
   if (order != SeqCst) ntBefore((uintptr_t)p, n); // x86: seq_cst stores are XCHG
   sched(order == SeqCst);
   hbPre(src);
@@ -4065,7 +4085,7 @@ void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, con
   int bits = order >> kReadBitsShift;
   order &= 0xff;
   if (n > 8 && op != RmwXchg) finish(StError, src, "unsupported %lu-byte atomic read-modify-write", (unsigned long)n);
-  if (!active()) {
+  if (!checked()) {
     if (n > 8) { memcpy(out, p, n); memcpy(p, in, n); return; }
     uint64_t v = 0, old = 0;
     memcpy(&v, in, n);
@@ -4096,7 +4116,7 @@ void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, con
 int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, void *desp, void *out, const char *src) {
   int bits = succ >> kReadBitsShift;
   succ &= 0xff;
-  if (!active()) {
+  if (!checked()) {
     bool ok = !memcmp(p, expp, n);
     memmove(out, p, n);
     if (ok) memcpy(p, desp, n);
@@ -4128,7 +4148,7 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
 void __adbg_name(void *p, uint64_t n, const char *name) { nameObject((uintptr_t)p, n, name); }
 
 void __adbg_fence(int order, const char *src) {
-  if (!active()) { __atomic_thread_fence(__ATOMIC_SEQ_CST); return; }
+  if (!checked()) { __atomic_thread_fence(__ATOMIC_SEQ_CST); return; }
   if (order != SeqCst) ntBefore(0, 0);
   sched(order == SeqCst);
   hbPre(src);
@@ -4149,14 +4169,14 @@ void __adbg_fence(int order, const char *src) {
 }
 
 void __adbg_read(void *p, uint64_t n, void *out, const char *src) {
-  if (!active()) { memcpy(out, p, n); return; }
+  if (!checked()) { memcpy(out, p, n); return; }
   ntBefore((uintptr_t)p, n);
   if (self->racy) racyRead((uintptr_t)p, n, (uint8_t *)out, src);
   else plainRead((uintptr_t)p, n, out, src);
 }
 
 void __adbg_write(void *p, uint64_t n, void *in, const char *src) {
-  if (!active()) { memcpy(p, in, n); return; }
+  if (!checked()) { memcpy(p, in, n); return; }
   ntBefore((uintptr_t)p, n);
   if (self->racy) racyWrite((uintptr_t)p, n, (const uint8_t *)in, src);
   else plainWrite((uintptr_t)p, n, in, src);
@@ -4164,18 +4184,18 @@ void __adbg_write(void *p, uint64_t n, void *in, const char *src) {
 
 // A non-temporal store (MOVNT*): see ntPerform.
 void __adbg_write_nt(void *p, uint64_t n, void *in, const char *src) {
-  if (!active() || O.ntPlain) return __adbg_write(p, n, in, src);
+  if (!checked() || O.ntPlain) return __adbg_write(p, n, in, src);
   self->nt.push_back({(uintptr_t)p, std::vector<uint8_t>((uint8_t *)in, (uint8_t *)in + n), src, self->racy > 0});
 }
 
 // SFENCE: the thread's non-temporal stores land.
 void __adbg_sfence(const char *) {
-  if (!active()) { __builtin_ia32_sfence(); return; }
+  if (!checked()) { __builtin_ia32_sfence(); return; }
   ntDrain();
 }
 
 void __adbg_memcpy(void *dst, void *srcp, uint64_t n, int shared, const char *src) {
-  if (!active() || n == 0) { memmove(dst, srcp, n); return; }
+  if (!checked() || n == 0) { memmove(dst, srcp, n); return; }
   ntBefore((uintptr_t)srcp, n, (uintptr_t)dst, n);
   std::vector<uint8_t> buf(n);
   if (!(shared & SharedSrc)) memcpy(buf.data(), srcp, n);
@@ -4187,7 +4207,7 @@ void __adbg_memcpy(void *dst, void *srcp, uint64_t n, int shared, const char *sr
 }
 
 void __adbg_memset(void *dst, int v, uint64_t n, const char *src) {
-  if (!active() || n == 0) { memset(dst, v, n); return; }
+  if (!checked() || n == 0) { memset(dst, v, n); return; }
   ntBefore((uintptr_t)dst, n);
   std::vector<uint8_t> buf(n, (uint8_t)v);
   if (self->racy) racyWrite((uintptr_t)dst, n, buf.data(), src, true);
@@ -4196,7 +4216,7 @@ void __adbg_memset(void *dst, int v, uint64_t n, const char *src) {
 
 // A plain read or write of a range, without the data (e.g. by strlen).
 void __adbg_access(void *p, uint64_t n, int write, const char *src) {
-  if (!active() || !n || self->racy) return;
+  if (!checked() || !n || self->racy) return;
   ntBefore((uintptr_t)p, n);
   hbPre(src);
   access((uintptr_t)p, n, write, false, src);
@@ -4204,7 +4224,7 @@ void __adbg_access(void *p, uint64_t n, int write, const char *src) {
 }
 
 void __adbg_alloc(void *p, uint64_t n) {
-  if (!active() || !p) return;
+  if (!checked() || !p) return;
   Blocks.erase(Blocks.lower_bound((uintptr_t)p), Blocks.lower_bound((uintptr_t)p + n));
   Blocks[(uintptr_t)p] = {(uintptr_t)p + n, self->id, self->nallocs++};
   // New memory, though it may have been freed where nothing is instrumented
@@ -4213,7 +4233,7 @@ void __adbg_alloc(void *p, uint64_t n) {
 }
 
 void __adbg_free(void *p) {
-  if (!active() || !p) return;
+  if (!checked() || !p) return;
   // The bytes allocated; malloc's usable size for blocks from elsewhere.
   auto it = Blocks.find((uintptr_t)p);
   size_t n = it != Blocks.end() ? it->second.end - it->first : malloc_usable_size(p);
@@ -4360,6 +4380,7 @@ static int rwLock(pthread_rwlock_t *l, bool write, bool tryOnly, const timespec 
   self->vc.join(R.wrel);
   int ev = logEv(EvLock, Acquire, nullptr, (uintptr_t)l, sizeof *l, write, self->lastSrc);
   S->events[ev].sync = R.relEv;
+  S->events[ev].shared = !write;
   return 0;
 }
 
@@ -4401,6 +4422,7 @@ int pthread_rwlock_unlock(pthread_rwlock_t *l) {
     R.wrel = self->vc;
     R.relEv = ev;
   } else if (R.readers) {
+    S->events[ev].shared = true;
     --R.readers;
     R.rrel.join(self->vc);
   }
@@ -4638,6 +4660,44 @@ int pthread_cond_broadcast(pthread_cond_t *c) {
   condNotify(c, true);
   return 0;
 }
+
+// C11 threads. glibc's types are the pthread ones, and its functions call
+// pthread's without passing through the ones above.
+static int c11(int r) { return r == 0 ? thrd_success : r == EBUSY ? thrd_busy : r == ETIMEDOUT ? thrd_timedout : thrd_error; }
+static pthread_mutex_t *mtx(mtx_t *m) { return (pthread_mutex_t *)m; }
+static pthread_cond_t *cnd(cnd_t *c) { return (pthread_cond_t *)c; }
+// As in glibc, the int result is returned in the register of a pointer result.
+int thrd_create(thrd_t *t, thrd_start_t fn, void *arg) { return c11(pthread_create(t, nullptr, (void *(*)(void *))(void *)fn, arg)); }
+int thrd_join(thrd_t t, int *res) {
+  void *r;
+  int e = pthread_join(t, &r);
+  if (res && !e) *res = (int)(intptr_t)r;
+  return c11(e);
+}
+void thrd_exit(int res) { pthread_exit((void *)(intptr_t)res); }
+int mtx_lock(mtx_t *m) { return c11(pthread_mutex_lock(mtx(m))); }
+int mtx_trylock(mtx_t *m) { return c11(pthread_mutex_trylock(mtx(m))); }
+int mtx_timedlock(mtx_t *m, const struct timespec *abs) { return c11(pthread_mutex_timedlock(mtx(m), abs)); }
+int mtx_unlock(mtx_t *m) { return c11(pthread_mutex_unlock(mtx(m))); }
+int cnd_wait(cnd_t *c, mtx_t *m) { return c11(pthread_cond_wait(cnd(c), mtx(m))); }
+int cnd_timedwait(cnd_t *c, mtx_t *m, const struct timespec *abs) { return c11(pthread_cond_timedwait(cnd(c), mtx(m), abs)); }
+int cnd_signal(cnd_t *c) { return c11(pthread_cond_signal(cnd(c))); }
+int cnd_broadcast(cnd_t *c) { return c11(pthread_cond_broadcast(cnd(c))); }
+void call_once(once_flag *o, void (*fn)()) { pthread_once((pthread_once_t *)o, fn); }
+int tss_create(tss_t *key, tss_dtor_t dtor) { return c11(pthread_key_create(key, dtor)); }
+void tss_delete(tss_t key) { pthread_key_delete(key); }
+
+#define UNSUPPORTED(name, params, ...) \
+  int name params { \
+    if (active()) finish(StError, self->lastSrc, #name " is not supported"); \
+    return REAL(name)(__VA_ARGS__); \
+  }
+UNSUPPORTED(pthread_barrier_wait, (pthread_barrier_t *b), b)
+UNSUPPORTED(pthread_cancel, (pthread_t t), t)
+UNSUPPORTED(pthread_tryjoin_np, (pthread_t t, void **r), t, r)
+UNSUPPORTED(pthread_timedjoin_np, (pthread_t t, void **r, const struct timespec *abs), t, r, abs)
+UNSUPPORTED(pthread_clockjoin_np, (pthread_t t, void **r, clockid_t c, const struct timespec *abs), t, r, c, abs)
+#undef UNSUPPORTED
 
 // Futexes, used by std::atomic::wait/notify and through them by std::latch,
 // std::barrier and std::counting_semaphore. Results and errors are those of

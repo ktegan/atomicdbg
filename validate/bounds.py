@@ -109,6 +109,7 @@ def main():
             continue
         m = re.search(r"^Expect=(.*)$", text, re.M)
         t["expect"] = dict(x.split("=") for x in m[1].split()) if m else {}
+        if unknown := set(t["expect"]) - set(CATS) - {"imm", "c++"}: sys.exit(f"{f}: Expect= names unknown models {sorted(unknown)}")
         tests[tag] = t
 
     bad, n, report = [], collections.Counter(), {}

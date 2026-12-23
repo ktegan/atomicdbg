@@ -50,7 +50,10 @@ Fields of each entry in `events[]`:
   for `aarch64`, `arm64` and `mca`, and compare-exchange for `riscv`. The
   RMW's read and write are then separate points in the single order of
   operations.
-- `sync`: the release event this event synchronizes with, or -1
+- `sync`: the release event this event synchronizes with, or -1. A lock names
+  only the last unlock. It also synchronizes with the earlier ones, except a
+  reader's lock with readers' unlocks.
+- `shared`: true if a reader locks or unlocks a rwlock
 - `mo_next`: the next write to the same location in modification order, or -1
 - `other`: the other thread for spawn and join events
 - `label`: one-line text

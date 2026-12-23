@@ -8,9 +8,9 @@ release sequence is the C++20 one (P0982). --model rc11 adds RC11's ban on po|rf
 cycles. --model mca adds the single global order of multi-copy-atomic hardware
 described in README.md.
 
-Synchronization of library primitives (mutexes, condition variables, futex
-wait) comes from the trace's `sync` field. Spawn and join are derived. Futex
-wait and wake count as seq_cst fences, as in the runtime.
+Synchronization of condition variables and futex waits comes from the trace's
+`sync` field. That of locks, semaphores, spawn and join is derived. Futex wait
+and wake count as seq_cst fences, as in the runtime.
 """
 
 READS = {"load", "rmw", "cas_fail"}
@@ -244,7 +244,10 @@ class Graph:
             if e["kind"] == "spawn" and e["other"] in first: sw[i] |= 1 << first[e["other"]]
             if e["kind"] == "join" and e["other"] in last and ev[last[e["other"]]]["kind"] == "end":
                 sw[last[e["other"]]] |= 1 << i
-            if e["kind"] not in READS | {"start", "join"} and e["sync"] >= 0: sw[e["sync"]] |= 1 << i
+            if e["kind"] == "lock":  # after every earlier unlock, but readers of a rwlock do not order each other
+                for u in range(i):
+                    if ev[u]["kind"] == "unlock" and ev[u]["addr"] == e["addr"] and not (e["shared"] and ev[u]["shared"]): sw[u] |= 1 << i
+            elif e["kind"] not in READS | {"start", "join"} and e["sync"] >= 0: sw[e["sync"]] |= 1 << i
         return sw
 
     # ---------------------------------------------------------------- axioms

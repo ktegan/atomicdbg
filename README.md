@@ -101,9 +101,10 @@ parallel, longest first by the times of the previous run.
   a round. Not with `--random`.
 - `--checkpoint FILE`: saves the search to FILE every 10 minutes and on
   SIGINT or SIGTERM. A stopped run exits with status 3. Running the same
-  command again resumes from FILE, with any `--jobs`, and FILE is deleted
-  when the search ends. The build, the other arguments and the
-  environment must be the same; otherwise adbg refuses to resume. Needs
+  command again resumes from FILE, and FILE is deleted when the search ends.
+  `--jobs`, `--checkpoint-every`, `--max-execs`, `--timeout`, `--quiet` and
+  `--stats` may differ. The build, the other arguments and the environment
+  must be the same; otherwise adbg refuses to resume. Needs
   `--test`. Not with `--random`. The file holds the table of executions
   found, about 25 MB.
 - `--checkpoint-every SEC`: save interval for `--checkpoint`, default 600.
@@ -421,10 +422,11 @@ AArch64 or RISC-V as compiled.
     architectures order them. Non-temporal loads are plain loads.
   - **Blocking:** pthread mutexes (also recursive and timed), rwlocks,
     spinlocks, `pthread_once`, function-local statics, condition variables,
-    `sem_t`, and futex calls (`std::atomic::wait/notify`, `std::latch`,
-    `std::barrier`, `std::counting_semaphore`) block the thread in the
-    scheduler. Lost wakeups then show up as deadlocks. Condition variable
-    and futex waits may wake spuriously.
+    `sem_t`, C11 `mtx_t`, `cnd_t` and `call_once`, and futex calls
+    (`std::atomic::wait/notify`, `std::latch`, `std::barrier`,
+    `std::counting_semaphore`) block the thread in the scheduler. Lost
+    wakeups then show up as deadlocks. Condition variable and futex waits
+    may wake spuriously.
   - **Time:** during a test, clocks show the time the run started plus a
     virtual offset, the same in every execution. A wait with a deadline may
     time out: for free when no other thread can run, otherwise at the cost
@@ -556,8 +558,10 @@ AArch64 or RISC-V as compiled.
     GCC's development branch adds a seq_cst fence before the load.
 
   `--ignore libstdc++-notify` skips these executions.
-- **Threads:** at most 32 threads, created with `std::thread` or
-  `pthread_create`.
+- **Threads:** at most 32 threads, created with `std::thread`,
+  `pthread_create` or C11 `thrd_create`. Instrumented code in any other
+  thread is an error. So are `pthread_barrier_wait`, `pthread_cancel` and
+  joins that may give up (`pthread_tryjoin_np` and the timed ones).
 - **Optimization level:** tests are built at `-O0` by default. The compiler
   then reorders nothing, and all reordering comes from the memory model. Spin
   detection also relies on this. It hashes the stack of the instrumented code,

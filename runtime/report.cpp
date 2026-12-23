@@ -102,8 +102,8 @@ std::string eventText(const Shared &S, const Event &e) {
   case EvStart: snprintf(b, sizeof b, "start"); break;
   case EvEnd: snprintf(b, sizeof b, "end"); break;
   case EvJoin: snprintf(b, sizeof b, "join  T%d", e.other); break;
-  case EvLock: snprintf(b, sizeof b, "lock  %s", loc.c_str()); break;
-  case EvUnlock: snprintf(b, sizeof b, "unlock %s", loc.c_str()); break;
+  case EvLock: snprintf(b, sizeof b, "lock  %s%s", loc.c_str(), e.shared ? "  (shared)" : ""); break;
+  case EvUnlock: snprintf(b, sizeof b, "unlock %s%s", loc.c_str(), e.shared ? "  (shared)" : ""); break;
   case EvWait: snprintf(b, sizeof b, "wait  %s", loc.c_str()); break;
   case EvNotify: snprintf(b, sizeof b, "notify %s (%lu waiting)", loc.c_str(), v); break;
   case EvAssert: snprintf(b, sizeof b, "ASSERTION FAILED"); break;
@@ -176,10 +176,10 @@ std::string graphJson(const Shared &S) {
     const Event &e = S.events[i];
     snprintf(buf, sizeof buf,
              "%s{\"id\":%u,\"tid\":%d,\"kind\":\"%s\",\"order\":\"%s\",\"loc\":%d,\"addr\":%lu,\"size\":%lu,"
-             "\"value\":%lu,\"old\":%lu,\"rf\":%d,\"stale\":%s,\"racy\":%s,\"pair\":%s,\"sync\":%d,\"mo_next\":%d,\"other\":%d,",
+             "\"value\":%lu,\"old\":%lu,\"rf\":%d,\"stale\":%s,\"racy\":%s,\"pair\":%s,\"shared\":%s,\"sync\":%d,\"mo_next\":%d,\"other\":%d,",
              i ? ",\n" : "", i, e.tid, kindName(e.kind), orderName(e.order), e.loc, (unsigned long)e.addr,
              (unsigned long)e.size, (unsigned long)e.value, (unsigned long)e.old, e.rf, e.stale ? "true" : "false",
-             e.racy ? "true" : "false", e.pair ? "true" : "false", e.sync, e.moNext, e.other);
+             e.racy ? "true" : "false", e.pair ? "true" : "false", e.shared ? "true" : "false", e.sync, e.moNext, e.other);
     r += buf;
     r += "\"label\":" + jsonStr(eventText(S, e)) + ",\"src\":" + src(e.src) + "}";
   }
