@@ -31,6 +31,8 @@ enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, 
 enum Status : int32_t { StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang, StBound, StError, StRedundant,
                        StCert }; // StCert: stopped for a certification (Shared::certReq)
 
+enum Go : int { GoWait, GoFork, GoRun }; // GoRun: be the run itself
+
 enum ChoiceKind : uint8_t { ChSched, ChRead, ChMo, ChWake, ChNt, ChStr };
 
 struct Choice {
@@ -166,6 +168,10 @@ struct TestOut {
   CertEntry certs[kMaxCerts];
 };
 
+// A stopped copy of an execution, taken at choice `depth` after `nevents` events. Runs start from it.
+struct Snap { int pid; uint32_t depth, nevents, slot; };
+constexpr uint32_t kMaxSnaps = 64;
+
 // Memory shared by the explorer and the executions it forks.
 struct Shared : ExecOut, TestOut {
   // Set by the explorer: choices to replay (the first prefixLen), or a seed.
@@ -177,6 +183,13 @@ struct Shared : ExecOut, TestOut {
   bool certifying;   // this execution runs certReq
   bool certEarly;    // ... and may make early stores
   bool earlySkipped; // an execution without them could have made one
+
+  Snap snaps[kMaxSnaps]; // of the current path, shallowest first
+  uint32_t nsnaps;
+  int go[kMaxSnaps];     // by Snap::slot, what the copy is to do: Go*
+  int runner;            // the run it forked, or -1
+  int dead[kMaxSnaps];   // copies an execution killed, for the explorer to wait for
+  uint32_t ndead;
 
   Event events[kMaxEvents];
   LocInfo locs[kMaxLocs];

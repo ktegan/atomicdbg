@@ -9,8 +9,9 @@ ADBG = ROOT / "adbg"
 FIX = ROOT / "tests" / "tools"
 
 
-def adbg(*args, cwd=None):
-    r = subprocess.run([sys.executable, str(ADBG), *map(str, args)], capture_output=True, text=True, cwd=cwd, timeout=600)
+def adbg(*args, cwd=None, env=None):
+    r = subprocess.run([sys.executable, str(ADBG), *map(str, args)], capture_output=True, text=True, cwd=cwd, timeout=600,
+                       env={**os.environ, **(env or {})})
     return r.returncode, r.stdout + r.stderr
 
 
@@ -274,6 +275,17 @@ def rounds_only_if_useful():
     return len(runs) == 2 and runs[0] == runs[1], a + b
 
 
+def kernel_threads_same_search():
+    # the search is the same with a kernel thread for each test thread, as on machines other than x86-64
+    out = ""
+    for f, t, *args in (("tests/litmus/sync.cpp", "thread_results"), ("tests/litmus/sync.cpp", "condvar_handoff"),
+                        ("examples/seqlock_test.cpp", "seqlock_with_fences", "--model", "c++", "--bound", 1)):
+        runs = [adbg("check", ROOT / f, "--test", t, "--stats", *args, env=e)[1] for e in ({}, {"ADBG_KERNEL_THREADS": "1"})]
+        out += "".join(runs)
+        if "runs: " not in runs[0] or runs[0] != runs[1]: return False, out
+    return True, out
+
+
 def analysis_library_and_integer_pointers():
     # error categories' virtual calls, and integers converted to pointers before
     # the stores that give them pointees, are followed (pruned at -O0 and -O2)
@@ -381,6 +393,6 @@ CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_s
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
-         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, rounds_only_if_useful, heap_identity, stuck_child_killed,
+         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, rounds_only_if_useful, kernel_threads_same_search, heap_identity, stuck_child_killed,
          jobs_same_result, checkpoint_resume, jobs_workers_end, mixed_size_counted_once, model_bounds,
          analysis_join_and_asm, random_mode, explain_names_limits]

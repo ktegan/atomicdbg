@@ -5,7 +5,8 @@
 // Each execution runs in a forked child. Threads are real pthreads, but only
 // one runs at a time, all on one kernel thread (see switchTo). The runtime picks which thread performs the next atomic
 // operation, and which write each atomic load reads from. It records every
-// choice, so the parent can enumerate alternatives depth-first.
+// choice, so the parent can enumerate alternatives depth-first. A run starts
+// from a stopped copy of an earlier one where it can (see snapshot).
 //
 // Model summary:
 //  * Each location has a modification order (mo) of writes. A load may read
@@ -29,6 +30,7 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -719,7 +721,8 @@ adbgPark:
 .size adbgPark, . - adbgPark
 .popsection
 )");
-const bool oneKernelThread = getauxval(AT_HWCAP2) & 2; // HWCAP2_FSGSBASE: the kernel allows wrfsbase
+// HWCAP2_FSGSBASE: the kernel allows wrfsbase. ADBG_KERNEL_THREADS is for testing the other way.
+const bool oneKernelThread = getauxval(AT_HWCAP2) & 2 && !getenv("ADBG_KERNEL_THREADS");
 #else
 constexpr bool oneKernelThread = false;
 void adbgSwitch(void **, void *) {}
@@ -760,10 +763,80 @@ void waitFirstTurn() {
 }
 
 
+void setFlag(int *f, int v) {
+  __atomic_store_n(f, v, __ATOMIC_RELEASE);
+  rawCall(SYS_futex, (long)f, FUTEX_WAKE, 1);
+}
+
+// Makes room for a snapshot: drops the one whose loss costs least, close to
+// its neighbours and far from here.
+bool thinSnaps() {
+  if (S->ndead == kMaxSnaps) return false;
+  uint32_t best = 0;
+  double least = HUGE_VAL;
+  for (uint32_t i = 0; i + 1 < S->nsnaps; ++i) {
+    double cost = double(S->snaps[i + 1].nevents - (i ? S->snaps[i - 1].nevents : 0)) / (S->nevents - S->snaps[i].nevents + 1);
+    if (cost < least) least = cost, best = i;
+  }
+  rawCall(SYS_kill, S->snaps[best].pid, SIGKILL);
+  S->dead[S->ndead++] = S->snaps[best].pid;
+  std::copy(S->snaps + best + 1, S->snaps + S->nsnaps--, S->snaps + best);
+  return true;
+}
+
+// Leaves a stopped copy of this process, so that later runs need not replay
+// the choices before `depth`. Returns in this execution, and in each run that
+// starts from the copy. It needs all threads on this kernel thread.
+void snapshot(uint32_t depth) {
+  // What the execution has put in shared memory and in its output.
+  static ExecOut out;
+  static Event events[kMaxEvents];
+  static LocInfo locs[kMaxLocs];
+  static char text[1 << 14];
+  if (S->nsnaps == kMaxSnaps && !thinSnaps()) return;
+  long len = rawCall(SYS_lseek, 1, 0, SEEK_END);
+  if (len < 0 || len > (long)sizeof text || rawCall(SYS_pread64, 1, (long)text, len, 0) != len) return;
+  out = *S;
+  std::copy(S->events, S->events + S->nevents, events);
+  std::copy(S->locs, S->locs + S->nlocs, locs);
+  uint64_t used = 0;
+  for (uint32_t i = 0; i < S->nsnaps; ++i) used |= 1ull << S->snaps[i].slot;
+  uint32_t slot = __builtin_ctzll(~used);
+  int *go = &S->go[slot];
+  *go = GoWait;
+  // The copies are the explorer's children. fork() would free the other threads' stacks.
+  auto copy = [] {
+    long pid = rawCall(SYS_clone, CLONE_PARENT | SIGCHLD);
+    if (!pid) prctl(PR_SET_PDEATHSIG, SIGKILL); // do not outlive the explorer
+    return (int)pid;
+  };
+  if (int pid = copy()) {
+    if (pid > 0) S->snaps[S->nsnaps++] = {pid, depth, out.nevents, slot};
+    return;
+  }
+  for (;;) {
+    waitWhile(go, GoWait);
+    if (*go == GoRun) break;
+    *go = GoWait;
+    int pid = copy();
+    if (!pid) break;
+    setFlag(&S->runner, pid);
+  }
+  static_cast<ExecOut &>(*S) = out;
+  std::copy(events, events + out.nevents, S->events);
+  std::copy(locs, locs + out.nlocs, S->locs);
+  rawCall(SYS_ftruncate, 1, 0);
+  rawCall(SYS_pwrite64, 1, (long)text, len, 0);
+  rawCall(SYS_lseek, 1, len, SEEK_SET);
+  alarm(O.timeoutSec);
+}
+
 uint32_t choose(uint32_t n, uint8_t kind) {
   if (n <= 1) return 0;
   uint32_t i = S->nchoices;
   if (i >= kMaxChoices) finish(StBound, nullptr, "too many choices in one execution");
+  // Later runs differ here if this choice is new, or replayed with alternatives left.
+  if (oneKernelThread && !S->random && !S->certifying && (i >= S->prefixLen || S->choices[i].idx + 1 < S->choices[i].count)) snapshot(i);
   uint32_t idx;
   if (i < S->prefixLen) {
     idx = S->choices[i].idx;
@@ -3059,17 +3132,60 @@ void unconfirmed() {
 char *runBase;
 constexpr size_t kRunDepth = 1 << 20; // below main's frame
 
+// Children that ended, or will at once, for runOne to wait for. Not on the
+// heap (see certify).
+pid_t exiting[64];
+int nexiting;
+void reapLater(pid_t p) {
+  if (nexiting < 64) exiting[nexiting++] = p;
+  else waitpid(p, nullptr, 0);
+}
+
+void dropSnaps(uint32_t depth) { // those taken at choice `depth` or later
+  for (; S->nsnaps && S->snaps[S->nsnaps - 1].depth >= depth; --S->nsnaps) {
+    kill(S->snaps[S->nsnaps - 1].pid, SIGKILL);
+    reapLater(S->snaps[S->nsnaps - 1].pid);
+  }
+}
+
+// Starts the next run from the deepest snapshot on its path. -1: there is none.
+pid_t startFromSnap() {
+  for (; S->ndead; --S->ndead) waitpid(S->dead[S->ndead - 1], nullptr, 0);
+  uint32_t end = S->certifying ? S->certReq.n0 : S->prefixLen, k = S->nsnaps;
+  if (!S->certifying) dropSnaps(end), k = S->nsnaps;
+  while (k && S->snaps[k - 1].depth >= end) --k;
+  // Something else, such as the kernel when memory runs out, may have killed a copy.
+  auto gone = [&] {
+    if (waitpid(S->snaps[k - 1].pid, nullptr, WNOHANG) == 0) return false;
+    std::copy(S->snaps + k, S->snaps + S->nsnaps--, S->snaps + k - 1);
+    return true;
+  };
+  while (k && gone()) --k;
+  if (!k) return -1;
+  Snap s = S->snaps[k - 1];
+  const Choice &c = S->choices[s.depth];
+  if (!S->certifying && s.depth + 1 == end && c.idx + 1 == c.count) { // the last run that needs it
+    --S->nsnaps;
+    setFlag(&S->go[s.slot], GoRun);
+    return s.pid;
+  }
+  S->runner = 0;
+  setFlag(&S->go[s.slot], GoFork);
+  while (!__atomic_load_n(&S->runner, __ATOMIC_ACQUIRE)) {
+    timespec second{1, 0};
+    rawCall(SYS_futex, (long)&S->runner, FUTEX_WAIT, 0, (long)&second);
+    if (!S->runner && gone()) return -1;
+  }
+  return S->runner;
+}
+
 void runOne(const Test &t, int outFd) {
   static_cast<ExecOut &>(*S) = {};
   ftruncate(outFd, 0);
   fflush(stdout);
-  // Children that signalled done and may still be exiting. Not on the heap
-  // (see certify).
-  static pid_t exiting[64];
-  static int nexiting;
   if (doneFd[0] < 0 && pipe2(doneFd, O_NONBLOCK) != 0) doneFd[0] = doneFd[1] = -1;
   for (int i = 0; i < nexiting;)
-    if (waitpid(exiting[i], nullptr, nexiting == 64 ? 0 : WNOHANG) != 0) exiting[i] = exiting[--nexiting];
+    if (waitpid(exiting[i], nullptr, WNOHANG) != 0) exiting[i] = exiting[--nexiting];
     else ++i;
   char *frame = (char *)__builtin_frame_address(0);
   if (frame <= runBase) {
@@ -3079,8 +3195,8 @@ void runOne(const Test &t, int outFd) {
   }
   volatile char *pad = (char *)alloca(frame - runBase);
   pad[0] = 0;
-  pid_t pid = fork();
-  if (pid == 0) runChild(t, outFd);
+  pid_t pid = startFromSnap();
+  if (pid < 0 && (pid = fork()) == 0) runChild(t, outFd);
   // Pids from other children (one killed just after it wrote) are skipped.
   auto doneNow = [&] {
     bool mine = false;
@@ -3107,7 +3223,7 @@ void runOne(const Test &t, int outFd) {
       return;
     }
     if (done) {
-      exiting[nexiting++] = pid;
+      reapLater(pid);
       if (S->status == StError && S->msg[0] == 0) snprintf(S->msg, sizeof S->msg, "execution signalled its end without a result");
       return;
     }
@@ -3306,6 +3422,7 @@ void donate(uint32_t &floor) {
   memset(discarded, 0, sizeof discarded);
   uint32_t floor;
   while (takeItem(floor)) {
+    dropSnaps(0);
     S->prefixLen = floor;
     for (;;) {
       for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= C->spawners[k].load(std::memory_order_relaxed);

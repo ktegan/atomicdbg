@@ -429,8 +429,14 @@ AArch64 or RISC-V as compiled.
     The execution is a livelock when no thread can make progress and every
     waiting thread has gone around its loop once more.
   - **Search:** every scheduling and read-value choice is a branch in a
-    depth-first search. Each execution runs in a forked child process
-    (about 1 ms each); `--max-execs` counts discarded executions too.
+    depth-first search. Each execution runs in a child process.
+    `--max-execs` counts discarded executions too.
+    - On x86-64, an execution leaves stopped copies of itself at its choices,
+      at most 64. A later one starts from the last copy on its path, so it
+      repeats little of what came before.
+    - Without a preemption bound, a thread's start, `pthread_create` and
+      `pthread_join` are not choices: their order against other threads'
+      steps changes nothing.
   - **Pruning:** the search skips an interleaving if it reaches an execution
     graph already explored with at least as many preemptions left.
     - An execution graph is each thread's events, what each read read from,
