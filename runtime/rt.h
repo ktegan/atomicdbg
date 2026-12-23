@@ -235,8 +235,8 @@ struct Options {
   std::vector<std::string> ignore; // --ignore specs
 };
 
-// runtime.cpp
-std::string addrName(uint64_t a); // symbol+offset or hex address
+// symbols.cpp
+std::string symbolize(uintptr_t a); // symbol+offset or hex address
 
 // report.cpp
 void printReport(const Shared &S, const Options &O, const char *test, uint64_t execs, const std::string &output);

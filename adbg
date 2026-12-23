@@ -26,14 +26,15 @@ SOURCE = {".cpp", ".cc", ".cxx", ".c++", ".C", ".c"}
 def build_tool():
     sources = [p for d in ("pass", "runtime", "reorder", "include") for p in (ROOT / d).rglob("*")]
     sources.append(ROOT / "CMakeLists.txt")
-    outputs = [PLUGIN, RUNTIME, REORDER]
-    if all(o.exists() for o in outputs):
-        newest = max(p.stat().st_mtime for p in sources if p.is_file())
-        if min(o.stat().st_mtime for o in outputs) >= newest:
+    stamp, start = BUILD / "built", time.time()  # the time of the last build that succeeded
+    if all(o.exists() for o in (PLUGIN, RUNTIME, REORDER, stamp)):
+        if stamp.stat().st_mtime >= max(p.stat().st_mtime for p in sources if p.is_file()):
             return
     if not (BUILD / "CMakeCache.txt").exists():
         run(["cmake", "-S", str(ROOT), "-B", str(BUILD), "-DCMAKE_CXX_COMPILER=" + CXX], quiet=True)
     run(["cmake", "--build", str(BUILD), "-j", str(os.cpu_count() or 4)], quiet=True)
+    stamp.touch()
+    os.utime(stamp, (start, start))
 
 
 def run(cmd, quiet=False, **kw):
@@ -95,7 +96,9 @@ def compile_test(files, args, out_dir):
                 sys.stderr.write(r.stderr)
                 sys.exit("adbg: compilation failed")
     inputs = [str(o) for o in objs] + [str(f) for f in files if pathlib.Path(f).suffix != ".c"]
-    cmd = [CXX, *flags, f"-fpass-plugin={PLUGIN}", *inputs, str(RUNTIME), "-ldl", "-o", str(tmp)]
+    # The whole runtime: the linker would leave out interposers that only a shared library uses.
+    rt = ["-Wl,--whole-archive", str(RUNTIME), "-Wl,--no-whole-archive"]
+    cmd = [CXX, *flags, f"-fpass-plugin={PLUGIN}", *inputs, *rt, "-ldl", "-o", str(tmp)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     for o in objs: o.unlink(missing_ok=True)
     if r.returncode != 0:

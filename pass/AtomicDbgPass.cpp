@@ -1,5 +1,5 @@
 // Instruments atomics, fences and possibly-shared plain memory accesses with
-// calls into the atomicdbg runtime (runtime/runtime.cpp).
+// calls into the atomicdbg runtime (runtime/atomics.cpp).
 //
 // Values are passed through stack temporaries so every type is handled the
 // same way. Accesses to stack slots whose address never escapes are skipped.

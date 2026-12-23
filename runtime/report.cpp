@@ -63,7 +63,7 @@ std::string sourceLine(const Src &s) {
 
 std::string locName(const Shared &S, const Event &e) {
   if (e.loc >= 0 && e.loc < (int)S.nlocs) return S.locs[e.loc].name;
-  return addrName(e.addr);
+  return symbolize(e.addr);
 }
 
 std::string jsonStr(const std::string &s) {

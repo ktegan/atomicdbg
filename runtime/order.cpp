@@ -1,0 +1,268 @@
+// Checks of the execution against the model as a whole: the seq_cst order,
+// --model mca, and coherence with promises kept.
+#include "model.h"
+
+namespace adbg {
+
+// ---------------------------------------------------------------- seq_cst
+//
+// C++20 [atomics.order] requires a single total order S over seq_cst
+// operations and fences. S must be consistent with
+//  * "strongly happens before" between seq_cst operations, and
+//  * coherence order between operations A and B on one object. A seq_cst fence
+//    X that happens before A can stand in for A. A seq_cst fence Y that B
+//    happens before can stand in for B.
+// Such an S exists iff these constraints are acyclic. The graph below has a
+// node per operation, and only seq_cst ones get real edges. Helper nodes keep
+// it linear in size:
+//  * Src(A) -> V(k) -> V(k+1) -> ... -> Dst(B): within an object, coherence is
+//    a strict weak order by mo position. The V nodes chain its levels.
+//  * A seq_cst fence X with X hb A feeds Src(A). Dst(B) feeds a fence Y with B
+//    hb Y. Only the nearest fence per thread is linked; sb covers the rest.
+
+// a happens before b
+static bool hbOp(const AOp &a, const AOp &b) {
+  return a.tid == b.tid ? a.ev < b.ev : b.post.c[a.tid] >= a.pre.c[a.tid];
+}
+
+static bool cyclic(const std::vector<std::vector<int>> &adj);
+
+bool scCyclic() {
+  int n = Ops.size();
+  std::vector<std::vector<int>> adj(3 * n);
+  auto src = [&](int i) { return n + i; };
+  auto dst = [&](int i) { return 2 * n + i; };
+  std::vector<int> sc[kMaxThreads], fences[kMaxThreads];
+  for (int i = 0; i < n; ++i)
+    if (Ops[i].sc) (Ops[i].fence ? fences : sc)[Ops[i].tid].push_back(i);
+  for (int t = 0; t < nthreads; ++t) { // fences take part in sb and shb too
+    sc[t].insert(sc[t].end(), fences[t].begin(), fences[t].end());
+    std::sort(sc[t].begin(), sc[t].end());
+  }
+  // Strongly happens before: A sb D, or A sb B hb C sb D. The latest A of
+  // each other thread suffices.
+  for (int t = 0; t < nthreads; ++t)
+    for (size_t k = 0; k < sc[t].size(); ++k) {
+      const AOp &d = Ops[sc[t][k]];
+      if (k) adj[sc[t][k - 1]].push_back(sc[t][k]);
+      for (int u = 0; u < nthreads; ++u) {
+        if (u == t) continue;
+        auto it = std::partition_point(sc[u].begin(), sc[u].end(), [&](int a) { return Ops[a].post.c[u] <= d.pre.c[u]; });
+        if (it != sc[u].begin()) adj[*(it - 1)].push_back(sc[t][k]);
+      }
+    }
+  // Coherence order: a write (or RMW) at mo position p has key 2p, and a read
+  // of it has key 2p+1. A is coherence-ordered before B iff key(A) < key(B).
+  for (Loc *L : AllLocs) {
+    std::vector<int> ops; // without loads of open promises
+    for (int i : L->ops)
+      if (Ops[i].rw >= 0 || Ops[i].ww >= 0) ops.push_back(i);
+    if (ops.empty()) continue;
+    std::unordered_map<int, int> mpos;
+    for (size_t i = 0; i < L->mo.size(); ++i) mpos[L->mo[i]] = i;
+    std::vector<int> key, levels;
+    for (int i : ops) {
+      const AOp &o = Ops[i];
+      key.push_back(o.ww >= 0 ? 2 * mpos[o.ww] : 2 * mpos[o.rw] + 1);
+      levels.push_back(key.back());
+    }
+    std::sort(levels.begin(), levels.end());
+    levels.erase(std::unique(levels.begin(), levels.end()), levels.end());
+    int v0 = adj.size();
+    adj.resize(v0 + levels.size());
+    for (size_t g = 0; g + 1 < levels.size(); ++g) adj[v0 + g].push_back(v0 + g + 1);
+    for (size_t k = 0; k < ops.size(); ++k) {
+      size_t g = std::lower_bound(levels.begin(), levels.end(), key[k]) - levels.begin();
+      adj[v0 + g].push_back(dst(ops[k]));
+      if (g + 1 < levels.size()) adj[src(ops[k])].push_back(v0 + g + 1);
+    }
+  }
+  for (int i = 0; i < n; ++i) {
+    const AOp &o = Ops[i];
+    if (o.fence) continue;
+    if (o.sc) { adj[i].push_back(src(i)); adj[dst(i)].push_back(i); }
+    for (int u = 0; u < nthreads; ++u) {
+      auto &f = fences[u];
+      auto x = std::partition_point(f.begin(), f.end(), [&](int j) { return hbOp(Ops[j], o); });
+      if (x != f.begin()) adj[*(x - 1)].push_back(src(i));
+      auto y = std::partition_point(f.begin(), f.end(), [&](int j) { return !hbOp(o, Ops[j]); });
+      if (y != f.end()) adj[dst(i)].push_back(*y);
+    }
+  }
+  return cyclic(adj);
+}
+
+static bool cyclic(const std::vector<std::vector<int>> &adj) {
+  std::vector<uint8_t> color(adj.size());
+  std::vector<std::pair<int, size_t>> stack;
+  for (size_t r = 0; r < adj.size(); ++r) {
+    if (color[r]) continue;
+    stack.push_back({r, 0});
+    color[r] = 1;
+    while (!stack.empty()) {
+      auto &[v, k] = stack.back();
+      if (k == adj[v].size()) { color[v] = 2; stack.pop_back(); continue; }
+      int w = adj[v][k++];
+      if (color[w] == 1) return true;
+      if (!color[w]) { color[w] = 1; stack.push_back({w, 0}); }
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------- --model mca
+//
+// The compiler may reorder operations as far as their memory orders allow.
+// Multi-copy-atomic hardware (x86, AArch64, RISC-V) then makes each write
+// visible to all other threads at once. Such hardware may also reorder within
+// a thread, but the compiler may make those reorderings too. So an execution
+// is possible iff one order of all operations fits
+//  * what the compiler must keep in program order (below);
+//  * happens-before between threads;
+//  * reads-from between threads (a thread may read its own write early);
+//  * modification order;
+//  * from-reads: a read comes before the writes after the one it read.
+// The compiler must keep these in program order:
+//  * an acquire load or RMW, then anything;
+//  * anything, then a release store or RMW;
+//  * a read, an acquire fence, then anything;
+//  * anything, a release fence, then a write;
+//  * anything, a seq_cst fence, then anything;
+//  * two seq_cst operations;
+//  * two operations on one location.
+// Some RMWs run as a load-exclusive/store-exclusive pair: LDAXR/STLXR on
+// AArch64 without LSE atomics, and LR/SC for compare-exchange on RISC-V. The
+// read and the write of a pair are placed separately. Acquire orders what
+// follows the read, and release what precedes the write. Nothing orders later
+// operations after the write. Single-instruction RMWs (x86 locked
+// instructions, RISC-V AMOs) are one point.
+bool mcaCyclic() {
+  int n = Ops.size();
+  std::vector<std::vector<int>> adj(n);
+  auto node = [&] { adj.emplace_back(); return (int)adj.size() - 1; };
+  // Chains carry order forward linearly: feed adds a source, take a target.
+  auto feed = [&](int &chain, int src) {
+    int c = node();
+    if (chain >= 0) adj[chain].push_back(c);
+    adj[src].push_back(c);
+    chain = c;
+  };
+  auto take = [&](int chain, int dst) { if (chain >= 0) adj[chain].push_back(dst); };
+  std::vector<int> byThread[kMaxThreads], wn(n); // wn: the node of an operation's write
+  for (int i = 0; i < n; ++i) {
+    byThread[Ops[i].tid].push_back(i);
+    bool pair = S->events[Ops[i].ev].pair;
+    wn[i] = pair ? node() : i;
+    if (pair) adj[i].push_back(wn[i]);
+  }
+  for (int t = 0; t < nthreads; ++t) {
+    int afterAcq = -1, reads = -1, beforeRel = -1, afterRelFence = -1, sc = -1;
+    std::unordered_map<Loc *, int> last;
+    for (int i : byThread[t]) {
+      const AOp &o = Ops[i];
+      bool acq = isAcq(o.order), rel = isRel(o.order);
+      if (o.sc) {
+        if (sc >= 0) adj[sc].push_back(i);
+        sc = wn[i];
+      }
+      if (o.fence) {
+        if (o.sc) { take(beforeRel, i); feed(afterAcq, i); continue; }
+        if (acq) { take(reads, i); feed(afterAcq, i); }
+        if (rel) {
+          int f = acq ? node() : i;
+          take(beforeRel, f);
+          feed(afterRelFence, f);
+        }
+        continue;
+      }
+      bool r = o.kind != EvStore, w = o.kind == EvStore || o.kind == EvRmw;
+      take(afterAcq, i);
+      if (w && rel) take(beforeRel, wn[i]);
+      if (w) take(afterRelFence, wn[i]);
+      if (r && acq) feed(afterAcq, i);
+      if (r) feed(reads, i);
+      feed(beforeRel, wn[i]);
+      auto [it, fresh] = last.emplace(o.L, wn[i]);
+      if (!fresh) { adj[it->second].push_back(i); it->second = wn[i]; }
+    }
+  }
+  // Happens-before from thread u goes through a chain of nodes H(u, k).
+  // Operations of u with clock k feed H(u, k), which reaches H(u, k+1) and so
+  // on. An operation of another thread that knows clock k of u takes from H(u,
+  // k).
+  for (int u = 0; u < nthreads; ++u) {
+    std::map<uint32_t, int> h;
+    for (int i : byThread[u])
+      if (!Ops[i].fence) h.emplace(Ops[i].pre.c[u], -1);
+    int prev = -1;
+    for (auto &[k, x] : h) {
+      x = node();
+      if (prev >= 0) adj[prev].push_back(x);
+      prev = x;
+    }
+    for (int i : byThread[u])
+      if (!Ops[i].fence) adj[wn[i]].push_back(h[Ops[i].pre.c[u]]);
+    if (h.empty()) continue;
+    for (int i = 0; i < n; ++i) {
+      if (Ops[i].tid == u || Ops[i].fence) continue;
+      auto it = h.upper_bound(Ops[i].post.c[u]);
+      if (it != h.begin()) adj[std::prev(it)->second].push_back(i);
+    }
+  }
+  // Reads-from between threads, modification order and from-reads.
+  std::vector<int> opOf(W.size(), -1), frTo(W.size(), -1);
+  for (int i = 0; i < n; ++i)
+    if (Ops[i].ww >= 0) opOf[Ops[i].ww] = i;
+  for (Loc *L : AllLocs) {
+    int next = -1; // first operation writing after mo position p
+    for (int p = L->mo.size() - 1; p >= 0; --p) {
+      int w = L->mo[p];
+      frTo[w] = next;
+      if (opOf[w] >= 0) {
+        if (next >= 0) adj[wn[opOf[w]]].push_back(wn[next]);
+        next = opOf[w];
+      }
+    }
+  }
+  for (int i = 0; i < n; ++i) {
+    const AOp &o = Ops[i];
+    if (o.rw < 0) continue; // a promise not kept yet
+    int w = opOf[o.rw], f = frTo[o.ww >= 0 ? o.ww : o.rw];
+    if (w >= 0 && Ops[w].tid != o.tid) adj[wn[w]].push_back(i);
+    if (f >= 0) adj[i].push_back(wn[f]);
+  }
+  return cyclic(adj);
+}
+
+// C++20 [intro.races] coherence (write-write, write-read, read-write and
+// read-read) and RMW atomicity over the atomic operations so far. Keys are as
+// in scCyclic: 2p for a write at mo position p, and 2p+1 for a read of it. If
+// operation A happens before B, A's last key must be at most B's first key.
+// Reads of one write share a key.
+bool incoherent() {
+  for (Loc *L : AllLocs) {
+    std::unordered_map<int, int> mpos;
+    for (size_t i = 0; i < L->mo.size(); ++i) mpos[L->mo[i]] = i;
+    std::vector<int> ops[kMaxThreads], last[kMaxThreads]; // per thread: ops, prefix max of last keys
+    for (int i : L->ops) {
+      const AOp &o = Ops[i];
+      if (o.rw < 0 && o.ww < 0) continue;
+      if (o.rw >= 0 && o.ww >= 0 && mpos[o.ww] != mpos[o.rw] + 1) return true;
+      int k = o.ww >= 0 ? 2 * mpos[o.ww] : 2 * mpos[o.rw] + 1;
+      ops[o.tid].push_back(i);
+      last[o.tid].push_back(last[o.tid].empty() ? k : std::max(k, last[o.tid].back()));
+    }
+    for (int t = 0; t < nthreads; ++t)
+      for (int b : ops[t]) {
+        const AOp &o = Ops[b];
+        int first = o.rw >= 0 ? 2 * mpos[o.rw] + 1 : 2 * mpos[o.ww];
+        for (int u = 0; u < nthreads; ++u) {
+          auto it = std::partition_point(ops[u].begin(), ops[u].end(), [&](int a) { return a != b && hbOp(Ops[a], o); });
+          if (it != ops[u].begin() && last[u][it - ops[u].begin() - 1] > first) return true;
+        }
+      }
+  }
+  return false;
+}
+
+} // namespace adbg
