@@ -8,6 +8,7 @@ Each test is expected to pass unless the file has a line
 <status> is a report status such as data_race, deadlock or assertion, or one of
     incomplete  no execution finished
     bounded     passes, but the search must not claim to be exhaustive
+    cut_off     passes, but the search was stopped before it finished
 A line
     // args <test_name>: <flags>
 runs that test with extra `adbg check` flags. Tests run in parallel.
@@ -32,7 +33,7 @@ def check(f, extra=()):
         m = re.match(r"(PASS|FAIL|INCOMPLETE)  (\w+)(?:  (.*))?", line)
         if not m: continue
         rest = m[3] or ""
-        if m[1] == "PASS": got[m[2]] = "exhaustive" if "(exhaustive)" in rest else "bounded"
+        if m[1] == "PASS": got[m[2]] = "exhaustive" if "(exhaustive)" in rest else "cut_off" if "not exhaustive" in rest else "bounded"
         elif m[1] == "INCOMPLETE": got[m[2]] = "incomplete"
         else: got[m[2]] = re.match(r"\((\w+)", rest)[1]
     return got, (r.stderr or r.stdout).strip()[-300:]
@@ -70,14 +71,15 @@ def main():
     results = run_jobs(jobs, follow, times)
     bad = total = 0
     for key, name, want in cases:
-        got, err = results[key]
+        got, err = results[key] if isinstance(results[key], tuple) else ({}, repr(results[key]))
         total += 1
         status = got.get(name, "error: " + err)
         ok = matches(status, want)
         bad += not ok
         print(f"{'ok  ' if ok else 'BAD '} {key}  {status}{'' if ok else f'  (expected {want})'}")
     for f in reorders:
-        n, b, out = results[f"{f.relative_to(ROOT)}::reorder"]
+        r = results[f"{f.relative_to(ROOT)}::reorder"]
+        n, b, out = r if isinstance(r, tuple) else (1, 1, f"BAD  {f.relative_to(ROOT)}: {r!r}\n")
         print(out, end="")
         total += n
         bad += b
@@ -88,7 +90,7 @@ def main():
         print(f"{'ok  ' if ok else 'BAD '} tests/tools.py::{c.__name__}")
         if not ok: print("     " + detail.strip()[-600:].replace("\n", "\n     "))
     print(f"\n{total - bad}/{total} as expected")
-    return 1 if bad else 0
+    return 1 if bad or not total else 0
 
 
 TIMES = ROOT / "build" / "test-times.json"  # seconds each job took in the last run
@@ -118,7 +120,10 @@ def run_jobs(jobs, follow, times):
                 ready.sort(key=lambda k: times.get(k, float("inf")))
                 key = ready.pop()
             start = time.time()
-            r = jobs[key]()
+            try:
+                r = jobs[key]()
+            except Exception as e:  # each kind of job reports it as its failure
+                r = e
             with cv:
                 results[key], times[key] = r, time.time() - start
                 left -= 1

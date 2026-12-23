@@ -1,4 +1,4 @@
-# Known differences from herd7 (test name, then the reason).
-C07 herd7 rejects int128_t
-C08 herd7 fails on 128-bit values
-C11 herd7 fails on 128-bit values
+# Known differences from herd7 (test name, kind of difference, then the reason).
+C07 herd_error herd7 rejects int128_t
+C08 herd_error herd7 fails on 128-bit values
+C11 herd_error herd7 fails on 128-bit values

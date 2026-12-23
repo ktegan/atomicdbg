@@ -203,7 +203,7 @@ def main():
     for k, v in sorted(skipped.items(), key=lambda x: -x[1]): print(f"  skipped ({k}): {v}")
     if a.conditions:
         for n in sorted(observations): print(f"  condition {observations[n]:<10} {n}")
-    return 1 if bad else 0
+    return 1 if bad or not ok else 0
 
 
 if __name__ == "__main__":
