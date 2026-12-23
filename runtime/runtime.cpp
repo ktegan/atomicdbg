@@ -1625,11 +1625,11 @@ bool promiseBudget(const Loc &L) {
   return self->spin.mayReadStale(L.addr);
 }
 
+bool unpromisedLoad; // this execution loaded a location that takes no promises
+
 // Values a new promise may give: offered ones that no candidate or joinable
 // promise J has, written by a thread that may still write. An access after
 // the open promises H starts one only if fewer than --stale-repeat.
-bool unpromisedLoad; // this execution loaded a location that takes no promises
-
 std::vector<uint64_t> futureVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
                                  const std::vector<int> &J) {
   std::vector<uint64_t> r;
@@ -3727,6 +3727,60 @@ void __adbg_racy(int enter) {
   if (self) self->racy += enter ? 1 : -1;
 }
 
+} // extern "C"
+
+// What an atomic access does with the value it reads.
+struct ReadUse {
+  enum { Load, Rmw, Cas } kind;
+  uint64_t expected = 0;             // of a CAS
+  const Spin::Retry *weak = nullptr; // of a weak CAS: its spurious failures so far
+  bool writes(uint64_t v) const { return kind == Rmw || (kind == Cas && v == expected); }
+};
+
+struct ReadChoice {
+  int w;       // the write read, -1: a promised value
+  uint64_t val;
+  int promise; // the open promise that gives val, -1: a new one
+  bool writes; // an RMW, or a CAS that succeeds
+};
+
+// Chooses what the current access reads, after the promises H on L. A write
+// that an RMW has read is not read by another.
+static ReadChoice chooseRead(Loc &L, const std::vector<int> &H, const ReadUse &use, const char *src) {
+  std::vector<ReadChoice> r;
+  bool maySpurious = use.weak && use.weak->n < O.spurious;
+  auto add = [&](int w, uint64_t v, int promise, bool taken) {
+    bool writes = use.writes(v);
+    if (writes && !taken) r.push_back({w, v, promise, true});
+    if (!writes || maySpurious) r.push_back({w, v, promise, false});
+  };
+  auto c = candidates(L, src, [&](int w) { return use.kind != ReadUse::Rmw || !W[w].rmwTaken; });
+  std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
+  // candidates has updated spin.now. A retry with nothing changed loses nothing.
+  bool repeat = use.weak && use.weak->n && use.weak->at == self->spin.now;
+  for (int w : c) {
+    if (use.weak && !maySpurious && !repeat && W[w].val == use.expected) S->capped |= CapSpurious;
+    add(w, W[w].val, -1, W[w].rmwTaken);
+  }
+  auto J = joinable(L, H, [&](int k) { return use.writes(Promises[k].val); });
+  // A taken write can only be read without writing: a promise may still give its value.
+  std::erase_if(c, [&](int w) { return use.writes(W[w].val) && W[w].rmwTaken; });
+  for (uint64_t v : futureVals(L, H, c, J)) add(-1, v, -1, false);
+  for (int j : J) add(-1, Promises[j].val, j, false);
+  if (r.empty()) finish(StRedundant, nullptr, "no write fits the promises");
+  return r[choose(r.size(), ChRead)];
+}
+
+// Performs the chosen read as event ev. Returns the promise read, or -1.
+static int performRead(Loc &L, const std::vector<int> &H, const ReadChoice &c, int order, int ev, const char *src) {
+  if (c.w < 0) return readPromise(L, H, c.promise, c.val, order, ev);
+  boundBy(L, H, c.w);
+  applyRead(L, c.w, order, ev, src);
+  return -1;
+}
+
+extern "C" {
+
 void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
   int bits = order >> 8;
   order &= 0xff;
@@ -3739,29 +3793,11 @@ void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
   Loc &L = atomicLoc((uintptr_t)p, n, src);
   access((uintptr_t)p, n, false, true, src);
   auto H = promisesBefore(L);
-  auto c = candidates(L, src, [](int) { return true; });
-  std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
-  auto J = joinable(L, H, [](int) { return false; });
-  auto fut = futureVals(L, H, c, J);
-  uint32_t m = c.size() + fut.size() + J.size();
-  if (!m) finish(StRedundant, nullptr, "no write fits the promises");
-  uint32_t k = choose(m, ChRead);
-  if (k >= c.size()) {
-    bool fresh = k < c.size() + fut.size();
-    int j = fresh ? -1 : J[k - c.size() - fut.size()];
-    uint64_t v = fresh ? fut[k - c.size()] : Promises[j].val;
-    int ev = logEv(EvLoad, order, &L, (uintptr_t)p, n, v, src);
-    readPromise(L, H, j, v, order, ev);
-    opDone();
-    fromVal(out, v, n);
-    return hbPost(src);
-  }
-  int w = c[k];
-  boundBy(L, H, w);
-  int ev = logEv(EvLoad, order, &L, (uintptr_t)p, n, W[w].val, src);
-  applyRead(L, w, order, ev, src);
+  auto c = chooseRead(L, H, {ReadUse::Load}, src);
+  int ev = logEv(EvLoad, order, &L, (uintptr_t)p, n, c.val, src);
+  performRead(L, H, c, order, ev, src);
   opDone();
-  fromVal(out, W[w].val, n);
+  fromVal(out, c.val, n);
   hbPost(src);
 }
 
@@ -3819,36 +3855,21 @@ void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, con
     memcpy(out, &old, n);
     return;
   }
-  uint64_t v = toVal(in, n), old;
+  uint64_t v = toVal(in, n);
   sched();
   analysedRead(bits, src);
   hbPre(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
   access((uintptr_t)p, n, true, true, src);
-  // An RMW reads any write no other RMW has read, and is placed after it.
   auto H = promisesBefore(L);
-  auto c = candidates(L, src, [](int w) { return !W[w].rmwTaken; });
-  std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
-  auto J = joinable(L, H, [](int) { return true; });
-  auto fut = futureVals(L, H, c, J);
-  uint32_t m = c.size() + fut.size() + J.size();
-  if (!m) finish(StRedundant, nullptr, "no write fits the promises");
-  uint32_t k = choose(m, ChRead);
-  bool fresh = k < c.size() + fut.size();
-  int j = k < c.size() || fresh ? -1 : J[k - c.size() - fut.size()];
-  old = k < c.size() ? W[c[k]].val : fresh ? fut[k - c.size()] : Promises[j].val;
-  uint64_t nv = mask(rmwApply(op, old, v, n), n);
+  auto c = chooseRead(L, H, {ReadUse::Rmw}, src);
+  uint64_t nv = mask(rmwApply(op, c.val, v, n), n);
   int ev = logEv(EvRmw, order, &L, (uintptr_t)p, n, nv, src);
-  S->events[ev].old = old;
-  if (k < c.size()) {
-    boundBy(L, H, c[k]);
-    applyRead(L, c[k], order, ev, src);
-    insertWrite(L, nv, order, ev, c[k]);
-  } else {
-    insertWrite(L, nv, order, ev, -1, false, readPromise(L, H, j, old, order, ev));
-  }
+  S->events[ev].old = c.val;
+  int promise = performRead(L, H, c, order, ev, src);
+  insertWrite(L, nv, order, ev, c.w, false, promise);
   opDone();
-  fromVal(out, old, n);
+  fromVal(out, c.val, n);
   hbPost(src);
 }
 
@@ -3866,63 +3887,20 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   analysedRead(bits, src);
   hbPre(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
-  // A matching write no other RMW has read: success, or for a weak CAS a
-  // spurious failure (bounded per site). Any other write: failure.
-  std::vector<std::pair<int, bool>> opts; // (write, success)
-  auto H = promisesBefore(L);
-  auto c = candidates(L, src, [](int) { return true; });
-  std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
   auto &sp = self->spin.spurious[src];
-  bool repeat = sp.n && sp.at == self->spin.now; // retry with nothing changed
-  auto outcome = [&](bool spurious) {
-    sp = {spurious ? sp.n + 1 : 0, self->spin.now};
-    if (spurious) idleRounds = 0, self->spin.idle.clear(); // the retry may succeed: progress
-  };
-  for (int w : c) {
-    bool match = W[w].val == e;
-    if (match && !W[w].rmwTaken) opts.push_back({w, true});
-    if (!match || (weak && sp.n < O.spurious)) opts.push_back({w, false});
-    else if (weak && !repeat) S->capped |= CapSpurious;
-  }
-  // Promised values: (value, promise to join or -1 for a new one, success).
-  // A write the CAS reads with another outcome does not stand in for one.
-  std::vector<std::tuple<uint64_t, int, bool>> pv;
-  auto J = joinable(L, H, [&](int k) { return Promises[k].val == e; });
-  auto same = c;
-  std::erase_if(same, [&](int w) { return W[w].val == e && W[w].rmwTaken; });
-  auto addPv = [&](uint64_t v, int j) {
-    if (v == e) pv.push_back({v, j, true});
-    if (v != e || (weak && sp.n < O.spurious)) pv.push_back({v, j, false});
-  };
-  for (uint64_t v : futureVals(L, H, same, J)) addPv(v, -1);
-  for (int j : J) addPv(Promises[j].val, j);
-  if (opts.empty() && pv.empty()) finish(StRedundant, nullptr, "no write fits the promises");
-  uint32_t k = choose(opts.size() + pv.size(), ChRead);
-  if (k >= opts.size()) {
-    auto [v, j, ok] = pv[k - opts.size()];
-    outcome(!ok && v == e);
-    access((uintptr_t)p, n, ok, true, src);
-    int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : v, src);
-    S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
-    S->events[ev].old = v;
-    int pi = readPromise(L, H, j, v, ok ? succ : fail, ev);
-    if (ok) insertWrite(L, d, succ, ev, -1, false, pi);
-    opDone();
-    fromVal(out, v, n);
-    hbPost(src);
-    return ok;
-  }
-  auto [w, ok] = opts[k];
-  boundBy(L, H, w);
-  outcome(!ok && W[w].val == e);
+  auto H = promisesBefore(L);
+  auto c = chooseRead(L, H, {ReadUse::Cas, e, weak ? &sp : nullptr}, src);
+  bool ok = c.writes;
+  sp = {!ok && c.val == e ? sp.n + 1 : 0, self->spin.now};
+  if (sp.n) idleRounds = 0, self->spin.idle.clear(); // the retry may succeed: progress
   access((uintptr_t)p, n, ok, true, src);
-  int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : W[w].val, src);
+  int order = ok ? succ : fail, ev = logEv(ok ? EvRmw : EvCasFail, order, &L, (uintptr_t)p, n, ok ? d : c.val, src);
   S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
-  S->events[ev].old = W[w].val;
-  applyRead(L, w, ok ? succ : fail, ev, src);
-  if (ok) insertWrite(L, d, succ, ev, w);
+  S->events[ev].old = c.val;
+  int promise = performRead(L, H, c, order, ev, src);
+  if (ok) insertWrite(L, d, succ, ev, c.w, false, promise);
   opDone();
-  fromVal(out, W[w].val, n);
+  fromVal(out, c.val, n);
   hbPost(src);
   return ok;
 }
