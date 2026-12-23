@@ -17,18 +17,10 @@ completeness of atomicdbg's search.
 """
 import argparse, pathlib, re, subprocess, sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import checker
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-
-
-def adbg(path, model):
-    out = subprocess.run([str(ROOT / "adbg"), "check", path, "--quiet", "--bound", "-1", "--model", model],
-                         capture_output=True, text=True).stdout
-    res = {}
-    for l in out.splitlines():
-        if m := re.match(r"PASS\s+(\w+)\s+(.*)", l): res[m[1]] = ("pass", m[2])
-        elif m := re.match(r"FAIL\s+(\w+)\s+\((\w+)", l): res[m[1]] = (m[2], "")
-        elif m := re.match(r"INCOMPLETE\s+(\w+)\s+(.*)", l): res[m[1]] = ("incomplete", m[2])
-    return res
 
 
 def genmc(exe, path, case):
@@ -52,16 +44,16 @@ def main():
     src = pathlib.Path(a.file).read_text()
     cases = re.findall(r"^CASE\((\w+)\)", src, re.M)
     expect = dict(re.findall(r"^// expect (\w+): (\w+)", src, re.M))
-    ours = adbg(a.file, a.model)
+    ours = checker.check(a.file, "--quiet", "--bound", -1, "--model", a.model, timeout=None)[0]
     bad = 0
     print(f"{'case':24} {'expected':10} {'atomicdbg':12} {'GenMC (rc11)':12}")
     for c in cases:
         e = expect.get(c, "pass")
-        o = ours.get(c, ("missing", ""))
+        o = ours[c]["status"].replace("ok", "pass") if c in ours else "missing"
         g = genmc(a.genmc, a.file, c) if pathlib.Path(a.genmc).exists() else ("-", "")
-        ok = o[0] == e and g[0] in (e, "-")
+        ok = o == e and g[0] in (e, "-")
         bad += not ok
-        print(f"{c:24} {e:10} {o[0]:12} {g[0]:12} {'' if ok else 'DISAGREE'}")
+        print(f"{c:24} {e:10} {o:12} {g[0]:12} {'' if ok else 'DISAGREE'}")
     return 1 if bad else 0
 
 

@@ -33,7 +33,7 @@ A probe combines:
       and the runs must agree. OUTDIR/done.jsonl records finished probes; a
       rerun into the same OUTDIR skips them.
   hard.py print PLAN INDEX       print one probe
-  hard.py count                  number of probes in each plan
+  hard.py count [--plan PLAN]    number of probes in a plan
 """
 import argparse, concurrent.futures, itertools, json, os, pathlib, random, re, shutil, subprocess, sys, tempfile, time
 
@@ -237,8 +237,6 @@ class Probe:
         if (f["rplace"] == "same_code") != (f["wplace"] == "same_code"): return False
         for side, place in (("w", "rplace"), ("r", "wplace")):
             if f[place] == "main" and (f[side + "ctl1"] in THREAD_ONLY or f[side + "ctl2"] in THREAD_ONLY): return False
-        # A route made before the read must be made in the function that runs it.
-        if f["rplace"] in ("callee", "fnptr_callee") and False: return False
         return True
 
     def render(self):
@@ -281,7 +279,7 @@ class Probe:
             rbody = [f"int a = 0; {wpre}", f"a = {target}", wpost, 'ADBG_OBSERVE("a", a);']
         wbody = [f"int b = 0; {rpre}", rpost, f"{X}.store(1, {RLX});", 'ADBG_OBSERVE("b", b);']
 
-        def thread(place, body, name, args=""):
+        def thread(place, body, name):
             """(declarations, start statements, join statements)."""
             b = "\n".join(body)
             if place == "lambda": return "", [f"std::thread {name}([&] {{\n{b}\n}});"], [f"{name}.join();"]
@@ -398,7 +396,7 @@ def plan(name, seed=1):
     if name == "write":
         for rp, c1, c2, ptr in itertools.product(R_PLACES, CONTROL, CONTROL, PTR):
             f = dict(plain, rplace=rp, wctl1=c1, wctl2=c2, wptr=ptr,
-                     wplace="same_code" if rp == "same_code" else "lambda" if rp != "main" else "lambda")
+                     wplace="same_code" if rp == "same_code" else "lambda")
             out.append(f)
     elif name == "read":
         for wp, c1, c2, ptr in itertools.product(W_PLACES + ["same_code"], CONTROL, CONTROL, PTR):

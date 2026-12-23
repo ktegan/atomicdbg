@@ -22,7 +22,7 @@ other difference makes the run fail.
 """
 import argparse, concurrent.futures, hashlib, json, os, pathlib, re, subprocess, sys, tempfile, threading
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-import asm, axioms, litmus
+import asm, axioms, checker, litmus
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CATS = {"rc11": "rc11-cpp20.cat", "c++": "cpp20-promising.cat"}
@@ -65,19 +65,13 @@ def herd(path, cat, t=None, arch=None, work=None):
         if l.startswith("States "):
             n = int(l.split()[1])
             try:
-                states = {frozenset((names.get(k, k), v) for k, v in state(x)) for x in lines[i + 1:i + 1 + n]}
+                states = {frozenset((names.get(k, k), v) for k, v in litmus.state(x)) for x in lines[i + 1:i + 1 + n]}
             except ValueError:  # a symbolic value: it depends only on itself
                 return dict(error="a value out of thin air")
             pn = re.search(r"Positive: (\d+) Negative: (\d+)", r.stdout)
             return dict(states=states, undef=any(x.strip() in ("Undef", "Flag *undef*") for x in lines),
                         execs=pn and int(pn[1]) + int(pn[2]))
     return dict(error=(r.stderr or r.stdout).strip()[-300:])
-
-
-def state(text):
-    """'1:r0=0; x=1;' -> frozenset of (name, value)."""
-    return frozenset((k.strip().strip("[]"), int(v)) for k, v in
-                     (kv.split("=") for kv in text.strip().rstrip(";").split(";") if kv.strip()))
 
 
 def run_adbg(tests, model, work, check):
@@ -89,9 +83,8 @@ def run_adbg(tests, model, work, check):
     graphs = work / f"{tests[0][0]}.jsonl"
     graphs.unlink(missing_ok=True)
     try:
-        r = subprocess.run([str(ROOT / "adbg"), "check", str(f), "--std=c++23", "--bound", "-1", "--model", model,
-                            "--max-execs", "200000"] + (["--graphs", str(graphs)] if check else []),
-                           capture_output=True, text=True, timeout=TIMEOUT)
+        found, out, err = checker.check(f, "--std=c++23", "--bound", -1, "--model", model, "--max-execs", 200000,
+                                        *(["--graphs", graphs] if check else []), timeout=TIMEOUT)
     except subprocess.TimeoutExpired:  # run the tests one by one to find the slow ones
         graphs.unlink(missing_ok=True)
         if len(tests) == 1: return {tests[0][0]: dict(status="timeout", detail=f"no result after {TIMEOUT} s")}
@@ -101,16 +94,10 @@ def run_adbg(tests, model, work, check):
             res["_unreadable"] = res.get("_unreadable", 0) + r2.pop("_unreadable", 0)
             res.update(r2)
         return res
-    res, cur = {}, None
-    for l in r.stdout.splitlines():
-        if m := re.match(r"PASS  (\S+)  (\d+) executions \((.*)\)", l):
-            cur = res[m[1]] = dict(status="ok", states=set(), how=m[3], execs=int(m[2]))
-        elif m := re.match(r"FAIL  (\S+)  \((\w+),", l):
-            cur = res[m[1]] = dict(status=m[2])
-        elif m := re.match(r"INCOMPLETE  (\S+)", l):
-            cur = res[m[1]] = dict(status="incomplete")
-        elif cur is not None and "states" in cur and re.match(r"\s{8}\S.*;$", l):
-            cur["states"].add(state(l))
+    res = {}
+    for t, v in found.items():
+        res[t] = dict(status=v["status"], detail=v["detail"])
+        if v["status"] == "ok": res[t].update(states={litmus.state(o) for o in v["outcomes"]}, how=v["how"], execs=v["execs"])
     if check and graphs.exists():
         bad, res["_unreadable"] = CHECKERS.submit(check_graphs, str(graphs), set(res)).result()
         for t, msgs in bad.items(): res[t]["inconsistent"] = msgs
@@ -123,7 +110,7 @@ def run_adbg(tests, model, work, check):
             res["_unreadable"] = res.get("_unreadable", 0) + r2.pop("_unreadable", 0)
             res.update(r2)
     elif missing:
-        res[tests[0][0]] = dict(status="build_error", detail=(r.stderr + r.stdout)[-500:])
+        res[tests[0][0]] = dict(status="build_error", detail=(err + out)[-500:])
     return res
 
 
@@ -159,10 +146,6 @@ class Cache:
         return r
 
 
-def fmt(st):
-    return " ".join(f"{k}={v};" for k, v in sorted(st))
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("paths", nargs="+")
@@ -182,7 +165,7 @@ def main():
     a = ap.parse_args()
     if a.arch: a.model = a.arch
     cat = a.cat or (None if a.arch else CATS[a.model])
-    files = sorted(p for x in a.paths for p in ([pathlib.Path(x)] if x.endswith(".litmus") else pathlib.Path(x).rglob("*.litmus")))
+    files = litmus.find(a.paths)
     exp_file = pathlib.Path(a.expected or ROOT / f"validate/expected-{a.model}.txt")
     expected = {}
     if exp_file.exists():
@@ -206,10 +189,10 @@ def main():
     global CHECKERS
     CHECKERS = concurrent.futures.ProcessPoolExecutor(a.jobs)
     with CHECKERS, concurrent.futures.ThreadPoolExecutor(a.jobs) as ex, tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp:  # on disk: graphs are large
-        def herd_cached(tag, t, f):
+        def herd_cached(t, f):
             if (r := cache.get("herd", f)) is None: r = cache.put("herd", f, herd(f, cat, t, a.arch, pathlib.Path(tmp)))
             return r
-        hf = {tag: ex.submit(herd_cached, tag, t, f) for tag, (t, f, _) in tests.items()}
+        hf = {tag: ex.submit(herd_cached, t, f) for tag, (t, f, _) in tests.items()}
         adbg = {}
         for tag, (_, f, _) in tests.items():
             if (r := cache.get("adbg", f)) is not None: adbg[tag] = r
@@ -217,7 +200,7 @@ def main():
             old = json.loads(pathlib.Path(a.adbg_from).read_text())["results"]
             for tag, (t, f, _) in tests.items():
                 if tag not in adbg and not RMW.search(f.read_text()) and (r := old.get(t["name"])):
-                    adbg[tag] = dict(status=r["adbg_status"], states={state(x) for x in r["adbg"]}, how=r.get("adbg_how", "exhaustive"))
+                    adbg[tag] = dict(status=r["adbg_status"], states={litmus.state(x) for x in r["adbg"]}, how=r.get("adbg_how", "exhaustive"))
         tags = [t for t in tests if t not in adbg]
         chunks = [tags[i:i + CHUNK] for i in range(0, len(tags), CHUNK)]
         af = [ex.submit(run_adbg, [(t, tests[t][2]) for t in c], a.model, pathlib.Path(tmp), not a.no_check) for c in chunks]
@@ -234,8 +217,8 @@ def main():
         h, d, name = hres[tag], adbg.get(tag, dict(status="missing")), t["name"]
         results[name] = dict(file=str(f), adbg_status=d["status"], adbg_how=d.get("how", ""),
                              adbg_execs=d.get("execs"), herd_execs=h.get("execs"),
-                             adbg=sorted(fmt(x) for x in d.get("states", ())),
-                             herd=sorted(fmt(x) for x in h.get("states", ())))
+                             adbg=sorted(litmus.fmt(x) for x in d.get("states", ())),
+                             herd=sorted(litmus.fmt(x) for x in h.get("states", ())))
         if h.get("unsupported"): kind, info = "not_translated", h["error"]
         elif "error" in h: kind, info = "herd_error", h["error"]
         elif h["undef"]: kind, info = ("match", "") if d["status"] == "data_race" else ("race_missed", d["status"])
@@ -247,7 +230,7 @@ def main():
                 kind = "hardware_allows_more" if missing else "allows_more_than_hardware" if extra else "match"
             else:
                 kind = "unsound" if extra else "incomplete" if missing else "match"
-            info = "; ".join([f"atomicdbg only: {fmt(s)}" for s in extra] + [f"herd only: {fmt(s)}" for s in missing])
+            info = "; ".join([f"atomicdbg only: {litmus.fmt(s)}" for s in extra] + [f"herd only: {litmus.fmt(s)}" for s in missing])
             if d.get("how", "exhaustive") != "exhaustive": kind, info = "not_exhaustive", d["how"]
             if kind == "match" and not a.arch and None not in (d.get("execs"), h.get("execs")) and d["execs"] != h["execs"]:
                 kind, info = "count_differs", f"atomicdbg {d['execs']} executions, herd7 {h['execs']}"

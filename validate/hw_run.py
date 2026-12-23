@@ -10,14 +10,12 @@ atomicdbg allows under --model x86. If the hardware shows a state that
 atomicdbg forbids, the model has a bug. States that atomicdbg allows and the
 hardware never showed are listed as "allowed, not seen".
 """
-import argparse, json, os, pathlib, platform, re, shutil, subprocess, sys, tempfile
+import argparse, json, os, pathlib, platform, re, subprocess, sys, tempfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import litmus
 
 MACH = {"x86_64": "x86_64", "aarch64": "aarch64", "riscv64": "riscv"}
-
-
-def state(text):
-    return " ".join(sorted(f"{k.strip().strip('[]')}={int(v)};" for k, v in
-                           (kv.split("=") for kv in text.strip().rstrip(";").split(";") if kv.strip())))
 
 
 def run_litmus7(files, work, runs, size, jobs):
@@ -37,7 +35,7 @@ def run_litmus7(files, work, runs, size, jobs):
         elif l.startswith("Histogram"):
             hist = True
         elif hist and (m := re.match(r"(\d+)\s*[*:]>(.*)", l)):
-            cur[state(m[2])] = int(m[1])
+            cur[litmus.fmt(litmus.state(m[2]))] = int(m[1])
         else:
             hist = False
     return res, obs
@@ -57,8 +55,7 @@ def main():
     rep = json.loads(pathlib.Path(a.report).read_text())
     results = {k: v for k, v in rep["results"].items() if v["adbg_status"] == "ok"}
     if a.paths:
-        want = {pathlib.Path(p).stem for x in a.paths for p in
-                ([x] if x.endswith(".litmus") else pathlib.Path(x).rglob("*.litmus"))}
+        want = {p.stem for p in litmus.find(a.paths)}
         results = {k: v for k, v in results.items() if pathlib.Path(v["file"]).stem in want}
     names = sorted(results)
     seen, obs = {}, {}

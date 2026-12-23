@@ -22,11 +22,11 @@ structs, lambdas capturing by reference, struct fields, heap objects, struct
 copies, threads that do or do not pass results on, and dependencies through a
 join.
 """
-import argparse, concurrent.futures, json, os, pathlib, random, re, subprocess, sys, tempfile, threading, time
+import argparse, concurrent.futures, json, os, pathlib, random, subprocess, sys, threading, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "validate"))
-import litmus
+import checker, litmus
 
 ADBG = ROOT / "adbg"
 MAIN = pathlib.Path(os.environ.get("ADBG_CORPUS_ROOT", ROOT))  # checkout whose build/ holds the corpora
@@ -152,7 +152,7 @@ class Gen:
         self.features.add("helper")
         return [f"h{n}({args});"]
 
-    def thread_code(self, t, loc, res, obs=None):
+    def thread_code(self, loc, res, obs=None):
         ctx = {"loc": loc, "regs": [], "nreg": [0], "res": res, "obs": obs}
         self.budget = self.r.randint(2, 4)
         body = self.block(ctx, 0, self.r.randint(2, 5))
@@ -228,7 +228,7 @@ class Gen:
             code = t - 1 if same else t
             if style == "lambda":
                 if not same:
-                    decl, body, regs = self.thread_code(t, self.loc_main, "out" if reports else None, obs)
+                    decl, body, regs = self.thread_code(self.loc_main, "out" if reports else None, obs)
                     if not reports: body += [f"(void){x};" for x in regs]
                     spawns.append(f"auto f{t} = [&](int *out) {{ {decl}\n    " + "\n    ".join(body) + "\n    (void)out;\n  };")
                 spawns.append(f"thread t{t}(f{code}, {res_name or 'nullptr'});")
@@ -240,7 +240,7 @@ class Gen:
                 joins.append(f"{self.pthread('join')}(t{t}, nullptr);")
             else:
                 loc = lambda i: f"(*a->p[{i}])"
-                decl, body, regs = self.thread_code(t, loc, "a->res" if reports else None, obs)
+                decl, body, regs = self.thread_code(loc, "a->res" if reports else None, obs)
                 if not reports: body += [f"(void){x};" for x in regs]
                 if r.random() < 0.2:  # a store by the destructor of a thread-specific value
                     self.features.add("key_destructor")
@@ -257,7 +257,7 @@ class Gen:
                 spawns.append(f"pthread_t t{t}; {self.pthread('create')}(&t{t}, nullptr, entry{t}, {arg});")
                 joins.append(f"{self.pthread('join')}(t{t}, nullptr);")
             if reports: observe += [f'ADBG_OBSERVE("t{t}_{k}", res{t}[{k}]);' for k in range(4)]
-        decl, body, regs = self.thread_code(0, self.loc_main, "res0") if not chain and r.random() < 0.6 else ("", [], [])
+        decl, body, regs = self.thread_code(self.loc_main, "res0") if not chain and r.random() < 0.6 else ("", [], [])
         test.insert(0, "int res0[4] = {0, 0, 0, 0};")
         test += spawns
         test += [decl] + body
@@ -280,33 +280,13 @@ class Gen:
 
 # ---------------------------------------------------------------- running
 
-def parse(out):
-    """{test: dict(status, execs, how, outcomes, analysis)} from adbg check's output."""
-    res, cur = {}, None
-    for l in out.splitlines():
-        if m := re.match(r"PASS  (\S+)  (\d+) executions \((.*)\)", l):
-            cur = res[m[1]] = dict(status="ok", execs=int(m[2]), how=m[3], outcomes=[], analysis=None)
-        elif m := re.match(r"(FAIL|INCOMPLETE)  (\S+)  \((\w+)", l):
-            cur = res[m[2]] = dict(status=m[3] if m[1] == "FAIL" else "incomplete", detail="", outcomes=[])
-        elif m := re.match(r"INCOMPLETE  (\S+)", l):
-            cur = res[m[1]] = dict(status="incomplete", detail="", outcomes=[])
-        elif cur is not None and re.match(r"\s{8}\S.*;$", l):
-            cur["outcomes"].append(" ".join(sorted(l.split())))
-        elif cur is not None and (m := re.match(r"\s+promise analysis: (\d+) reads need no.*?, (\d+) may, (\d+) not covered", l)):
-            cur["analysis"] = tuple(map(int, m.groups()))
-        elif cur is not None and cur["status"] != "ok" and not cur["detail"]:
-            cur["detail"] = l.strip()
-    for v in res.values(): v["outcomes"] = sorted(v["outcomes"])
-    return res
-
-
 def adbg_check(src, extra, env, timeout=RUN_TIMEOUT):
     try:
-        r = subprocess.run([sys.executable, str(ADBG), "check", str(src), "--std=c++23", "--model", "c++", *extra],
-                           capture_output=True, text=True, timeout=timeout, env=env)
+        res, out, err = checker.check(src, "--std=c++23", "--model", "c++", *extra, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return None, "timeout"
-    return parse(r.stdout), r.stdout + r.stderr
+    for v in res.values(): v["outcomes"] = sorted(" ".join(sorted(o.split())) for o in v["outcomes"])
+    return res, out + err
 
 
 def compare(fast, slow):

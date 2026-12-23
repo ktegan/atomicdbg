@@ -97,6 +97,23 @@ def weaken_crlf_utf8():
         shutil.rmtree(tmp)
 
 
+def weaken_leaves_only_sources():
+    # the printed copy has every change, and nothing else stays in the temporary directory
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="adbg-test-"))
+    try:
+        (tmp / "t").mkdir()
+        (tmp / "mp.cpp").write_text("#include <atomicdbg.h>\n#include <atomic>\n#include <thread>\n"
+                                    "ADBG_TEST(mp) {\n  std::atomic<int> f{0};\n  int d = 0;\n"
+                                    "  std::thread t([&] { d = 1; f.store(1, std::memory_order_seq_cst); });\n"
+                                    '  if (f.load(std::memory_order_acquire)) ADBG_ASSERT(d == 1, "stale");\n  t.join();\n}\n')
+        rc, out = adbg("weaken", tmp / "mp.cpp", env={"TMPDIR": str(tmp / "t")})
+        left = [p for p in (tmp / "t").rglob("*") if p.is_file()]
+        return (rc == 0 and [p.name for p in left] == ["mp.cpp"] and str(left[0].parent) in out
+                and "f.store(1, std::memory_order_release)" in left[0].read_text()), out + "\n" + "\n".join(map(str, left))
+    finally:
+        shutil.rmtree(tmp)
+
+
 def uninstrumented_warning():
     # The relaxed publish runs in code built without the pass: adbg must say so.
     d = FIX / "extlib"
@@ -176,10 +193,12 @@ def promise_events_limit():
 
 
 def analysis(test, *extra, env=None):
-    f = ROOT / "tests" / "tools" / "analysis" / "analysis.cpp"
-    r = subprocess.run([sys.executable, str(ADBG), "check", str(f), "--test", test, "--model", "c++", "--bound", "-1", *extra],
-                       capture_output=True, text=True, timeout=1200, env={**os.environ, **(env or {})})
-    return r.stdout + r.stderr
+    return adbg("check", FIX / "analysis" / "analysis.cpp", "--test", test, "--model", "c++", "--bound", -1, *extra, env=env)[1]
+
+
+def observed(out, b):
+    """Whether the outcome a=1, b=B is in the output, in either order."""
+    return f"a=1; b={b};" in out or f"b={b}; a=1;" in out
 
 
 def analysis_seqlock():
@@ -215,7 +234,7 @@ def analysis_thread_exit():
     # pointers from pthread_join and thread_local destructors are followed
     a, b = analysis("join_result"), analysis("thread_local_dtor")
     return ("PASS  join_result" in a and "0 reads need no later writes' values" in a and "PASS  thread_local_dtor" in b
-            and "a=1; b=2;" in b.replace("b=2; a=1;", "a=1; b=2;")), a + b
+            and observed(b, 2)), a + b
 
 
 def analysis_unmodelled_code():
@@ -227,7 +246,7 @@ def analysis_unmodelled_code():
                       ("exception_ptr_caught", "-O0"), ("call_once_body", "-O1")):
         r = analysis(test, "--opt=" + opt)
         out += r
-        if f"PASS  {test}" not in r or "a=1; b=2;" not in r.replace("b=2; a=1;", "a=1; b=2;"): return False, out
+        if f"PASS  {test}" not in r or not observed(r, 2): return False, out
     return True, out
 
 
@@ -244,14 +263,14 @@ def analysis_caught_pointer():
     for opt in ("-O0", "-O2"):
         _, r = adbg("check", f, "--model", "c++", "--bound", -1, "--opt=" + opt, "--fail-if-not-safe")
         out += r
-        if "PASS  caught_pointer" not in r or "a=1; b=2;" not in r.replace("b=2; a=1;", "a=1; b=2;"): return False, out
+        if "PASS  caught_pointer" not in r or not observed(r, 2): return False, out
     return True, out
 
 
 def analysis_keep_before_unknown_code():
     # a read with a known write that another thread reads is covered, whatever runs after it
     out = analysis("keep_before_unknown_code", "--fail-if-not-safe")
-    return "PASS  keep_before_unknown_code" in out and "a=1; b=2;" in out.replace("b=2; a=1;", "a=1; b=2;"), out
+    return "PASS  keep_before_unknown_code" in out and observed(out, 2), out
 
 
 def analysis_pointers_from_outside():
@@ -270,7 +289,7 @@ def analysis_join_and_asm():
     out = ""
     for t in ("store_after_join", "both_store_after_join", "pointer_through_asm"):
         out += (r := analysis(t, "--opt=-O2"))
-        if f"PASS  {t}" not in r or "a=1; b=1;" not in r.replace("b=1; a=1;", "a=1; b=1;"): return False, out
+        if f"PASS  {t}" not in r or not observed(r, 1): return False, out
     return True, out
 
 
@@ -337,7 +356,7 @@ def analysis_library_and_integer_pointers():
         a, b = analysis("library_and_integer_pointers", "--opt=" + opt), analysis("integer_pointer_flow", "--opt=" + opt)
         out += a + b
         if ("1 reads need no later writes' values, 0 may, 0 not covered" not in a or "PASS  integer_pointer_flow" not in b
-                or "a=1; b=2;" not in b.replace("b=2; a=1;", "a=1; b=2;")): return False, out
+                or not observed(b, 2)): return False, out
     return True, out
 
 
@@ -412,16 +431,17 @@ def checkpoint_resume():
 
 
 def jobs_workers_end():
-    # --jobs workers end with their explorer, and the search ends when a worker dies
+    # the search ends when adbg is killed, --jobs workers end with their explorer, and the search ends when a worker dies
     f = ROOT / "examples" / "seqlock_test.cpp"
     args = ["check", f, "--test", "seqlock_with_fences", "--model", "c++", "--granule", "1", "--jobs", "3"]
     adbg(*args[:6], "--bound", "0")  # compiles the test
 
     ok, out = True, ""
-    for victim in ("explorer", "worker"):
+    for victim in ("adbg", "explorer", "worker"):
         p, explorer, workers = start_search(args, 3)
         try:
-            if victim == "explorer": os.kill(p.pid, signal.SIGTERM)
+            if victim == "adbg": os.kill(p.pid, signal.SIGKILL)
+            elif victim == "explorer": os.kill(p.pid, signal.SIGTERM)
             else: os.kill(workers[1], signal.SIGKILL)
             try: got = p.communicate(timeout=30)[0]  # a live worker keeps the pipe open
             except subprocess.TimeoutExpired: ok, got = False, f"still running after the {victim} died\n"
@@ -448,7 +468,7 @@ def nothing_left_running():
     return not left, "\n".join(left)
 
 CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
-         weaken_cost, weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
+         weaken_cost, weaken_crlf_utf8, weaken_leaves_only_sources, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, graphs_consistent_locks, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,

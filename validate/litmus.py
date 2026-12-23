@@ -5,7 +5,7 @@ int accesses, locals and control flow. Kernel-style tests (READ_ONCE,
 smp_mb, spin_lock, ...) follow the Linux kernel model, not C++, and are
 rejected.
 """
-import re
+import pathlib, re
 
 KERNEL = re.compile(r"\b(READ_ONCE|WRITE_ONCE|smp_\w+|spin_\w+|rcu_\w+|synchronize_rcu|xchg\w*|cmpxchg\w*|atomic_(add|sub|inc|dec)(_\w+)?\b(?!_explicit))")
 VALUE = re.compile(r"(-?\d+)")
@@ -148,6 +148,29 @@ def translate(t, tag):
             raise Unsupported(f"location {o}")
     out.append("}")
     return "\n".join(out)
+
+
+def find(paths):
+    """The .litmus files among paths and below the directories among them."""
+    return sorted(p for x in map(pathlib.Path, paths) for p in ([x] if x.suffix == ".litmus" else x.rglob("*.litmus")))
+
+
+def state(text):
+    """'1:r0=0; [x]=1;' -> frozenset of (name, value)."""
+    return frozenset((k.strip().strip("[]"), int(v)) for k, v in (kv.split("=") for kv in text.split(";") if kv.strip()))
+
+
+def fmt(st):
+    """The inverse of state(), sorted by name."""
+    return " ".join(f"{k}={v};" for k, v in sorted(st))
+
+
+def holds(cond, states):
+    """Whether some state satisfies a final condition (without its quantifier)."""
+    e = re.sub(r"\[?((?:\d+:)?[A-Za-z_]\w*)\]?\s*(!?=)\s*(-?\d+)",
+               lambda m: f"(s[{m[1]!r}] {'!=' if m[2] == '!=' else '=='} {m[3]})", cond)
+    e = e.replace("/\\", " and ").replace("\\/", " or ").replace("~", " not ")
+    return any(eval(e, {"__builtins__": {}}, {"s": dict(s)}) for s in states)
 
 
 PRELUDE = "#include <stdatomic.h>\n#include <atomicdbg.h>\n#include <thread>\n"

@@ -17,26 +17,18 @@ import json, os, pathlib, re, shlex, subprocess, sys, threading, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADBG = ROOT / "adbg"
-sys.path.insert(0, str(ROOT / "tests"))
-import tools
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "validate")]
+import checker, tools
 
 
 def check(f, extra=()):
-    """Runs `adbg check`; returns {test: status}."""
+    """Runs `adbg check`; returns ({test: status}, end of the output)."""
     try:
-        r = subprocess.run([sys.executable, str(ADBG), "check", str(f), "--quiet", *extra],
-                           capture_output=True, text=True, timeout=600)
+        res, out, err = checker.check(f, "--quiet", *extra)
     except subprocess.TimeoutExpired:
         return {}, "timed out after 600 s"
-    got = {}
-    for line in r.stdout.splitlines():
-        m = re.match(r"(PASS|FAIL|INCOMPLETE)  (\w+)(?:  (.*))?", line)
-        if not m: continue
-        rest = m[3] or ""
-        if m[1] == "PASS": got[m[2]] = "exhaustive" if "(exhaustive)" in rest else "cut_off" if "not exhaustive" in rest else "bounded"
-        elif m[1] == "INCOMPLETE": got[m[2]] = "incomplete"
-        else: got[m[2]] = re.match(r"\((\w+)", rest)[1]
-    return got, (r.stderr or r.stdout).strip()[-300:]
+    ok = lambda how: "exhaustive" if how == "exhaustive" else "cut_off" if "not exhaustive" in how else "bounded"
+    return {t: ok(r["how"]) if r["status"] == "ok" else r["status"] for t, r in res.items()}, (err or out).strip()[-300:]
 
 
 def matches(status, want):

@@ -11,7 +11,7 @@
 The core commands print text and can write JSON (--json). Graphical views are
 produced separately from that JSON by ui/render.py.
 """
-import argparse, collections, hashlib, json, os, pathlib, platform, re, shutil, signal, subprocess, sys, tempfile, time
+import argparse, collections, ctypes, hashlib, json, os, pathlib, platform, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent
 BUILD = ROOT / "build"
@@ -112,8 +112,8 @@ def resolve_spec(spec, files):
 
 def ignore_specs(args):
     """--ignore specs, then those of --ignore-file (one per line, # starts a comment)."""
-    specs = list(getattr(args, "ignore", None) or [])
-    if getattr(args, "ignore_file", None):
+    specs = list(args.ignore or [])
+    if args.ignore_file:
         for line in pathlib.Path(args.ignore_file).read_text().splitlines():
             line = line.split("#")[0].strip()
             if line: specs.append(line)
@@ -125,19 +125,28 @@ def runtime_args(args):
          "--stale-repeat", str(args.stale_repeat), "--spurious", str(args.spurious), "--promise-events", str(args.promise_events), "--granule", str(args.granule),
          "--timeout", str(args.timeout)]
     if args.time: a += ["--time", str(args.time)]
-    if getattr(args, "jobs", 1) > 1: a += ["--jobs", str(args.jobs)]
-    if getattr(args, "checkpoint", None):
+    if args.jobs > 1: a += ["--jobs", str(args.jobs)]
+    if args.checkpoint:
         a += ["--checkpoint", str(pathlib.Path(args.checkpoint).resolve()), "--checkpoint-every", str(args.checkpoint_every)]
     if args.test: a += ["--test", args.test]
     if args.random: a += ["--random", str(args.random), "--seed", str(args.seed)]
     if args.json: a += ["--json", args.json]
-    if getattr(args, "graphs", None): a += ["--graphs", args.graphs]
+    if args.graphs: a += ["--graphs", args.graphs]
     if args.quiet: a.append("--quiet")
-    if getattr(args, "stats", False): a.append("--stats")
-    if getattr(args, "no_promise_analysis", False): a.append("--no-promise-analysis")
-    if getattr(args, "fail_if_not_safe", False): a.append("--fail-if-not-safe")
+    if args.stats: a.append("--stats")
+    if args.no_promise_analysis: a.append("--no-promise-analysis")
+    if args.fail_if_not_safe: a.append("--fail-if-not-safe")
     for spec in ignore_specs(args): a += ["--ignore", spec]
     return a
+
+
+def spawn(cmd, **kw):
+    """Starts a test binary that gets SIGTERM when this process dies, even by SIGKILL."""
+    libc, parent = ctypes.CDLL(None), os.getpid()
+    def die_with_parent():
+        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+        if os.getppid() != parent: os._exit(1)
+    return subprocess.Popen(cmd, preexec_fn=die_with_parent, **kw)
 
 
 def cmd_check(args):
@@ -149,7 +158,7 @@ def cmd_check(args):
     extra = []
     if getattr(args, "hb", None):
         extra = ["--hb", resolve_spec(args.hb[0], files), resolve_spec(args.hb[1], files)]
-    p = subprocess.Popen([str(exe), *runtime_args(args), *extra])
+    p = spawn([str(exe), *runtime_args(args), *extra])
     # SIGINT and SIGTERM go to the test binary, which saves its --checkpoint first.
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda s, _: p.send_signal(s))
@@ -160,7 +169,7 @@ def cmd_explain(args):
     sys.path.insert(0, str(ROOT / "validate"))
     import explain
     if len(args.files) == 1 and args.files[0].endswith(".json"):
-        report = pathlib.Path(args.files[0])
+        g = json.loads(pathlib.Path(args.files[0]).read_text())
     else:
         with tempfile.TemporaryDirectory() as tmp:
             args.json, args.quiet = str(pathlib.Path(tmp) / "r.json"), True
@@ -168,7 +177,6 @@ def cmd_explain(args):
             report = pathlib.Path(args.json)
             if not report.exists(): sys.exit("adbg: no report was written")
             g = json.loads(report.read_text())
-    if args.files[0].endswith(".json"): g = json.loads(report.read_text())
     if g.get("tests", 1) > 1: sys.exit(f"adbg: explain needs one test: choose one of the {g['tests']} with --test")
     if g.get("result") == "incomplete": sys.exit(f"adbg: nothing to explain: every execution was cut off ({g.get('message', '')})")
     if g.get("status", "ok") == "ok":
@@ -203,25 +211,24 @@ def cmd_stress(args):
         return subprocess.run([exe, *a]).returncode
 
 
-def reorder_json(file, args, extra=()):
+def reorder_cmd(file, args, *options):
     build_tool()
-    cmd = [str(REORDER), "--json", str(file), *extra, "--", "-std=" + args.std, "-DATOMICDBG",
-           "-I", str(ROOT / "include"), *[f"-I{i}" for i in args.include], *[f"-D{d}" for d in args.define]]
-    r = run(cmd, quiet=True)
-    return json.loads(r.stdout)
+    return [str(REORDER), str(file), *options, "--", "-std=" + args.std, "-DATOMICDBG", "-I", str(ROOT / "include"),
+            *[f"-I{i}" for i in args.include], *[f"-D{d}" for d in args.define]]
+
+
+def reorder_json(file, args, *options):
+    return json.loads(run(reorder_cmd(file, args, "--json", *options), quiet=True).stdout)
 
 
 def cmd_reorder(args):
-    build_tool()
-    cmd = [str(REORDER), str(pathlib.Path(args.file).resolve())]
-    if args.func: cmd += ["--func", args.func]
-    if args.json: cmd += ["--json-out", args.json]
-    if args.all_plain: cmd.append("--all-plain")
-    if args.no_inline: cmd.append("--no-inline")
-    for q in args.query or []: cmd += ["--query", q]
-    cmd += ["--", "-std=" + args.std, "-DATOMICDBG", "-I", str(ROOT / "include"),
-            *[f"-I{i}" for i in args.include], *[f"-D{d}" for d in args.define]]
-    return subprocess.run(cmd).returncode
+    opts = []
+    if args.func: opts += ["--func", args.func]
+    if args.json: opts += ["--json-out", args.json]
+    if args.all_plain: opts.append("--all-plain")
+    if args.no_inline: opts.append("--no-inline")
+    for q in args.query or []: opts += ["--query", q]
+    return subprocess.run(reorder_cmd(pathlib.Path(args.file).resolve(), args, *opts)).returncode
 
 
 # Weaker alternatives per operation kind, weakest first.
@@ -273,12 +280,17 @@ def code_change(a, b):
 
 def cmd_weaken(args):
     build_tool()
+    with tempfile.TemporaryDirectory(prefix="adbg-weaken-") as work:
+        return weaken(args, pathlib.Path(work))
+
+
+def weaken(args, work):
     files = [pathlib.Path(f).resolve() for f in args.files]
     targets = [pathlib.Path(f).resolve() for f in (args.target or [])] or files
     # Parse the test files: templates in the targets are only instantiated there.
     sites, seen = [], set()
     for f in files:
-        for s in reorder_json(f, args, ["--sites"])["sites"]:
+        for s in reorder_json(f, args, "--sites")["sites"]:
             key = (pathlib.Path(s["file"]).resolve(), s["offset"], s["implicit"], s["line"])
             if key[0] in targets and key not in seen:
                 seen.add(key)
@@ -287,7 +299,6 @@ def cmd_weaken(args):
     sites = [s for s in sites if not s["implicit"]]
     if not sites:
         print("no explicit memory_order arguments found")
-    work = pathlib.Path(tempfile.mkdtemp(prefix="adbg-weaken-"))
     # The sources are copied into `work` with their relative layout, so that
     # includes (relative or through -I below the common root) find the copies.
     root = pathlib.Path(os.path.commonpath([str(p.parent) for p in set(files) | set(targets)]))
@@ -319,10 +330,11 @@ def cmd_weaken(args):
     def passes(extra=()):
         """(passed, output); a run that did not finish its search does not pass."""
         exe = compile_test(materialize(), inc_args, work)
-        r = subprocess.run([str(exe), *runtime_args(inc_args), *extra], capture_output=True, text=True)
-        lines = [l for l in r.stdout.splitlines() if l.startswith("PASS")]
+        p = spawn([str(exe), *runtime_args(inc_args), *extra], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        out = p.communicate()[0]
+        lines = [l for l in out.splitlines() if l.startswith("PASS")]
         complete = all("(exhaustive" in l and "pruned" not in l for l in lines)
-        return r.returncode == 0 and complete, r.stdout
+        return p.returncode == 0 and complete, out
 
     cov = work / "coverage.txt"
     ok, out = passes(["--coverage", str(cov)])
@@ -395,13 +407,15 @@ def cmd_weaken(args):
     if changed:
         print("\nNote: only behaviour exercised by the tests is checked. Re-run with a larger --bound to gain confidence.\n"
               "The search changes one order at a time, so other combinations may be cheaper.")
+    if changed: materialize()
     if args.write and changed:
-        materialize()
         for t in targets:
             shutil.copy(copy(t), t)
         print("sources updated in place")
     elif changed:
-        print(f"weakened sources: {work / 'src'}")
+        out = tempfile.mkdtemp(prefix="adbg-weakened-")
+        shutil.copytree(work / "src", out, dirs_exist_ok=True)
+        print(f"weakened sources: {out}")
     return 0
 
 

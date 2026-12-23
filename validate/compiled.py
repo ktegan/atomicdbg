@@ -77,10 +77,7 @@ def convert(arch, lines):
         if arch == "aarch64":
             ins, _, ops = l.partition("\t") if "\t" in l else l.partition(" ")
             ops = re.sub(r"\b([wx]\d+|wzr|xzr)\b", lambda m: m[1].upper(), ops.replace(" ", ""))
-            if ins in ("b", "cbz", "cbnz", "tbz", "tbnz") or ins.startswith("b."):
-                out.append(f"{ins.upper()} {ops}")
-            else:
-                out.append(f"{ins.upper()} {ops}")
+            out.append(f"{ins.upper()} {ops}")
         elif arch == "riscv":
             ins, _, ops = l.replace("\t", " ").partition(" ")
             ops = ",".join(RV_ABI.get(x.strip(), x.strip()) for x in re.split(r",", ops))
@@ -118,7 +115,6 @@ def to_litmus(t, arch, fns, regs):
     rows = max(len(c) for c in cols)
     width = [max(len(x) for x in c) + 1 for c in cols]
     body = [" " + "|".join(f" {(c[i] if i < len(c) else ''):<{w}}" for c, w in zip(cols, width)) + ";" for i in range(rows)]
-    outs = " ".join(f"int out_{n}_{r};" for n in regs for r in regs[n])  # declared for herd's typing
     return (f"{HEAD[arch]} {t['name']}\n{{\n{' '.join(inits)}\n}}\n" + "\n".join(body) +
             f"\nlocations [{'; '.join(locs)};]\n{t['kind']} ({re.sub(r'(\d+):(\w+)', r'out_\1_\2', t['cond'])})\n")
 
@@ -171,7 +167,7 @@ def main():
     a = ap.parse_args()
     report = json.loads(pathlib.Path(a.report).read_text())
     rep = report["results"]
-    files = [p for x in a.paths for p in ([pathlib.Path(x)] if x.endswith(".litmus") else sorted(pathlib.Path(x).rglob("*.litmus")))]
+    files = litmus.find(a.paths)
     norm = lambda s: " ".join(sorted(s.split()))
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(a.keep or tmp)

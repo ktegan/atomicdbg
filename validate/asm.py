@@ -3,10 +3,10 @@ and RISC-V litmus tests with the standard mappings of C++ atomics, as GCC and
 Clang compile them (https://www.cl.cam.ac.uk/~pes20/cpp/cpp0xmappings.html):
 
   AArch64: load relaxed LDR, acquire/seq_cst LDAR; store relaxed STR,
-           release/seq_cst STLR; fence acquire DMB ISHLD, others DMB ISH;
+           release/seq_cst STLR; fence acquire DMB ISHLD, relaxed nothing, others DMB ISH;
            RMWs as LSE SWP/LDADD with A/L by order.
   x86-64:  loads and non-seq_cst stores MOV; seq_cst store XCHG; seq_cst
-           fence MFENCE, other fences nothing; RMWs XCHG / LOCK XADD.
+           fence MFENCE, other fences nothing; exchange XCHG (herd7 has no XADD).
   RISC-V:  load acquire lw; fence r,rw; seq_cst load fence rw,rw; lw; fence r,rw;
            store release fence rw,w; sw; seq_cst store the same;
            fence acquire fence r,rw, release fence rw,w, acq_rel fence.tso,
@@ -56,7 +56,7 @@ def aarch64(n, code, locs):
     regs, lines = {}, []
     for op in code:
         if op["k"] == "fence":
-            lines.append("DMB ISHLD" if op["o"] in ("acquire", "consume") else "DMB ISH")
+            if op["o"] != "relaxed": lines.append("DMB ISHLD" if op["o"] in ("acquire", "consume") else "DMB ISH")
             continue
         a = addr[op["x"]]
         if "r" in op: regs[op["r"]] = f"X{len(regs)}"
@@ -75,7 +75,7 @@ def aarch64(n, code, locs):
 X86_REGS = ["eax", "ebx", "ecx", "edx", "esi", "edi", "r8d", "r9d"]
 
 
-def x86(n, code, locs):
+def x86(_n, code, _locs):
     regs, lines = {}, []
     for op in code:
         if op["k"] == "fence":
@@ -128,7 +128,6 @@ def translate(t, arch):
     cols, inits, names = [], [], {}
     for n, params, body in t["threads"]:
         locs = [v for _, v in params]
-        if any("*" in ty for ty, _ in params if False): pass
         lines, init, regs = fn(n, ops(body), locs)
         cols.append([f"P{n}"] + lines)
         if init: inits.append(init)
@@ -148,5 +147,5 @@ def translate(t, arch):
     cond = t["cond"]
     for c, a in back.items(): cond = re.sub(rf"\b{re.escape(c)}\b", a, cond)
     text = f"{head} {t['name']}\n{{\n{' '.join(inits)}\n}}\n" + "\n".join(body) + \
-           f"\nlocations [{'; '.join(obs)};]\n{t['kind'].replace('~', '~')} {cond}\n"
+           f"\nlocations [{'; '.join(obs)};]\n{t['kind']} {cond}\n"
     return text, names

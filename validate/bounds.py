@@ -77,13 +77,6 @@ def imm_allows(src, expr, work):
     return False if r.returncode == 0 and "No errors were detected" in r.stdout + r.stderr else None
 
 
-def holds(t, states):
-    """Whether some state satisfies the test's condition."""
-    names = lambda s: {(f"out_{k.replace(':', '_')}" if ":" in k else "f_" + k): v for k, v in s}
-    e = c_expr(t["cond"]).replace("&&", " and ").replace("||", " or ").replace("!(", " not (")
-    return any(eval(e, {"__builtins__": {}}, names(s)) for s in states)
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", default=[str(ROOT / "validate/models")])
@@ -93,7 +86,7 @@ def main():
     ap.add_argument("--report", help="write every test's states and verdicts as JSON")
     a = ap.parse_args()
     herd7, genmc = shutil.which("herd7"), GENMC.exists()
-    files = sorted(p for x in a.paths for p in ([pathlib.Path(x)] if x.endswith(".litmus") else pathlib.Path(x).rglob("*.litmus")))
+    files = litmus.find(a.paths)
     tests, arm, skipped = {}, {}, 0
     for f in files:
         text = f.read_text()
@@ -125,7 +118,7 @@ def main():
         done = {}
         if a.adbg_from:
             old = json.loads(pathlib.Path(a.adbg_from).read_text())["results"]
-            done = {g: dict(status=r["adbg_status"], states={herd_diff.state(x) for x in r["adbg"]}, how=r["adbg_how"])
+            done = {g: dict(status=r["adbg_status"], states={litmus.state(x) for x in r["adbg"]}, how=r["adbg_how"])
                     for g, t in tests.items() if (r := old.get(t["name"]))}
         if herd7:
             for f, want in arm.items():
@@ -171,24 +164,24 @@ def main():
         if "error" in up: n["herd7 error"] += 1
         elif up and not unevaluated:
             if extra := states - up["states"]:
-                bad.append(f"{name}: not allowed by the C++20 axioms: " + "; ".join(map(herd_diff.fmt, extra)))
+                bad.append(f"{name}: not allowed by the C++20 axioms: " + "; ".join(map(litmus.fmt, extra)))
             n["states only the C++20 axioms allow"] += len(up["states"] - states)
         if i:
             if i["outside"] is None: bad.append(f"{name}: no answer from GenMC")
             elif i["outside"]: bad.append(f"{name}: IMM allows a state atomicdbg does not")
             for s, ok in i["beyond"].items():
                 if ok is None:
-                    bad.append(f"{name}: no answer from GenMC for {herd_diff.fmt(s)}")
+                    bad.append(f"{name}: no answer from GenMC for {litmus.fmt(s)}")
                     continue
                 n["states beyond RC11 that IMM allows" if ok else "states beyond RC11 that IMM forbids"] += 1
-        got = {"c++": holds(t, states)}
+        got = {"c++": litmus.holds(t["cond"], states)}
         if t["expect"]:
             low = found["rc11"][g]
-            got["rc11"] = holds(t, low["states"]) if low["status"] == "ok" else None
+            got["rc11"] = litmus.holds(t["cond"], low["states"]) if low["status"] == "ok" else None
             for c in CATS:
                 if (g, c) not in cats: continue
                 h = cats[g, c]
-                v = holds(t, h["states"]) if "states" in h else None
+                v = litmus.holds(t["cond"], h["states"]) if "states" in h else None
                 if c == "rc11" and v != got[c]: bad.append(f"{name}: rc11-cpp20.cat and atomicdbg --model rc11 differ")
                 got[c] = v
             if i: got["imm"] = i["cond"]
@@ -197,9 +190,9 @@ def main():
                     n["verdicts"] += 1
                     have = {True: "A", False: "F", None: "none"}[got[m]]
                     if have != want: bad.append(f"{name}: {m} gives {have}, expected {want}")
-        report[name] = dict(verdicts=got, states=sorted(map(herd_diff.fmt, states)),
-                            beyond_rc11={herd_diff.fmt(s): ok for s, ok in i["beyond"].items()} if i else None,
-                            axioms_only=sorted(map(herd_diff.fmt, up["states"] - states)) if "states" in up else None)
+        report[name] = dict(verdicts=got, states=sorted(map(litmus.fmt, states)),
+                            beyond_rc11={litmus.fmt(s): ok for s, ok in i["beyond"].items()} if i else None,
+                            axioms_only=sorted(map(litmus.fmt, up["states"] - states)) if "states" in up else None)
     if a.report: pathlib.Path(a.report).write_text(json.dumps(report, indent=1))
     print(f"{len(tests)} tests, {skipped} not translated")
     for k, v in sorted(n.items()): print(f"  {k}: {v}")

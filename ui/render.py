@@ -86,7 +86,7 @@ def render_check(d):
                       f'orient="auto"><path d="M0,0L10,5L0,10z" style="fill:var(--{t})"/></marker>' for t in ("rf", "sw", "mo"))
     svg = (f'<svg width="{len(tids) * W + 20}" height="{y(len(shown)) + 10}"><defs>{markers}</defs>'
            + "".join(parts) + "</svg>")
-    status = "PASS" if d["result"] == "pass" else f'FAIL ({d["status"]})'
+    status = {"pass": "PASS", "incomplete": "INCOMPLETE"}.get(d["result"]) or f'FAIL ({d["status"]})'
     head = (f'<h1>{esc(d["test"])}: <span class="{"" if d["result"] == "pass" else "bad"}">{status}</span></h1>'
             f'<div>{esc(d["message"])}</div>'
             f'<div class="muted">{d["executions"]} executions, preemption bound {d["preemption_bound"]}'
