@@ -19,6 +19,7 @@
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "PromiseAnalysis.h"
+#include "../runtime/abi.h"
 #include <set>
 
 using namespace llvm;
@@ -72,6 +73,16 @@ struct InlineAtomicHelpers : PassInfoMixin<InlineAtomicHelpers> {
   }
 };
 
+// The pass hands LLVM's operation codes to the runtime.
+static_assert(int(AtomicRMWInst::Xchg) == adbg::RmwXchg && int(AtomicRMWInst::Add) == adbg::RmwAdd &&
+              int(AtomicRMWInst::Sub) == adbg::RmwSub && int(AtomicRMWInst::And) == adbg::RmwAnd &&
+              int(AtomicRMWInst::Nand) == adbg::RmwNand && int(AtomicRMWInst::Or) == adbg::RmwOr &&
+              int(AtomicRMWInst::Xor) == adbg::RmwXor && int(AtomicRMWInst::Max) == adbg::RmwMax &&
+              int(AtomicRMWInst::Min) == adbg::RmwMin && int(AtomicRMWInst::UMax) == adbg::RmwUMax &&
+              int(AtomicRMWInst::UMin) == adbg::RmwUMin && int(AtomicRMWInst::FAdd) == adbg::RmwFAdd &&
+              int(AtomicRMWInst::FSub) == adbg::RmwFSub && int(AtomicRMWInst::FMax) == adbg::RmwFMax &&
+              int(AtomicRMWInst::FMin) == adbg::RmwFMin);
+
 struct Instrument : PassInfoMixin<Instrument> {
   Module *M = nullptr;
   const DataLayout *DL = nullptr;
@@ -97,13 +108,25 @@ struct Instrument : PassInfoMixin<Instrument> {
           }
   }
 
+  // The runtime function called Name, with the type abi.h declares.
+  template <class R, class... A> FunctionCallee entry(StringRef Name, R (*)(A...)) {
+    return M->getOrInsertFunction(Name, FunctionType::get(type<R>(), {type<A>()...}, false));
+  }
+  template <class T> Type *type() {
+    if constexpr (std::is_void_v<T>) return VoidTy;
+    else if constexpr (std::is_pointer_v<T>) return PtrTy;
+    else if constexpr (std::is_same_v<T, uint64_t>) return I64;
+    else { static_assert(std::is_same_v<T, int>); return I32; }
+  }
+#define ADBG_ENTRY(f) entry(#f, (decltype(&f))nullptr)
+
   static int order(AtomicOrdering O) {
     switch (O) {
-    case AtomicOrdering::Acquire: return 2;
-    case AtomicOrdering::Release: return 3;
-    case AtomicOrdering::AcquireRelease: return 4;
-    case AtomicOrdering::SequentiallyConsistent: return 5;
-    default: return 0; // unordered / monotonic
+    case AtomicOrdering::Acquire: return adbg::Acquire;
+    case AtomicOrdering::Release: return adbg::Release;
+    case AtomicOrdering::AcquireRelease: return adbg::AcqRel;
+    case AtomicOrdering::SequentiallyConsistent: return adbg::SeqCst;
+    default: return adbg::Relaxed; // unordered / monotonic
     }
   }
 
@@ -228,16 +251,16 @@ struct Instrument : PassInfoMixin<Instrument> {
 
   Value *size(Type *T) { return ConstantInt::get(I64, DL->getTypeStoreSize(T)); }
 
-  // An atomic read's order, with the promise analysis's verdict above it
-  // (runtime: NoPromises 1, NotAnalysed 2).
+  // An atomic read's order, with the promise analysis's verdict above it.
   Value *readOrder(IRBuilder<> &B, Instruction *I, AtomicOrdering O) {
     auto it = Verdicts.find(I);
-    int v = it == Verdicts.end() ? 2 : it->second.v == adbg::Verdict::Prune ? 1 : it->second.v == adbg::Verdict::Unknown ? 2 : 0;
-    if (v == 2) {
+    int bits = it == Verdicts.end() || it->second.v == adbg::Verdict::Unknown ? adbg::NotAnalysed
+               : it->second.v == adbg::Verdict::Prune ? adbg::NoPromises : 0;
+    if (bits == adbg::NotAnalysed) {
       Unanalysed.push_back(src(I));
       Unanalysed.push_back(str(it == Verdicts.end() ? "not analysed" : it->second.why));
     }
-    return B.getInt32(order(O) | v << 8);
+    return B.getInt32(order(O) | bits << adbg::kReadBitsShift);
   }
 
   void handle(Instruction *I) {
@@ -297,7 +320,7 @@ struct Instrument : PassInfoMixin<Instrument> {
       Fe->eraseFromParent();
     } else if (auto *MT = dyn_cast<MemTransferInst>(I)) {
       // Bit 0: destination may be shared, bit 1: source may be shared.
-      int Shared = mayBeShared(MT->getRawDest()) | mayBeShared(MT->getRawSource()) << 1;
+      int Shared = (mayBeShared(MT->getRawDest()) ? adbg::SharedDst : 0) | (mayBeShared(MT->getRawSource()) ? adbg::SharedSrc : 0);
       B.CreateCall(FMemcpy, {MT->getRawDest(), MT->getRawSource(),
                              B.CreateZExtOrTrunc(MT->getLength(), I64),
                              B.getInt32(Shared), src(I)});
@@ -312,7 +335,7 @@ struct Instrument : PassInfoMixin<Instrument> {
         if (isFree(*CB)) B.CreateCall(FFree, {CB->getArgOperand(0)});
         noteAlloc(CB, Size);
       } else if (isFree(*CB)) B.CreateCall(FFree, {CB->getArgOperand(0)});
-      else if (isFence(*CB)) B.CreateCall(FFence, {B.getInt32(5), src(I)});
+      else if (isFence(*CB)) B.CreateCall(FFence, {B.getInt32(adbg::SeqCst), src(I)});
       else if (isSfence(*CB)) B.CreateCall(FSfence, {src(I)});
       else if (isGenericAtomic(*CB)) handleGeneric(CB, B);
       else handleString(CB, B);
@@ -374,7 +397,7 @@ struct Instrument : PassInfoMixin<Instrument> {
     Value *Size = B.CreateZExtOrTrunc(arg(0), I64), *S = src(CB);
     if (N == "__atomic_load") B.CreateCall(FLoad, {arg(1), Size, i32(3), arg(2), S});
     else if (N == "__atomic_store") B.CreateCall(FStore, {arg(1), Size, i32(3), arg(2), S});
-    else if (N == "__atomic_exchange") B.CreateCall(FRmw, {arg(1), Size, B.getInt32(0), i32(4), arg(2), arg(3), S});
+    else if (N == "__atomic_exchange") B.CreateCall(FRmw, {arg(1), Size, B.getInt32(adbg::RmwXchg), i32(4), arg(2), arg(3), S});
     else {
       // On failure the current value is written to *expected.
       Value *Ok = B.CreateCall(FCas, {arg(1), Size, i32(4), i32(5), B.getInt32(0), arg(2), arg(3), arg(2), S});
@@ -474,7 +497,7 @@ struct Instrument : PassInfoMixin<Instrument> {
     auto *Tab = new GlobalVariable(*M, AT, true, GlobalValue::PrivateLinkage, ConstantArray::get(AT, Unanalysed), "adbg.unanalysed");
     Function *Ctor = Function::Create(FunctionType::get(VoidTy, false), GlobalValue::InternalLinkage, "adbg.analysis", M);
     IRBuilder<> B(BasicBlock::Create(C, "", Ctor));
-    B.CreateCall(M->getOrInsertFunction("__adbg_analysis", VoidTy, PtrTy, I32), {Tab, B.getInt32(Unanalysed.size() / 2)});
+    B.CreateCall(ADBG_ENTRY(__adbg_analysis), {Tab, B.getInt32(Unanalysed.size() / 2)});
     B.CreateRetVoid();
     appendToGlobalCtors(*M, Ctor, 65535);
   }
@@ -488,21 +511,21 @@ struct Instrument : PassInfoMixin<Instrument> {
     I64 = Type::getInt64Ty(C);
     I32 = Type::getInt32Ty(C);
     VoidTy = Type::getVoidTy(C);
-    FLoad = Mod.getOrInsertFunction("__adbg_load", VoidTy, PtrTy, I64, I32, PtrTy, PtrTy);
-    FStore = Mod.getOrInsertFunction("__adbg_store", VoidTy, PtrTy, I64, I32, PtrTy, PtrTy);
-    FRmw = Mod.getOrInsertFunction("__adbg_rmw", VoidTy, PtrTy, I64, I32, I32, PtrTy, PtrTy, PtrTy);
-    FCas = Mod.getOrInsertFunction("__adbg_cas", I32, PtrTy, I64, I32, I32, I32, PtrTy, PtrTy, PtrTy, PtrTy);
-    FFence = Mod.getOrInsertFunction("__adbg_fence", VoidTy, I32, PtrTy);
-    FSfence = Mod.getOrInsertFunction("__adbg_sfence", VoidTy, PtrTy);
-    FRead = Mod.getOrInsertFunction("__adbg_read", VoidTy, PtrTy, I64, PtrTy, PtrTy);
-    FWrite = Mod.getOrInsertFunction("__adbg_write", VoidTy, PtrTy, I64, PtrTy, PtrTy);
-    FWriteNt = Mod.getOrInsertFunction("__adbg_write_nt", VoidTy, PtrTy, I64, PtrTy, PtrTy);
-    FMemcpy = Mod.getOrInsertFunction("__adbg_memcpy", VoidTy, PtrTy, PtrTy, I64, I32, PtrTy);
-    FMemset = Mod.getOrInsertFunction("__adbg_memset", VoidTy, PtrTy, I32, I64, PtrTy);
-    FFree = Mod.getOrInsertFunction("__adbg_free", VoidTy, PtrTy);
-    FName = Mod.getOrInsertFunction("__adbg_name", VoidTy, PtrTy, I64, PtrTy);
-    FAccess = Mod.getOrInsertFunction("__adbg_access", VoidTy, PtrTy, I64, I32, PtrTy);
-    FAlloc = Mod.getOrInsertFunction("__adbg_alloc", VoidTy, PtrTy, I64);
+    FLoad = ADBG_ENTRY(__adbg_load);
+    FStore = ADBG_ENTRY(__adbg_store);
+    FRmw = ADBG_ENTRY(__adbg_rmw);
+    FCas = ADBG_ENTRY(__adbg_cas);
+    FFence = ADBG_ENTRY(__adbg_fence);
+    FSfence = ADBG_ENTRY(__adbg_sfence);
+    FRead = ADBG_ENTRY(__adbg_read);
+    FWrite = ADBG_ENTRY(__adbg_write);
+    FWriteNt = ADBG_ENTRY(__adbg_write_nt);
+    FMemcpy = ADBG_ENTRY(__adbg_memcpy);
+    FMemset = ADBG_ENTRY(__adbg_memset);
+    FFree = ADBG_ENTRY(__adbg_free);
+    FName = ADBG_ENTRY(__adbg_name);
+    FAccess = ADBG_ENTRY(__adbg_access);
+    FAlloc = ADBG_ENTRY(__adbg_alloc);
     collectFieldNames(Mod);
     Verdicts = adbg::analysePromises(Mod, [&](const Instruction *I) {
       auto *S = cast<GlobalVariable>(src(const_cast<Instruction *>(I)));

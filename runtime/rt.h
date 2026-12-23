@@ -1,5 +1,6 @@
 // Data shared between the exploring parent process and each forked execution.
 #pragma once
+#include "abi.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -16,7 +17,7 @@ constexpr int kMaxObs = 32;          // ADBG_OBSERVE values per execution
 constexpr uint32_t kMaxOutcomes = 4096;
 constexpr int kMaxJobs = 64;            // --jobs
 
-enum Order : uint8_t { Relaxed = 0, Consume = 1, Acquire = 2, Release = 3, AcqRel = 4, SeqCst = 5 };
+using namespace adbg;
 inline bool isAcq(int o) { return o == Acquire || o == Consume || o == AcqRel || o == SeqCst; }
 inline bool isRel(int o) { return o == Release || o == AcqRel || o == SeqCst; }
 
@@ -117,7 +118,7 @@ constexpr uint32_t kMaxCerts = 1 << 16;
 struct CertEntry { uint64_t key; uint8_t res, nsets; EarlySet sets[kMaxEarlySets]; };
 
 // --model c++: an atomic read executed, with the promise analysis's verdict
-// bits (NoPromises, NotAnalysed in runtime.cpp).
+// bits (ReadBits).
 constexpr uint32_t kMaxAnalysed = 1024;
 struct AnalysedRead { const char *src; uint8_t bits; };
 

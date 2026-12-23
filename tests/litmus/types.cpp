@@ -77,3 +77,9 @@ ADBG_TEST(wide_atomic_reconstructed) {
     ADBG_ASSERT(v.a == i && v.b == i, "value of an earlier round");
   }
 }
+
+// expect half_float_add_unsupported: error
+ADBG_TEST(half_float_add_unsupported) {
+  static _Float16 f;
+  __atomic_fetch_add(&f, (_Float16)2, __ATOMIC_RELAXED);
+}

@@ -899,7 +899,6 @@ int lowBound(const Loc &L, const Thread &t);
 // atomic read's order. Either no later write may depend on the read, or the
 // analysis does not cover it (unanalysedWhy has the reason). The verdict holds
 // only for a whole program in one instrumented module.
-enum { NoPromises = 1, NotAnalysed = 2 };
 int analysedModules;
 std::map<const char *, const char *> &unanalysedWhy() { // filled by constructors
   static std::map<const char *, const char *> m;
@@ -3740,7 +3739,7 @@ static int performRead(Loc &L, const std::vector<int> &H, const ReadChoice &c, i
 extern "C" {
 
 void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
-  int bits = order >> 8;
+  int bits = order >> kReadBitsShift;
   order &= 0xff;
   if (!active()) { memcpy(out, p, n); return; }
   ntBefore((uintptr_t)p, n);
@@ -3777,32 +3776,33 @@ static uint64_t rmwApply(int op, uint64_t old, uint64_t v, int n) {
   auto sx = [n](uint64_t x) { int s = 64 - 8 * n; return (int64_t)(x << s) >> s; };
   auto fp = [&](auto f) -> uint64_t {
     if (n == 4) { float a, b; uint32_t o = old, w = v; memcpy(&a, &o, 4); memcpy(&b, &w, 4); float r = f(a, b); uint32_t x; memcpy(&x, &r, 4); return x; }
+    if (n != 8) finish(StError, nullptr, "unsupported atomic arithmetic on a %d-byte floating-point type", n);
     double a, b, r; memcpy(&a, &old, 8); memcpy(&b, &v, 8); r = f(a, b); uint64_t x; memcpy(&x, &r, 8); return x;
   };
-  switch (op) { // llvm::AtomicRMWInst::BinOp
-  case 0: return v;
-  case 1: return old + v;
-  case 2: return old - v;
-  case 3: return old & v;
-  case 4: return ~(old & v);
-  case 5: return old | v;
-  case 6: return old ^ v;
-  case 7: return sx(old) > sx(v) ? old : v;
-  case 8: return sx(old) < sx(v) ? old : v;
-  case 9: return mask(old, n) > mask(v, n) ? old : v;
-  case 10: return mask(old, n) < mask(v, n) ? old : v;
-  case 11: return fp([](auto a, auto b) { return a + b; });
-  case 12: return fp([](auto a, auto b) { return a - b; });
-  case 13: return fp([](auto a, auto b) { return a > b ? a : b; });
-  case 14: return fp([](auto a, auto b) { return a < b ? a : b; });
+  switch (op) {
+  case RmwXchg: return v;
+  case RmwAdd: return old + v;
+  case RmwSub: return old - v;
+  case RmwAnd: return old & v;
+  case RmwNand: return ~(old & v);
+  case RmwOr: return old | v;
+  case RmwXor: return old ^ v;
+  case RmwMax: return sx(old) > sx(v) ? old : v;
+  case RmwMin: return sx(old) < sx(v) ? old : v;
+  case RmwUMax: return mask(old, n) > mask(v, n) ? old : v;
+  case RmwUMin: return mask(old, n) < mask(v, n) ? old : v;
+  case RmwFAdd: return fp([](auto a, auto b) { return a + b; });
+  case RmwFSub: return fp([](auto a, auto b) { return a - b; });
+  case RmwFMax: return fp([](auto a, auto b) { return a > b ? a : b; });
+  case RmwFMin: return fp([](auto a, auto b) { return a < b ? a : b; });
   }
   finish(StError, nullptr, "unsupported atomic read-modify-write operation %d", op);
 }
 
 void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, const char *src) {
-  int bits = order >> 8;
+  int bits = order >> kReadBitsShift;
   order &= 0xff;
-  if (n > 8 && op != 0) finish(StError, src, "unsupported %lu-byte atomic read-modify-write", (unsigned long)n);
+  if (n > 8 && op != RmwXchg) finish(StError, src, "unsupported %lu-byte atomic read-modify-write", (unsigned long)n);
   if (!active()) {
     if (n > 8) { memcpy(out, p, n); memcpy(p, in, n); return; }
     uint64_t v = 0, old = 0;
@@ -3832,7 +3832,7 @@ void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, con
 }
 
 int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, void *desp, void *out, const char *src) {
-  int bits = succ >> 8;
+  int bits = succ >> kReadBitsShift;
   succ &= 0xff;
   if (!active()) {
     bool ok = !memcmp(p, expp, n);
@@ -3916,10 +3916,10 @@ void __adbg_memcpy(void *dst, void *srcp, uint64_t n, int shared, const char *sr
   if (!active() || n == 0) { memmove(dst, srcp, n); return; }
   ntBefore((uintptr_t)srcp, n, (uintptr_t)dst, n);
   std::vector<uint8_t> buf(n);
-  if (!(shared & 2)) memcpy(buf.data(), srcp, n);
+  if (!(shared & SharedSrc)) memcpy(buf.data(), srcp, n);
   else if (self->racy) racyRead((uintptr_t)srcp, n, buf.data(), src);
   else plainRead((uintptr_t)srcp, n, buf.data(), src);
-  if (!(shared & 1)) memcpy(dst, buf.data(), n);
+  if (!(shared & SharedDst)) memcpy(dst, buf.data(), n);
   else if (self->racy) racyWrite((uintptr_t)dst, n, buf.data(), src, true);
   else plainWrite((uintptr_t)dst, n, buf.data(), src);
 }
