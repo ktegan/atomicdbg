@@ -483,12 +483,12 @@ AArch64 or RISC-V as compiled.
   `--model c++`:
   - Loads of racy scopes, and of atomics over 16 bytes, never read later
     writes. If a search may have needed that, it says it is not complete.
-  - Certification differs from the promising semantics in two ways. It tries
-    at most 64 executions, and the output says if that cut anything off. It
-    runs once, at the first read of the value, in the memory at that point.
-    The promising semantics repeats it after every step, for every memory
-    that could follow.
-    `validate/cat/CHANGES.md` lists the effects.
+  - Certification follows the promising semantics. The thread that writes the
+    value must be able to write it alone, at the first read of the value and
+    after each later step. Its stores go after those of other threads. It may
+    place one earlier only if it really makes that store. Each certification
+    tries at most 64 executions, and the output says if that cut anything
+    off. `validate/cat/CHANGES.md` lists the remaining differences.
   - The C++ axioms allow more, because the standard only recommends against
     out-of-thin-air values. One example is a cycle closed only by a release
     write. Another is a cycle through release/acquire or a mutex whose

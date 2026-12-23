@@ -174,6 +174,8 @@ struct Thread {
   void *(*fn)(void *) = nullptr;
   void *arg = nullptr;
   int spawnEv = -1, endEv = -1;
+  uint64_t lin = 1;    // lineage: the same in every execution, unlike id
+  uint32_t nspawned = 0;
   int inEv = -1;       // last event that may have brought in other threads' values (a read, lock, join...)
   int prunedEv = -1;   // first read the promise analysis cleared: no later write of this thread is read by others
   uint32_t nallocs = 0; // heap blocks allocated so far (see heapKey)
@@ -182,6 +184,8 @@ struct Thread {
   const char *lastSrc = nullptr;
   uint32_t opChoice = 0, opNev = 0; // choices made and own events at the start of its current operation
   uint64_t opHash = 0;              // ... and the hash of those choices
+  bool branched = false;            // made a choice since it was last certified (see recertify)
+  uint32_t certEv = 0;              // ... S->nevents then
   uint64_t h = 0;      // hash of this thread's events so far
   uint32_t nev = 0;    // events so far
 };
@@ -210,6 +214,11 @@ struct Promise {
   std::vector<std::pair<int, bool>> before; // (id, strict)
   bool lowEq = false, highEq = false; // while a write is kept: it may be low or high itself
   bool tried = false;     // considered for the write being kept
+  uint32_t cannot = 0;    // threads whose certification failed (see certified)
+  uint64_t base = 0;      // if a thread not yet spawned may keep it: hash of what ran before its first read
+  // Thread k may keep it only after making the early stores of one of the sets.
+  struct Need { int k; std::vector<std::vector<EarlyStore>> sets; };
+  std::vector<Need> needs;
 };
 std::vector<Promise> Promises; // open ones
 int nextPromise;
@@ -234,6 +243,7 @@ bool parked;      // a thread stopped at a deferred failure
 bool allKept;     // the last open promise was kept in the current operation
 uint64_t choiceHash;
 int soloMask;     // certifying: the threads that may run (0: not started)
+int soloWrites;   // ... and W.size() when they started
 std::map<uintptr_t, Loc *> Locs; // live locations by address
 std::vector<Loc *> LocById;      // live locations
 std::vector<Loc *> AllLocs;      // including freed ones
@@ -622,6 +632,7 @@ uint32_t choose(uint32_t n, uint8_t kind) {
   S->choices[i] = {idx, n, kind};
   S->nchoices = i + 1;
   choiceHash = mix(choiceHash, idx | (uint64_t)n << 32 | (uint64_t)kind << 60);
+  if (kind != ChSched && self) self->branched = true;
   return idx;
 }
 
@@ -717,6 +728,16 @@ uint64_t stateHash() {
     for (auto [b, strict] : p.before)
       for (const Promise &q : Promises)
         if (q.id == b) ph += mix(ident(q.rd[0].ev), strict);
+    ph += mix(p.cannot, 11) + p.base;
+    for (const Promise::Need &n : p.needs) {
+      uint64_t nh = 0;
+      for (auto &set : n.sets) {
+        uint64_t sh = 0;
+        for (const EarlyStore &e : set) sh += mix(mix(e.addr, e.val), wid(e.next));
+        nh += mix(sh);
+      }
+      ph += mix(nh, n.k);
+    }
     h += mix(ph);
   }
   for (const Deferred &d : deferred) h = mix(h, d.st | (uint64_t)d.failEvent << 8);
@@ -820,6 +841,11 @@ bool mayWrite(int u, int tid, uint32_t clk) {
          !(x.st == Blocked && (x.wait == WParked || (x.wait == WJoin && after(*T[x.waitTid]))));
 }
 
+// Whether thread u spawned, in some execution, a thread that does not exist yet.
+bool maySpawn(int u) {
+  return std::any_of(S->spawners + nthreads, S->spawners + kMaxThreads, [&](uint32_t s) { return s >> u & 1; });
+}
+
 bool mayDepend(int u, const Promise &p);
 int pos(const Loc &L, int w);
 int lowBound(const Loc &L, const Thread &t);
@@ -890,7 +916,8 @@ void checkKeepable() {
     for (int u = 0; u < nthreads && !live; ++u) live = (T[u]->st != Finished || !T[u]->joined) && mayDepend(u, p);
     // A thread that has seen p's upper bound, or a later write, writes after it (coherence).
     for (int u = 0; u < nthreads && live && !can; ++u)
-      can = mayWrite(u, p.rd[0].tid, p.rd[0].clk) && !(p.high >= 0 && lowBound(*p.L, *T[u]) >= pos(*p.L, p.high));
+      can = mayWrite(u, p.rd[0].tid, p.rd[0].clk) && (!(p.cannot >> u & 1) || maySpawn(u)) &&
+            !(p.high >= 0 && lowBound(*p.L, *T[u]) >= pos(*p.L, p.high));
     if (!can) finish(StRedundant, nullptr, "a promised value can no longer be written");
   }
 }
@@ -991,7 +1018,8 @@ void opStart() {
   t.opChoice = S->nchoices;
   t.opNev = t.nev;
   t.opHash = choiceHash;
-  if (S->certifying && !soloMask && t.id == S->certReq.rtid && t.nev == S->certReq.nev) startSolo();
+  const CertReq &q = S->certReq;
+  if (S->certifying && !soloMask && !(q.mask >> t.id & 1) && t.id == q.rtid && t.nev == q.nev) startSolo();
 }
 
 int futexTid = -1; // this thread holds the kernel's futex locks: no other thread runs
@@ -1000,11 +1028,13 @@ std::unordered_map<uintptr_t, int> futexSeen; // per futex word: newest write a 
 
 void ntDrain();
 void strRepeat();
+void recertify();
 // A scheduling point. Unless `drain` is false, the thread's non-temporal
 // stores land first (fences, RMWs and synchronisation calls drain them).
 [[gnu::always_inline]] inline void sched(bool drain = true) {
   if (drain && self && !self->nt.empty()) ntDrain();
   if (self) self->frame = (char *)__builtin_frame_address(0) + 2 * sizeof(void *);
+  if (self && !Promises.empty() && !soloMask) recertify();
   if (!self || self->id != futexTid) pickNext(true);
   if (self && !self->str.empty()) strRepeat();
   if (self) opStart();
@@ -1603,16 +1633,81 @@ std::vector<int> joinable(const Loc &L, const std::vector<int> &H, F rmw) {
   return J;
 }
 
-bool certified(const Promise &p, int k);
+const CertEntry &certified(const Promise &p, int k);
+const CertEntry &certified(const Promise &p, uint64_t hash, uint32_t nch, uint32_t nev, int rtid, uint32_t ks, uint64_t lin);
 
-// A new promise that no thread can certify can never be kept, so the
-// execution is discarded now rather than at its end. A thread spawned later
-// is certified as its ancestor that exists now (see certified).
-void checkCertifiable(const Promise &p) {
+// Whether a is thread k, or spawned it (or an ancestor of it) after event ev.
+bool descends(int k, int a, int ev) {
+  while (k != a && k && T[k]->spawnEv > ev) k = S->events[T[k]->spawnEv].tid;
+  return k == a;
+}
+
+// Whether write id on L is the last early store that n still needs.
+bool meets(const Promise &p, Promise::Need &n, const Loc &L, int id) {
+  int u = W[id].tid, ev = p.rd[0].ev;
+  if (!descends(u, n.k, ev) && !descends(n.k, u, ev)) return false;
+  bool done = false;
+  for (auto &set : n.sets) {
+    std::erase_if(set, [&](const EarlyStore &e) {
+      return e.addr == L.addr && (int)e.size == L.size && e.val == W[id].val && pos(L, id) < pos(L, e.next);
+    });
+    done |= set.empty();
+  }
+  return done;
+}
+
+// Notes the result of certifying p for thread k, as of event ev.
+void addCert(Promise &p, int k, const CertEntry &c, int ev) {
+  if (c.res == 1) p.cannot |= 1u << k;
+  if (c.res != 3) return;
+  Promise::Need n{k, {}};
+  for (uint32_t i = 0; i < c.nsets; ++i) n.sets.emplace_back(c.sets[i].s, c.sets[i].s + c.sets[i].n);
+  for (auto &[a, L] : Locs)
+    for (int w : L->mo)
+      if (W[w].ev > ev && meets(p, n, *L, w)) return;
+  p.needs.push_back(std::move(n));
+}
+
+// The threads that wrote p's value in some execution, by id. All threads if
+// ids may differ between executions.
+uint32_t wroteIt(const Promise &p) {
+  uint32_t by = 0;
+  for (uint32_t s : S->spawners) by |= s;
+  return by & (by - 1) ? ~0u : writers(S->futures, p.L->addr, p.L->size, p.val);
+}
+
+// Certifies p for thread u.
+void certifyFor(Promise &p, int u) {
   const Reader &r = p.rd[0];
-  for (int u = 0; u < nthreads; ++u)
-    if (u != r.tid && mayWrite(u, r.tid, r.clk) && certified(p, u)) return;
-  finish(StRedundant, nullptr, "a promised value cannot be certified");
+  if (u != r.tid && wroteIt(p) >> u & 1 && mayWrite(u, r.tid, r.clk)) addCert(p, u, certified(p, u), r.ev);
+  else p.cannot |= 1u << u;
+}
+
+// Certifies a new promise for every thread that could keep it. Threads
+// spawned later are certified then. The state hash covers the results, so
+// states that differ in them stay apart. If no thread can keep it, the
+// execution is discarded now rather than at its end.
+void certifyNew(Promise &p) {
+  const Reader &r = p.rd[0];
+  bool any = false, later = false;
+  for (int u = 0; u < nthreads; ++u) {
+    certifyFor(p, u);
+    any |= !(p.cannot >> u & 1);
+  }
+  for (int u = nthreads; u < kMaxThreads; ++u) later |= wroteIt(p) >> u & 1 && mayWrite(u, r.tid, r.clk);
+  if (later)
+    for (int u = 0; u < nthreads; ++u) p.base += mix(T[u]->lin, u == r.tid ? r.nev : T[u]->nev);
+  if (!any && !later) finish(StRedundant, nullptr, "a promised value cannot be certified");
+}
+
+bool mayKeep(const Promise &p, int k) {
+  return !(p.cannot >> k & 1) && std::none_of(p.needs.begin(), p.needs.end(), [&](const Promise::Need &n) { return n.k == k; });
+}
+
+// The current thread made write id: it may be an early store that promises need.
+void madeEarly(const Loc &L, int id) {
+  for (Promise &p : Promises)
+    std::erase_if(p.needs, [&](Promise::Need &n) { return meets(p, n, L, id); });
 }
 
 // The current access reads v from promise k, or from a new promise if k < 0.
@@ -1634,7 +1729,7 @@ int readPromise(Loc &L, const std::vector<int> &H, int k, uint64_t v, int order,
     if (j != k) Promises[k].before.push_back({Promises[j].id, fresh});
   auto &lr = t.lastRead[L.addr];
   lr = {v, S->events[ev].src, lr.stale + 1, -1, t.curStk, t.wsig, ++t.nstale};
-  if (fresh) checkCertifiable(Promises[k]);
+  if (fresh) certifyNew(Promises[k]);
   return k;
 }
 
@@ -1763,31 +1858,72 @@ bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
 // No out-of-thin-air values, as in the promising semantics. The thread that
 // writes p's value must have been able to promise it at p's first read. So it
 // must write the value when it runs alone from there, with the threads it
-// spawns. A thread spawned after that read counts through its ancestor that
-// existed. The parent finds out by replaying to the read (see certify), and
-// caches the answer.
-bool certified(const Promise &p, int k) {
+// spawns. If it was spawned after that read, its ancestor that existed runs
+// until it spawns it. The parent finds out by replaying to the read (see
+// certify), and caches the answer.
+//
+// The promising semantics asks for this in every memory that other threads
+// could leave behind. They may have taken every place before an existing
+// store. So the thread makes its stores after all existing ones. It may make
+// one earlier only if it could promise that store too (see EarlyStore).
+const CertEntry &certified(const Promise &p, int k) {
+  static const CertEntry fails{0, 1, 0, {}};
   const Reader &r = p.rd[0];
+  uint64_t lin = T[k]->lin;
   while (k && T[k]->spawnEv > r.ev) k = S->events[T[k]->spawnEv].tid;
-  if (k == r.tid) return false;
-  uint64_t key = mix(mix(r.h, r.tid | (uint64_t)r.nev << 8 | (uint64_t)k << 40), mix(mix(p.L->addr, p.L->size), p.val)) | 1;
+  return k == r.tid ? fails : certified(p, r.h, r.nch, r.nev, r.tid, 1u << k, lin);
+}
+
+const CertEntry &certified(const Promise &p, uint64_t hash, uint32_t nch, uint32_t nev, int rtid, uint32_t ks, uint64_t lin) {
+  uint64_t key = mix(mix(mix(hash, lin), rtid | (uint64_t)nev << 8 | (uint64_t)ks << 40), mix(mix(p.L->addr, p.L->size), p.val)) | 1;
   for (uint32_t i = key % kMaxCerts, n = 0; n < kMaxCerts && S->certs[i].key; ++n, i = (i + 1) % kMaxCerts)
-    if (S->certs[i].key == key) return S->certs[i].res == 2;
-  S->certReq = {key, r.nch, r.nev, r.tid, k, p.L->addr, p.val, (uint32_t)p.L->size};
+    if (S->certs[i].key == key) return S->certs[i];
+  S->certReq = {key, nch, nev, rtid, ks, lin, p.L->addr, p.val, (uint32_t)p.L->size};
   finish(StCert, nullptr, "a promise needs certification");
 }
 
-// Certifying, at the promise's first read. The reading thread stops. Only the
-// writing thread and the threads it spawns run on, without promises.
-[[noreturn]] void startSolo() {
+// Certifying: only the writing thread and the threads it spawns run on,
+// without promises.
+void runSolo() {
   Promises.clear();
   heldVals.clear();
   heldReach.clear();
   deferred.clear();
-  soloMask = 1 << S->certReq.ktid;
+  soloMask = S->certReq.mask;
+  soloWrites = W.size();
+}
+
+// At the promise's first read, the reading thread stops.
+[[noreturn]] void startSolo() {
+  runSolo();
   self->st = Blocked;
   self->wait = WParked;
   for (;;) pickNext(false);
+}
+
+// The promising semantics certifies a thread's promises again after each of
+// its steps, before other threads run. Called before the current thread's next
+// step. A step without a choice that reads nothing new cannot matter: the
+// earlier certification ran through it.
+void recertify() {
+  Thread &t = *self;
+  const CertReq &q = S->certReq;
+  if (S->certifying && q.mask >> t.id & 1 && t.id == q.rtid && t.nev == q.nev && S->nchoices == q.n0) return runSolo();
+  for (Promise &p : Promises) {
+    int ev = p.rd[0].ev;
+    if (p.cannot >> t.id & 1 || !mayWrite(t.id, p.rd[0].tid, p.rd[0].clk)) continue;
+    bool check = t.branched;
+    auto news = [&](int from) { return from >= ev && S->events[from].tid != t.id; };
+    for (uint32_t e = std::max<uint32_t>(t.certEv, ev); e < S->nevents && !check; ++e)
+      check = S->events[e].tid == t.id && (news(S->events[e].rf) || news(S->events[e].sync));
+    if (!check) continue;
+    uint32_t ks = 0;
+    for (int u = 0; u < nthreads; ++u)
+      if (descends(u, t.id, ev)) ks |= 1u << u;
+    addCert(p, t.id, certified(p, choiceHash, S->nchoices, t.nev, t.id, ks, t.lin), S->nevents);
+  }
+  t.branched = false;
+  t.certEv = S->nevents;
 }
 
 // Write id provides the value of the open promises on L it fits; keeping
@@ -1838,7 +1974,7 @@ void fulfill(Loc &L, int id) {
       readers(p);
       fits = syncs(false);
     }
-    if (!fits || !certified(p, w.tid) || choose(2, ChMo)) { ++i; continue; }
+    if (!fits || !mayKeep(p, w.tid) || choose(2, ChMo)) { ++i; continue; }
     if (p.adj) W[id].rmwTaken = true;
     if (w.relEv >= 0) {
       syncs(true);
@@ -1875,7 +2011,7 @@ void fulfill(Loc &L, int id) {
 int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = false, int rp = -1) {
   Thread &t = *self;
   const CertReq &q = S->certReq;
-  if (soloMask && L.addr == q.addr && L.size == (int)q.size && mask(v, L.size) == q.val) {
+  if (soloMask && t.lin == q.lin && L.addr == q.addr && L.size == (int)q.size && mask(v, L.size) == q.val) {
     S->certOk = true;
     finish(StOk, nullptr, "certified");
   }
@@ -1914,11 +2050,19 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = f
     for (int q = hi; q > lo; --q)
       if ((q == n || !W[L.mo[q - 1]].rmwTaken) && writeFits(L, H, q)) ps.push_back(q);
     if (ps.empty()) finish(StRedundant, nullptr, "no place in modification order fits the promises");
+    auto next = [&](int q) { return std::find_if(L.mo.begin() + q, L.mo.end(), [](int w) { return w < soloWrites; }); };
+    if (soloMask && !S->certEarly && std::erase_if(ps, [&](int q) { return next(q) != L.mo.end(); })) S->earlySkipped = true;
     p = ps[choose(ps.size(), ChMo)];
+    if (soloMask && next(p) != L.mo.end()) {
+      EarlySet &e = S->early;
+      if (e.n < kMaxEarly) e.s[e.n] = {L.addr, W[id].val, (uint32_t)L.size, (uint32_t)*next(p)};
+      ++e.n;
+    }
   }
   L.mo.insert(L.mo.begin() + p, id);
   Ops.back().ww = id;
   boundBy(L, H, id);
+  madeEarly(L, id);
   if (rp >= 0) Promises[rp].adj = true;
   // A promise needs a writer that may depend on its read, and not a release (ownRelease).
   if (t.inEv >= 0 && !isRel(order)) noteValue(L, W[id].val, t.id);
@@ -2775,6 +2919,7 @@ void runOne(const Test &t, int outFd) {
   S->nevents = S->nlocs = 0;
   S->steps = 0;
   S->certOk = false;
+  S->early.n = 0;
   S->ignoredNow = 0;
   S->ignoredDrop = false;
   S->obs.n = 0;
@@ -2840,6 +2985,20 @@ void runOne(const Test &t, int outFd) {
   }
 }
 
+// Adds a set of early stores with which a certification succeeded. False if
+// it succeeded without any, or if the set does not fit.
+bool addEarlySet(CertEntry &c, const EarlySet &a) {
+  if (!a.n || a.n > kMaxEarly) return false;
+  auto has = [](const EarlySet &s, const EarlyStore &x) {
+    return std::any_of(s.s, s.s + s.n, [&](const EarlyStore &y) { return !memcmp(&x, &y, sizeof x); });
+  };
+  for (uint32_t i = 0; i < c.nsets; ++i)
+    if (std::all_of(c.sets[i].s, c.sets[i].s + c.sets[i].n, [&](const EarlyStore &x) { return has(a, x); })) return true;
+  if (c.nsets == kMaxEarlySets) return false;
+  c.sets[c.nsets++] = a;
+  return true;
+}
+
 // Decides the certification an execution stopped for after `stopped`
 // choices (see certified): replays the choices before the promise's first
 // read, then searches the writing thread's own choices.
@@ -2852,22 +3011,33 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
   uint8_t capped = S->capped;
   bool boundHit = S->boundHit, nondet = S->nondeterministic;
   uint64_t hbChecks = S->hbChecks;
-  bool ok = false;
+  CertEntry e{q.key, 1, 0, {}};
   S->certifying = true;
   S->random = false;
-  S->prefixLen = q.n0;
+  S->earlySkipped = false;
   ++certifications;
-  for (int runs = 0;; ++runs) {
-    if (runs == kCertRuns) { capped |= CapCert; break; }
-    runOne(t, outFd);
-    ++certRuns;
-    if ((ok = S->certOk)) break;
-    int i = (int)S->nchoices - 1;
-    while (i >= (int)q.n0 && S->choices[i].idx + 1 >= S->choices[i].count) --i;
-    if (i < (int)q.n0) break;
-    S->choices[i].idx++;
-    S->prefixLen = i + 1;
+  // First without early stores. If that fails, with them: every set that
+  // works, or no condition if there are too many.
+  for (int early = 0; early < 2 && e.res == 1 && (!early || S->earlySkipped); ++early) {
+    S->certEarly = early;
+    S->prefixLen = q.n0;
+    for (int runs = 0;; ++runs) {
+      if (runs == kCertRuns) {
+        if (e.nsets) e.res = 2;
+        else if (early || !S->earlySkipped) capped |= CapCert;
+        break;
+      }
+      runOne(t, outFd);
+      ++certRuns;
+      if (S->certOk && !addEarlySet(e, S->early)) { e.res = 2; break; }
+      int i = (int)S->nchoices - 1;
+      while (i >= (int)q.n0 && S->choices[i].idx + 1 >= S->choices[i].count) --i;
+      if (i < (int)q.n0) break;
+      S->choices[i].idx++;
+      S->prefixLen = i + 1;
+    }
   }
+  if (e.res == 1 && e.nsets) e.res = 3;
   S->certifying = false;
   S->capped = capped;
   S->boundHit = boundHit;
@@ -2876,7 +3046,7 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
   std::copy(saved, saved + (stopped - q.n0), S->choices + q.n0);
   for (uint32_t i = q.key % kMaxCerts, n = 0;; ++n, i = (i + 1) % kMaxCerts) {
     if (n == kMaxCerts) { memset(S->certs, 0, sizeof S->certs); n = 0; }
-    if (!S->certs[i].key) { S->certs[i] = {q.key, (uint8_t)(ok ? 2 : 1)}; break; }
+    if (!S->certs[i].key) { S->certs[i] = e; break; }
   }
 }
 
@@ -3109,7 +3279,7 @@ struct Checkpoint {
   uint64_t certRuns, certifications;
   uint32_t nitems, poolUsed;
 };
-constexpr char kMagic[8] = "adbgck1";
+constexpr char kMagic[8] = "adbgck2";
 int ckDone = -2;
 bool ckHit = true;
 bool resuming;
@@ -3832,7 +4002,10 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
   S->events[n->spawnEv].other = n->id;
   T[nthreads++] = n;
   S->spawners[n->id] |= 1u << self->id;
-  if (soloMask >> self->id & 1) soloMask |= 1 << n->id;
+  n->lin = mix(self->lin, ++self->nspawned);
+  if (soloMask >> self->id & 1) soloMask = n->lin == S->certReq.lin ? 1 << n->id : soloMask | 1 << n->id;
+  n->branched = true;
+  for (Promise &p : Promises) certifyFor(p, n->id);
   self->vc.c[self->id]++;
   int r = real_create(&n->handle, attr, trampoline, n);
   *th = n->handle;

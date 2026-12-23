@@ -1,8 +1,8 @@
 C imm_detour
 Source=Podkopaev et al. 2019 example 3.7
-Why=The store to x depends on z. The next load sees another thread's newer store. Hardware and the promising semantics forbid the outcome. The promising semantics certifies a promise in every future memory, atomicdbg only in the current one, so it allows the outcome. This is a known inaccuracy.
+Why=The store to x depends on z. The next load sees another thread's newer store. Hardware and the promising semantics forbid the outcome. The promising semantics certifies a promise in every future memory. In some of them no place is left before the other store.
 Paper=F
-Expect=rc11.cat=F rc11=F cpp20=A promising=A imm=F c++=A
+Expect=rc11.cat=F rc11=F cpp20=A promising=A imm=F c++=F
 
 { }
 

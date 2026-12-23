@@ -94,17 +94,27 @@ struct WideVal { uint64_t key; uint8_t bytes[kMaxPromised]; }; // key 0: empty
 // --model c++: a promised value is certified if the thread that writes it can
 // write it running alone, from where it was at the promise's first read. The
 // parent checks this by replaying the choices before that read (n0). The
-// reading thread then stops at its event index nev. Only ktid and the threads
-// it spawns run on.
+// reading thread rtid then stops at its event index nev. Only the threads in
+// mask and those they spawn run on. If rtid is one of them, it is about to
+// make its next step, and does not stop (see recertify). The writer has
+// lineage lin; if it does not exist yet, it runs alone once it is spawned.
 struct CertReq {
   uint64_t key;
   uint32_t n0, nev;
-  int32_t rtid, ktid;
-  uint64_t addr, val;
+  int32_t rtid;
+  uint32_t mask;
+  uint64_t lin, addr, val;
   uint32_t size;
 };
+// A store placed before another thread's older store, `next` (a write id). In
+// some future memory that place is taken, unless the thread promised this
+// store too. So the thread must really make it.
+struct EarlyStore { uint64_t addr, val; uint32_t size, next; };
+constexpr uint32_t kMaxEarly = 2, kMaxEarlySets = 2;
+struct EarlySet { uint32_t n; EarlyStore s[kMaxEarly]; }; // n > kMaxEarly: did not fit
 constexpr uint32_t kMaxCerts = 1 << 16;
-struct CertEntry { uint64_t key; uint8_t res; }; // res: 0 empty, 1 fails, 2 holds
+// res: 0 empty, 1 fails, 2 holds, 3 holds if the thread makes one of the sets.
+struct CertEntry { uint64_t key; uint8_t res, nsets; EarlySet sets[kMaxEarlySets]; };
 
 // --model c++: an atomic read executed, with the promise analysis's verdict
 // bits (NoPromises, NotAnalysed in runtime.cpp).
@@ -146,6 +156,9 @@ struct Shared {
   uint32_t spawners[kMaxThreads];       // per thread id, mask of threads that spawned it
   CertReq certReq;
   bool certifying, certOk;              // this execution runs certReq; it succeeded
+  bool certEarly;                       // ... and may make early stores
+  bool earlySkipped;                    // an execution without them could have made one
+  EarlySet early;                       // those it made
   CertEntry certs[kMaxCerts];
   uint64_t ignored[kMaxIgnore];         // executions each --ignore spec matched
   uint32_t ignoredNow;                  // specs matched in this execution
