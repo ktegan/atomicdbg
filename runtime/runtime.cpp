@@ -2931,21 +2931,7 @@ char *runBase;
 constexpr size_t kRunDepth = 1 << 20; // below main's frame
 
 void runOne(const Test &t, int outFd) {
-  S->nchoices = 0;
-  S->status = StError;
-  S->msg[0] = 0;
-  S->failSrc = nullptr;
-  S->failEvent = -1;
-  S->raceTid = -1;
-  S->raceSrc = nullptr;
-  S->nevents = S->nlocs = 0;
-  S->steps = 0;
-  S->certOk = false;
-  S->early.n = 0;
-  S->ignoredNow = 0;
-  S->ignoredDrop = false;
-  S->obs.n = 0;
-  S->promisesOpen = false;
+  static_cast<ExecOut &>(*S) = {};
   ftruncate(outFd, 0);
   fflush(stdout);
   // Children that signalled done and may still be exiting. Not on the heap
@@ -3538,20 +3524,7 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
 
 // Returns true if the test passed.
 bool explore(const Test &t, int outFd) {
-  memset(S->covered, 0, sizeof S->covered);
-  memset(S->analysed, 0, sizeof S->analysed);
-  S->nreach = 0;
-  S->hbChecks = 0;
-  S->nondeterministic = false;
-  S->capped = 0;
-  memset(S->futures, 0, sizeof S->futures);
-  memset(S->wide, 0, sizeof S->wide);
-  memset(S->newFutures, 0, sizeof S->newFutures);
-  memset(S->spawners, 0, sizeof S->spawners);
-  memset(S->certs, 0, sizeof S->certs);
-  memset(S->ignored, 0, sizeof S->ignored);
-  S->noutcomes = 0;
-  S->outcomesFull = false;
+  memset(static_cast<TestOut *>(S), 0, sizeof(TestOut));
   certRuns = certifications = 0;
   memset(discarded, 0, sizeof discarded);
   // With --time, search with bound 0, 1, 2, ... until the budget is spent.

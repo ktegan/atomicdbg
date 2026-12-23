@@ -121,54 +121,61 @@ struct CertEntry { uint64_t key; uint8_t res, nsets; EarlySet sets[kMaxEarlySets
 constexpr uint32_t kMaxAnalysed = 1024;
 struct AnalysedRead { const char *src; uint8_t bits; };
 
-struct Shared {
-  // Choices to replay (prefix) and choices made by the last execution.
-  uint32_t prefixLen, nchoices;
-  bool random;
-  uint64_t seed;
+// What one execution reports. Reset before each.
+struct ExecOut {
+  uint32_t nchoices = 0;
+  int32_t status = StError;
+  char msg[1024] = {};
+  const char *failSrc = nullptr;
+  int32_t failEvent = -1;        // event that triggered the failure (-1 none)
+  int32_t raceTid = -1;          // data race: thread and source of the earlier access
+  const char *raceSrc = nullptr;
+  char raceWhat[32] = {};
+  uint32_t nevents = 0, nlocs = 0;
+  uint64_t steps = 0;
+  bool promisesOpen = false;     // after the last operation, some promise was not yet kept
+  Outcome obs = {};              // ADBG_OBSERVE values
+  uint32_t ignoredNow = 0;       // --ignore specs matched
+  bool ignoredDrop = false;      // it was dropped by --ignore
+  bool certOk = false;           // certifying: it succeeded
+  EarlySet early = {};           // ... with these early stores
+};
+
+// What the executions of one test add up to. Zeroed before each test.
+struct TestOut {
   bool nondeterministic;
-
-  int32_t status;
-  char msg[1024];
-  const char *failSrc;
-  int32_t failEvent;            // event that triggered the failure (-1 none)
-  int32_t raceTid;              // data race: thread and source of the earlier access
-  const char *raceSrc;
-  char raceWhat[32];
-  uint64_t hbChecks;            // happens-before query: B events checked, all executions
-  bool boundHit;                // the preemption bound cut off some schedule
-  uint8_t capped;               // Cap* limits that cut off some choice
-  bool promisesOpen;            // after the last operation, some promise was not yet kept
-
-  uint32_t nevents, nlocs;
-  uint64_t steps;
-  Event events[kMaxEvents];
-  LocInfo locs[kMaxLocs];
-  Choice choices[kMaxChoices];
-
+  uint8_t capped;                // Cap* limits that cut off some choice
+  uint64_t hbChecks;             // happens-before query: B events checked
+  uint64_t ignored[kMaxIgnore];  // executions each --ignore spec matched
   int nreach;
   Reach reach[kMaxReach];
   const char *covered[kMaxLocs]; // hash set of src strings of executed atomics
-
+  AnalysedRead analysed[kMaxAnalysed];  // hash set by src
+  uint32_t noutcomes;
+  bool outcomesFull;                    // more than kMaxOutcomes distinct outcomes
+  Outcome outcomes[kMaxOutcomes];
   FutureSet futures[kMaxFutureSets];    // offered to loads in this round of the search
   FutureSet newFutures[kMaxFutureSets]; // found in this round, offered in the next
   WideVal wide[kMaxWide];               // hash set by key
   uint32_t spawners[kMaxThreads];       // per thread id, mask of threads that spawned it
-  CertReq certReq;
-  bool certifying, certOk;              // this execution runs certReq; it succeeded
-  bool certEarly;                       // ... and may make early stores
-  bool earlySkipped;                    // an execution without them could have made one
-  EarlySet early;                       // those it made
   CertEntry certs[kMaxCerts];
-  uint64_t ignored[kMaxIgnore];         // executions each --ignore spec matched
-  uint32_t ignoredNow;                  // specs matched in this execution
-  bool ignoredDrop;                     // this execution was dropped by --ignore
+};
 
-  AnalysedRead analysed[kMaxAnalysed];  // hash set by src
-  Outcome obs;                          // this execution's ADBG_OBSERVE values
-  uint32_t noutcomes;
-  bool outcomesFull;                    // more than kMaxOutcomes distinct outcomes
-  Outcome outcomes[kMaxOutcomes];
+// Memory shared by the explorer and the executions it forks.
+struct Shared : ExecOut, TestOut {
+  // Set by the explorer: choices to replay (the first prefixLen), or a seed.
+  uint32_t prefixLen;
+  bool random;
+  uint64_t seed;
+  bool boundHit;     // the preemption bound cut off some schedule of this search
+  CertReq certReq;
+  bool certifying;   // this execution runs certReq
+  bool certEarly;    // ... and may make early stores
+  bool earlySkipped; // an execution without them could have made one
+
+  Event events[kMaxEvents];
+  LocInfo locs[kMaxLocs];
+  Choice choices[kMaxChoices];
 };
 
 struct Options {
