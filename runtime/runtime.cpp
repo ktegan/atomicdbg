@@ -3736,6 +3736,7 @@ static uint64_t rmwApply(int op, uint64_t old, uint64_t v, int n) {
   auto sx = [n](uint64_t x) { int s = 64 - 8 * n; return (int64_t)(x << s) >> s; };
   auto fp = [&](auto f) -> uint64_t {
     if (n == 4) { float a, b; uint32_t o = old, w = v; memcpy(&a, &o, 4); memcpy(&b, &w, 4); float r = f(a, b); uint32_t x; memcpy(&x, &r, 4); return x; }
+    if (n != 8) finish(StError, nullptr, "unsupported atomic arithmetic on a %d-byte floating-point type", n);
     double a, b, r; memcpy(&a, &old, 8); memcpy(&b, &v, 8); r = f(a, b); uint64_t x; memcpy(&x, &r, 8); return x;
   };
   switch (op) { // llvm::AtomicRMWInst::BinOp
