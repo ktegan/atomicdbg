@@ -69,6 +69,7 @@ struct Op {
   std::string in;     // function it was inlined from, "" if none
   bool atomic = false, implicitOrder = false;
   bool acq = false, rel = false, sc = false;
+  bool mayFail = false; // compare_exchange: may store nothing
   bool fence() const { return kind == "fence"; }
   bool loads() const { return kind == "load" || kind == "rmw" || kind == "read"; }
   bool stores() const { return kind == "store" || kind == "rmw" || kind == "write"; }
@@ -550,6 +551,7 @@ private:
       o.acq = o.acq && f.acq;
       o.sc = o.sc && f.sc;
       o.rel = false;
+      o.mayFail = true;
       if (fail != order) o.order = order + "/" + fail;
     }
     return push(o, Call);
@@ -826,7 +828,7 @@ bool ordered(const Func &F, int x, int y, const State &s, Rel &r) {
     r.why = L(Y) + " is a " + Y.order + " " + Y.kind + ": earlier operations cannot move below it";
     return true;
   }
-  if (s.relF >= 0 && Y.atomic && Y.stores()) {
+  if (s.relF >= 0 && Y.atomic && Y.stores() && !Y.mayFail) {
     r.via = x;
     r.why = F.ops[s.relF].order + " fence at " + L(F.ops[s.relF]) + ": earlier operations stay before later atomic stores";
     return true;
@@ -838,7 +840,7 @@ bool ordered(const Func &F, int x, int y, const State &s, Rel &r) {
   }
   auto direct = [&](int c) {
     const Op &C = F.ops[c];
-    if (!C.key.empty() && C.key == Y.key && (C.atomic || C.stores() || Y.stores())) r.why = "same location " + C.loc;
+    if (!C.key.empty() && C.key[0] != '?' && C.key == Y.key && (C.atomic || C.stores() || Y.stores())) r.why = "same location " + C.loc;
     else if (C.sc && Y.sc && C.atomic && Y.atomic) r.why = "both are seq_cst";
     if (r.why.empty()) return false;
     r.via = c;

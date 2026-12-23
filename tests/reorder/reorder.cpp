@@ -238,3 +238,24 @@ void racy_callee(int *out) {
     copy_in(out);
   }
 }
+
+// The index may differ in the next iteration.
+int next_index(int);
+// reorder loop_unknown_index: lu lu swap
+void loop_unknown_index(int n) {
+  for (int i = 0; i < n; ++i) arr[next_index(i)].store(1, memory_order_relaxed); // @lu
+}
+
+// A compare_exchange that fails is only a load, which the fence does not order.
+// reorder cas_after_release_fence: cf1 cf2 swap
+// reorder rmw_after_release_fence: rr1 rr2 fixed
+void cas_after_release_fence(int e) {
+  x.load(memory_order_relaxed); // @cf1
+  atomic_thread_fence(memory_order_release);
+  y.compare_exchange_strong(e, 5, memory_order_relaxed); // @cf2
+}
+void rmw_after_release_fence() {
+  x.load(memory_order_relaxed); // @rr1
+  atomic_thread_fence(memory_order_release);
+  y.fetch_add(1, memory_order_relaxed); // @rr2
+}
