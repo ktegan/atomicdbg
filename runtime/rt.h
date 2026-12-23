@@ -138,6 +138,7 @@ struct ExecOut {
   char raceWhat[32] = {};
   uint32_t nevents = 0, nlocs = 0;
   uint64_t steps = 0;
+  uint32_t checkedAt = 0;        // number of events when pickNext last checked the state
   bool promisesOpen = false;     // after the last operation, some promise was not yet kept
   Outcome obs = {};              // ADBG_OBSERVE values
   uint32_t ignoredNow = 0;       // --ignore specs matched
@@ -179,6 +180,7 @@ struct Shared : ExecOut, TestOut {
   bool random;
   uint64_t seed;
   int explorer;      // its process id
+  uint32_t checkedTo; // for a run resumed after a certification: checkedAt when it stopped, else 0
   bool boundHit;     // the preemption bound cut off some schedule of this search
   CertReq certReq;
   bool certifying;   // this execution runs certReq
