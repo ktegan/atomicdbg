@@ -388,11 +388,26 @@ def jobs_workers_end():
         out += got
     return ok, out
 
+
+def nothing_left_running():
+    # no process of a search outlives it, whether it passes or stops at a failure
+    left = []
+    for f, t in (("sync.cpp", "thread_results"), ("sync.cpp", "unprotected_counter"), ("coherence.cpp", "lb_relaxed")) * 4:
+        p = subprocess.Popen([sys.executable, str(ADBG), "check", str(ROOT / "tests" / "litmus" / f), "--test", t, "--model", "c++"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        p.wait(timeout=600)
+        time.sleep(0.3)
+        for q in filter(str.isdigit, os.listdir("/proc")):
+            try: stat = pathlib.Path(f"/proc/{q}/stat").read_text().rsplit(")", 1)[1].split()
+            except OSError: continue
+            if int(stat[3]) == p.pid and stat[0] != "Z": left.append(f"{t}: {q}"); os.kill(int(q), signal.SIGKILL)
+    return not left, "\n".join(left)
+
 CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, rounds_only_if_useful, kernel_threads_same_search, heap_identity, stuck_child_killed,
-         jobs_same_result, checkpoint_resume, jobs_workers_end, mixed_size_counted_once, model_bounds,
+         jobs_same_result, checkpoint_resume, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_join_and_asm, random_mode, explain_names_limits]

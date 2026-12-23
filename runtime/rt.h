@@ -178,6 +178,7 @@ struct Shared : ExecOut, TestOut {
   uint32_t prefixLen;
   bool random;
   uint64_t seed;
+  int explorer;      // its process id
   bool boundHit;     // the preemption bound cut off some schedule of this search
   CertReq certReq;
   bool certifying;   // this execution runs certReq

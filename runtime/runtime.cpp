@@ -768,6 +768,12 @@ void setFlag(int *f, int v) {
   rawCall(SYS_futex, (long)f, FUTEX_WAKE, 1);
 }
 
+// Ends this process when the explorer ends, or now if it has.
+void endWithExplorer() {
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+  if (rawCall(SYS_getppid) != S->explorer) rawCall(SYS_exit_group, 3);
+}
+
 // Makes room for a snapshot: drops the one whose loss costs least, close to
 // its neighbours and far from here.
 bool thinSnaps() {
@@ -807,7 +813,7 @@ void snapshot(uint32_t depth) {
   // The copies are the explorer's children. fork() would free the other threads' stacks.
   auto copy = [] {
     long pid = rawCall(SYS_clone, CLONE_PARENT | SIGCHLD);
-    if (!pid) prctl(PR_SET_PDEATHSIG, SIGKILL); // do not outlive the explorer
+    if (!pid) endWithExplorer();
     return (int)pid;
   };
   if (int pid = copy()) {
@@ -1142,7 +1148,7 @@ void checkKeepable() {
 }
 
 // commutes: the current thread's next step gives the same graph before or
-// after any step of the others, so it needs no choice.
+// after any step of the others, up to thread numbers. So it needs no choice.
 void pickNext(bool countSteps, bool commutes) {
   Thread *t = self;
   if (!Promises.empty()) checkKeepable();
@@ -2920,6 +2926,7 @@ void onSignal(int sig) {
 }
 
 [[noreturn]] void runChild(const Test &t, int outFd) {
+  endWithExplorer();
   curTest = t.name;
   dup2(outFd, 1);
   dup2(outFd, 2);
@@ -3181,6 +3188,7 @@ pid_t startFromSnap() {
 
 void runOne(const Test &t, int outFd) {
   static_cast<ExecOut &>(*S) = {};
+  S->explorer = getpid();
   ftruncate(outFd, 0);
   fflush(stdout);
   if (doneFd[0] < 0 && pipe2(doneFd, O_NONBLOCK) != 0) doneFd[0] = doneFd[1] = -1;
