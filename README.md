@@ -166,7 +166,11 @@ Each test prints one line:
 - `INCOMPLETE`: every execution was cut off, so nothing was checked.
 - `FAIL`: a bug, with the execution that shows it.
 
-Exit status is 0 if every test passes and 1 otherwise.
+Exit status:
+- 0: every test passed.
+- 1: a test did not pass, or the code did not compile.
+- 2: an option is wrong, or no test matches.
+- 3: a `--checkpoint` run was stopped by a signal. The same command resumes it.
 
 `explain` explains a failing execution by the standard's rules. It runs a
 test, with the same options as `check`, or reads a report from `check --json`.
@@ -227,8 +231,8 @@ programming language memory models?":
 `validate/README.md` for how to run each check and for the latest results.
 - herd7 (herdtools7) on about 4,700 litmus tests. Most are generated with
   diyone7: the classic shapes with two to four threads, with every combination
-  of memory orders and fences. The rest are herdtools7's own C tests. Both
-  tools must allow the same outcomes.
+  of memory orders, and with each kind of fence between relaxed accesses. The
+  rest are herdtools7's own C tests. Both tools must allow the same outcomes.
 - `validate/bounds.py` checks `--model c++` against two models. The C++20
   axioms must allow every outcome it finds. It must find every outcome of the
   IMM hardware model.
