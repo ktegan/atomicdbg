@@ -142,6 +142,8 @@ struct Shared {
 
   uint32_t nevents, nlocs;
   uint64_t steps;
+  uint32_t checkedAt; // number of events when pickNext last checked the state
+  uint32_t checkedTo; // for a run resumed after a certification: checkedAt when it stopped, else 0
   Event events[kMaxEvents];
   LocInfo locs[kMaxLocs];
   Choice choices[kMaxChoices];

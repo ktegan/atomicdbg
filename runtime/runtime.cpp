@@ -914,9 +914,8 @@ void pickNext(bool countSteps) {
     finish(StBound, nullptr, "execution exceeded %lu steps", (unsigned long)O.maxSteps);
   // The state is checked once per new event: without one it is the state
   // already recorded at the previous scheduling point of this execution.
-  static uint32_t checkedAt = ~0u;
-  if (!S->random && !S->certifying && S->nchoices >= S->prefixLen && S->nevents != checkedAt) {
-    checkedAt = S->nevents;
+  if (!S->random && !S->certifying && S->nchoices >= S->prefixLen && S->nevents != S->checkedAt && S->nevents > S->checkedTo) {
+    S->checkedAt = S->nevents;
     if (seenState()) finish(StRedundant, nullptr, "reached an already explored state");
   }
   // Spinning threads yield. A yield spinner may also continue, at the cost of
@@ -2908,6 +2907,7 @@ void runOne(const Test &t, int outFd) {
   S->raceSrc = nullptr;
   S->nevents = S->nlocs = 0;
   S->steps = 0;
+  S->checkedAt = 0;
   S->certOk = false;
   S->early.n = 0;
   S->ignoredNow = 0;
@@ -2992,8 +2992,11 @@ bool addEarlySet(CertEntry &c, const EarlySet &a) {
 // Decides the certification an execution stopped for after `stopped`
 // choices (see certified): replays the choices before the promise's first
 // read, then searches the writing thread's own choices.
+// The stopped execution then runs again. The states it recorded do not count
+// as explored.
 void certify(const Test &t, int outFd, uint32_t stopped) {
   const CertReq q = S->certReq;
+  S->checkedTo = std::max(S->checkedTo, S->checkedAt);
   // Not on the heap: children inherit the explorer's heap layout, and
   // addresses identify locations across executions.
   static Choice saved[kMaxChoices];
@@ -3170,6 +3173,7 @@ void donate(uint32_t &floor) {
         S->prefixLen = stopped;
         continue;
       }
+      S->checkedTo = 0;
       ++C->runs;
       if (S->status != StRedundant || S->ignoredDrop)
         for (size_t k = 0; k < O.ignore.size(); ++k) S->ignored[k] += S->ignoredNow >> k & 1;
@@ -3476,6 +3480,7 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
       S->prefixLen = stopped;
       continue;
     }
+    S->checkedTo = 0;
     if (S->status != StRedundant || S->ignoredDrop) // count executions each --ignore spec matched
       for (size_t k = 0; k < O.ignore.size(); ++k) S->ignored[k] += S->ignoredNow >> k & 1;
     if (S->status == StRedundant) { // explored before, or no valid seq_cst order

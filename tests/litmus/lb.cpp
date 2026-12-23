@@ -52,6 +52,19 @@ ADBG_TEST(lb_release_cxx) {
   ADBG_ASSERT(!(r1 == 1 && r2 == 1), "load buffering through releases");
 }
 
+// A cycle of three threads. Here only one order of the threads finds it, and
+// the execution stops for a certification when one thread is left to run.
+// args lb_three_cxx: --model c++ --bound 0
+ADBG_TEST(lb_three_cxx) {
+  atomic<int> x{0}, y{0}, z{0};
+  int r1 = 0, r2 = 0, r3 = 0;
+  thread a([&] { r1 = x.load(); y.store(1, RLX); });
+  thread b([&] { r2 = y.load(RLX); z.store(1); });
+  thread c([&] { r3 = z.load(RLX); x.store(1); });
+  a.join(); b.join(); c.join();
+  ADBG_REACHABLE(r1 == 1 && r2 == 1 && r3 == 1, "(1,1,1)");
+}
+
 // args lb_one_release_cxx: --model c++
 ADBG_TEST(lb_one_release_cxx) {
   atomic<int> x{0}, y{0};
