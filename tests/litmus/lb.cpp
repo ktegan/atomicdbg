@@ -548,3 +548,27 @@ ADBG_TEST(lb_addr_load_cxx) {
   a.join(); b.join();
   ADBG_REACHABLE(r1 == 1 && r2 == 1, "(1,1)");
 }
+
+// T1 stores 1 to x twice, and T0's read of x is a promise that either store
+// can keep. The outcome is allowed only if the second one keeps it: a read of
+// the first comes before the second in the order of the seq_cst fences.
+// expect lb_equal_stores_cxx: assertion
+// args lb_equal_stores_cxx: --model c++ --bound -1
+ADBG_TEST(lb_equal_stores_cxx) {
+  std::atomic<int> x{0}, y{0}, y2{0}, z{0};
+  int a, b;
+  std::thread t1([&] {
+    a = y2.load(std::memory_order_relaxed);
+    x.store(1, std::memory_order_relaxed);
+    x.store(1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    b = z.load(std::memory_order_relaxed);
+  });
+  std::thread t2([&] { y2.store(y.load(std::memory_order_relaxed), std::memory_order_relaxed); });
+  z.store(1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  int r1 = x.load(std::memory_order_relaxed);
+  y.store(1, std::memory_order_relaxed);
+  t1.join(), t2.join();
+  ADBG_ASSERT(!(r1 == 1 && a == 1 && b == 0), "the second store keeps the promise");
+}

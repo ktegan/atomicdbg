@@ -272,6 +272,7 @@ struct Thread {
   uint32_t certEv = 0;              // ... S->nevents then
   uint64_t h = 0;      // hash of this thread's events so far
   uint32_t nev = 0;    // events so far
+  uint64_t timedOutAt = 0; // hash of the values of nev at which a wait timed out
 };
 
 std::vector<WriteRec> W;
@@ -765,9 +766,10 @@ void waitFirstTurn() {
 }
 
 
+// Wakes all waiters: a copy just killed may still wait on the slot of the one that is meant.
 void setFlag(int *f, int v) {
   __atomic_store_n(f, v, __ATOMIC_RELEASE);
-  rawCall(SYS_futex, (long)f, FUTEX_WAKE, 1);
+  rawCall(SYS_futex, (long)f, FUTEX_WAKE, INT_MAX);
 }
 
 // Ends this process when the explorer ends, or now if it has.
@@ -926,7 +928,12 @@ uint64_t eventHash(const Event &e, uint64_t (*id)(int) = ident) {
   return mix(k, id(e.rf) ^ mix(id(e.sync)));
 }
 
+bool refold; // a kept promise changed events that may be folded already
 void foldEvents() {
+  if (refold) {
+    refold = false, folded = 0;
+    for (Thread *t : T) if (t) t->h = 0;
+  }
   for (; folded < S->nevents; ++folded) T[S->events[folded].tid]->h = mix(T[S->events[folded].tid]->h, eventHash(S->events[folded]));
 }
 
@@ -946,7 +953,7 @@ uint64_t stateHash() {
   uint64_t h = mix(mix((last ? self->id : 0) + 1000 * idleRounds), vclock);
   for (int i = 0; i < nthreads; ++i) {
     Thread &t = *T[i];
-    uint64_t th = mix(t.h, i | t.st << 4 | t.spin.kind << 6 | t.wait << 8 | (uint64_t)t.spin.continued << 16 | (uint64_t)t.spin.freeReads << 32);
+    uint64_t th = mix(t.h + t.timedOutAt, i | t.st << 4 | t.spin.kind << 6 | t.wait << 8 | (uint64_t)t.spin.continued << 16 | (uint64_t)t.spin.freeReads << 32);
     if (t.wait == WFutex) th += mix((uintptr_t)t.waitObj, 5); // a requeue may have moved it
     h += mix(th + t.spin.hash());
   }
@@ -985,9 +992,8 @@ uint64_t graphId(int ev) { return ev < 0 ? (uint64_t)(ev + 3) : graphIds[ev]; }
 
 // True if the search found this execution graph before, e.g. in an earlier round.
 bool foundBefore() {
-  // Hashed afresh, for two reasons. Keeping a promise sets a read's rf and
-  // sync after the read was folded into its thread's hash. And heapKey names
-  // the locations, and the values that point into heap blocks.
+  // Hashed afresh: heapKey names the locations, and the values that point
+  // into heap blocks.
   // Plain accesses (logged for --graphs) and frees are left out. Race-free
   // plain reads follow from the rest. Frees, and the threads' own heap
   // bookkeeping, depend on the order threads allocated in.
@@ -1319,8 +1325,7 @@ bool blockUntil(WaitKind k, const void *obj, const timespec *abs, clockid_t clk)
   }
   block(k, obj, -1);
   if (self->timedOut) { // the thread can tell a timeout from a wakeup
-    foldEvents();
-    self->h = mix(self->h, 1);
+    self->timedOutAt = mix(self->timedOutAt, self->nev);
   }
   return self->timedOut;
 }
@@ -2234,6 +2239,7 @@ void fulfill(Loc &L, int id) {
     orderKept(L, kept, id);
     i = 0; // promises tried before may now fit
     allKept = Promises.empty();
+    refold = true;
   }
   for (Promise &p : Promises) p.lowEq = p.highEq = false;
 }
