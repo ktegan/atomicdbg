@@ -169,6 +169,8 @@ def cmd_explain(args):
             if not report.exists(): sys.exit("adbg: no report was written")
             g = json.loads(report.read_text())
     if args.files[0].endswith(".json"): g = json.loads(report.read_text())
+    if g.get("tests", 1) > 1: sys.exit(f"adbg: explain needs one test: choose one of the {g['tests']} with --test")
+    if g.get("result") == "incomplete": sys.exit(f"adbg: nothing to explain: every execution was cut off ({g.get('message', '')})")
     if g.get("status", "ok") == "ok":
         explain.claim(g)
         return 0

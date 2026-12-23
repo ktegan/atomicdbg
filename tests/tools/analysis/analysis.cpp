@@ -287,3 +287,37 @@ ADBG_TEST(observe_order) {
   ADBG_OBSERVE("b", 2);
   t.join();
 }
+
+// A read's value can leave its thread through a join: main's store, or another thread's, comes after it.
+static atomic<int> joinX, joinY;
+static void *readX(void *) { int a = joinX.load(RLX); ADBG_OBSERVE("a", a); return nullptr; }
+static void *readY(void *) { int b = joinY.load(RLX); ADBG_OBSERVE("b", b); return nullptr; }
+static void *readYstoreX(void *) { readY(nullptr); joinX.store(1, RLX); return nullptr; }
+template <void *(*Read)(void *), int Store>
+static void *joinThenStore(void *) {
+  pthread_t t;
+  pthread_create(&t, nullptr, Read, nullptr);
+  pthread_join(t, nullptr);
+  (Store ? joinY : joinX).store(1, RLX);
+  return nullptr;
+}
+static void runBoth(void *(*f)(void *), void *(*g)(void *)) {
+  pthread_t p, q;
+  pthread_create(&p, nullptr, f, nullptr);
+  pthread_create(&q, nullptr, g, nullptr);
+  pthread_join(p, nullptr);
+  pthread_join(q, nullptr);
+}
+ADBG_TEST(store_after_join) { runBoth(joinThenStore<readX, 1>, readYstoreX); }
+ADBG_TEST(both_store_after_join) { runBoth(joinThenStore<readX, 1>, joinThenStore<readY, 0>); }
+
+// An empty asm returns its input pointer.
+ADBG_TEST(pointer_through_asm) {
+  runBoth([](void *) -> void * {
+    readX(nullptr);
+    atomic<int> *p = &joinY;
+    asm("" : "+r"(p));
+    p->store(1, RLX);
+    return nullptr;
+  }, readYstoreX);
+}

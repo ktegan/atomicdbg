@@ -221,7 +221,11 @@ class Gen:
         test.insert(0, "int res0[4] = {0, 0, 0, 0};")
         test += spawns
         test += [decl] + body
-        test += joins
+        for j in joins:  # what follows a join may depend on the joined thread's reads
+            test.append(j)
+            if r.random() < 0.25:
+                self.features.add("store_after_join")
+                test.append(f"{self.loc_main(r.randrange(n))}.store({r.choice([1, 2])}, {self.order('store')});")
         observe += [f'ADBG_OBSERVE("t0_{k}", res0[{k}]);' for k in range(4)]
         if r.random() < 0.35:
             self.features.add("final_values")
@@ -239,7 +243,7 @@ def parse(out):
     """{test: dict(status, execs, how, outcomes, analysis)} from adbg check's output."""
     res, cur = {}, None
     for l in out.splitlines():
-        if m := re.match(r"PASS  (\S+)  (\d+) executions \((.*?)\)", l):
+        if m := re.match(r"PASS  (\S+)  (\d+) executions \((.*)\)", l):
             cur = res[m[1]] = dict(status="ok", execs=int(m[2]), how=m[3], outcomes=[], analysis=None)
         elif m := re.match(r"(FAIL|INCOMPLETE)  (\S+)  \((\w+)", l):
             cur = res[m[2]] = dict(status=m[3] if m[1] == "FAIL" else "incomplete", detail="", outcomes=[])
@@ -567,7 +571,8 @@ def main():
     z.save()
     (z.out / "report.md").write_text(summary(z.rep))
     print(summary(z.rep), end="")
-    return 1 if z.rep["differences"] else 0
+    missed = [m for m, v in z.rep.get("mutants", {}).items() if not v.get("caught")] if "mutants" in a.phases else []
+    return 1 if z.rep["differences"] or missed else 0
 
 
 if __name__ == "__main__":

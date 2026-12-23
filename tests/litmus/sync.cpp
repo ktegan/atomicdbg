@@ -119,3 +119,30 @@ ADBG_TEST(key_destructor) {
   b.join();
   pthread_key_delete(key);
 }
+
+// expect spurious_is_not_timeout: assertion
+// A spurious wakeup and a timeout leave the same events, but the caller can tell them apart.
+ADBG_TEST(spurious_is_not_timeout) {
+  mutex m;
+  condition_variable cv;
+  atomic<int> x{0};
+  unique_lock<mutex> l(m);
+  bool timedOut = cv.wait_for(l, chrono::milliseconds(1)) == cv_status::timeout;
+  x.store(1);
+  ADBG_ASSERT(timedOut, "woke spuriously");
+}
+
+int initLocal(bool fail) {
+  once_flag f;
+  int n = 0;
+  for (int i = 0; i < 2; ++i)
+    try { call_once(f, [&] { if (fail && !i) throw 1; ++n; }); } catch (int) {}
+  return n;
+}
+
+// The second call's flag is a new object in the same place. An initialization that throws runs again.
+ADBG_TEST(once_flag_reused_or_throws) {
+  ADBG_ASSERT(initLocal(false) == 1, "first flag");
+  ADBG_ASSERT(initLocal(false) == 1, "second flag");
+  ADBG_ASSERT(initLocal(true) == 1, "after an exception");
+}

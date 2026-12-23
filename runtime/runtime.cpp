@@ -177,7 +177,8 @@ struct Thread {
   uint64_t lin = 1;    // lineage: the same in every execution, unlike id
   uint32_t nspawned = 0;
   int inEv = -1;       // last event that may have brought in other threads' values (a read, lock, join...)
-  int prunedEv = -1;   // first read the promise analysis cleared: no later write of this thread is read by others
+  int prunedEv = -1;   // first read the promise analysis cleared, or join of a thread with one: no other
+                       // thread reads what this thread writes later
   uint32_t nallocs = 0; // heap blocks allocated so far (see heapKey)
   VC dep;              // per thread j, 1 + last event of j this thread's events may depend on through
                        // sb and rf (promised reads aside); locks and waits count as depending on all
@@ -710,9 +711,11 @@ uint64_t moHash(const Loc &L, uint64_t m, bool initVals = true, uint64_t (*id)(i
   return m;
 }
 
+int64_t vclock; // ns the test's clocks have advanced (see clockNow)
+
 uint64_t stateHash() {
   foldEvents();
-  uint64_t h = mix(self->id + 1000 * idleRounds);
+  uint64_t h = mix(mix(self->id + 1000 * idleRounds), vclock);
   for (int i = 0; i < nthreads; ++i) {
     Thread &t = *T[i];
     uint64_t th = mix(t.h, i | t.st << 4 | t.spinning << 6 | t.wait << 8 | (uint64_t)t.spins << 16 | (uint64_t)t.freeSpins << 32);
@@ -720,6 +723,8 @@ uint64_t stateHash() {
     for (uintptr_t a : t.idleSeen) th += mix(a, 3);
     for (auto &[a, r] : t.lastRead)
       if (r.stale) th += mix(a, r.stale); // budgets left for stale reads
+    for (auto &[site, r] : t.spurious)
+      if (r.n) th += mix((uintptr_t)site, r.n + 100); // ... and for spurious wakeups
     h += mix(th);
   }
   auto wid = [](int w) { return w < 0 || W[w].ev < 0 ? (uint64_t)w : ident(W[w].ev); };
@@ -880,7 +885,7 @@ void noteRead(const char *src, int bits) {
 void analysedRead(int bits, const char *src) {
   if (analysedModules != 1) bits = NotAnalysed;
   readNoPromises = O.cxx && O.promiseAnalysis && bits & NoPromises;
-  if (bits & NoPromises && self->prunedEv < 0) self->prunedEv = S->nevents;
+  if (O.promiseAnalysis && bits & NoPromises && self->prunedEv < 0) self->prunedEv = S->nevents;
   if (!O.cxx || S->certifying) return;
   noteRead(src, bits);
   if (bits & NotAnalysed && O.failIfNotSafe && O.promiseAnalysis)
@@ -893,7 +898,7 @@ void analysedRead(int bits, const char *src) {
 void checkAnalysis(int u, int wev, const char *src, const char *what) {
   int pe = T[u]->prunedEv;
   if (pe >= 0 && wev >= pe)
-    finish(StError, src, "the promise analysis is wrong: it found that nothing thread %d does after its read at %s reaches another thread, but %s",
+    finish(StError, src, "the promise analysis is wrong: it found that nothing thread %d does after the read or join at %s reaches another thread, but %s",
            u, pe < (int)S->nevents && S->events[pe].src ? S->events[pe].src : "?", what);
 }
 
@@ -1062,7 +1067,6 @@ void wake(Thread *t) {
 // polling a clock end.
 constexpr int kClocks = 12;
 int64_t clockBase[kClocks];
-int64_t vclock;
 int64_t ns(const timespec &ts) { return ts.tv_sec * 1000000000ll + ts.tv_nsec; }
 int64_t clockNow(clockid_t c) { return (c >= 0 && c < kClocks ? clockBase[c] : 0) + vclock; }
 
@@ -1090,6 +1094,10 @@ bool blockUntil(WaitKind k, const void *obj, const timespec *abs, clockid_t clk)
     self->deadline = ns(*abs);
   }
   block(k, obj, -1);
+  if (self->timedOut) { // the thread can tell a timeout from a wakeup
+    foldEvents();
+    self->h = mix(self->h, 1);
+  }
   return self->timedOut;
 }
 
@@ -2371,12 +2379,10 @@ void plainWriteLocs(uintptr_t a, uint64_t n, int ev) {
   for (; it != Locs.end() && it->first < a + n; ++it) {
     Loc &L = *it->second;
     if (L.addr + L.size <= a) continue;
-    uint64_t v = 0;
-    memcpy(&v, (void *)L.addr, L.size); // real memory already holds the new bytes
     WriteRec w;
     w.tid = self->id;
     w.clk = self->vc.c[self->id];
-    w.val = v;
+    w.val = toVal((void *)L.addr, L.size); // real memory already holds the new bytes
     w.ev = ev;
     W.push_back(w);
     L.mo.push_back(W.size() - 1);
@@ -2521,7 +2527,11 @@ void ntPerform(size_t i) {
   Thread &t = *self;
   auto hits = [](const Thread::NtStore &x, uintptr_t a, uint64_t n) { return x.a < a + n && a < x.a + x.bytes.size(); };
   for (size_t j = 0; j < i; ++j)
-    if (hits(t.nt[j], t.nt[i].a, t.nt[i].bytes.size())) { ntPerform(j); return ntPerform(i - 1); }
+    if (hits(t.nt[j], t.nt[i].a, t.nt[i].bytes.size())) { // first the older ones to the same bytes, all before i
+      size_t n = t.nt.size();
+      ntPerform(j);
+      return ntPerform(i - (n - t.nt.size()));
+    }
   Thread::NtStore x = std::move(t.nt[i]);
   t.nt.erase(t.nt.begin() + i);
   int racy = t.racy;
@@ -2542,7 +2552,7 @@ void ntBefore(uintptr_t a, uint64_t n, uintptr_t a2 = 0, uint64_t n2 = 0) {
   for (size_t i = 0; i < t.nt.size();) {
     const auto &x = t.nt[i];
     uintptr_t e = x.a + x.bytes.size();
-    if ((x.a < a + n && a < e) || (x.a < a2 + n2 && a2 < e)) ntPerform(i);
+    if ((x.a < a + n && a < e) || (x.a < a2 + n2 && a2 < e)) ntPerform(i), i = 0; // may perform older ones too
     else ++i;
   }
   for (uint32_t k; !t.nt.empty() && (k = choose(t.nt.size() + 1, ChNt));) ntPerform(k - 1);
@@ -3433,9 +3443,11 @@ void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
       return;
     }
     if (failed >= 0) {
-      uint64_t hb = S->hbChecks;
+      uint64_t hb = S->hbChecks, ignored[kMaxIgnore];
+      memcpy(ignored, S->ignored, sizeof ignored);
       memcpy(S, Sw[failed], sizeof(Shared));
       S->hbChecks = hb;
+      memcpy(S->ignored, ignored, sizeof ignored);
       ftruncate(outFd, 0);
       pwrite(outFd, C->out[failed].out, C->out[failed].outLen, 0);
       r.failed = true;
@@ -3476,7 +3488,7 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
   if ((O.jobs > 1 || !O.checkpoint.empty()) && !S->random) return searchParallel(t, outFd, r, deadline);
   for (;;) {
     S->random = O.randomRuns > 0;
-    S->seed = O.seed * 1000003 + r.execs;
+    S->seed = O.seed * 1000003 + r.execs + r.redundant;
     runOne(t, outFd);
     if (S->status == StCert) { // certify, then run the same choices again
       uint32_t stopped = S->nchoices;
@@ -3494,7 +3506,8 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
     else if (S->status != StOk && S->status != StRedundant) { r.failed = true; return; }
     if (S->random) {
       if (O.cxx) mergeFutures();
-      if (r.execs >= O.randomRuns) return;
+      if (r.execs >= O.randomRuns || r.execs + r.redundant >= O.maxExecs) return;
+      S->prefixLen = 0;
       continue;
     }
     int i = (int)S->nchoices - 1;
@@ -3527,6 +3540,8 @@ bool explore(const Test &t, int outFd) {
   memset(S->ignored, 0, sizeof S->ignored);
   S->noutcomes = 0;
   S->outcomesFull = false;
+  certRuns = certifications = 0;
+  memset(discarded, 0, sizeof discarded);
   // With --time, search with bound 0, 1, 2, ... until the budget is spent.
   double deadline = O.timeSec > 0 ? now() + O.timeSec : 0;
   if (deadline) O.bound = 0;
@@ -3584,6 +3599,7 @@ bool explore(const Test &t, int outFd) {
     if (on) lim += (lim.empty() ? "" : ", ") + s, limits.push_back(s);
   };
   add(hit, std::to_string(done) + " preemptions");
+  add(r.pruned, std::to_string(O.maxSteps) + " operations per execution (--max-steps)");
   add(S->capped & CapStale, std::to_string(O.staleRepeat) + " stale reads in a row (--stale-repeat)");
   add(S->capped & CapSpurious, std::to_string(O.spurious) + " spurious CAS failures or wakeups in a row (--spurious)");
   add(S->capped & CapSpin, std::to_string(kSpinCap) + " continued spin loop iterations");
@@ -3975,6 +3991,7 @@ void __adbg_free(void *p) {
   // The bytes allocated; malloc's usable size for blocks from elsewhere.
   auto it = Blocks.find((uintptr_t)p);
   size_t n = it != Blocks.end() ? it->second.end - it->first : malloc_usable_size(p);
+  ntBefore((uintptr_t)p, n);
   access((uintptr_t)p, n, true, false, self->lastSrc);
   // --graphs: the storage ends here, and a later allocation of it is a new
   // object ([new.delete.dataraces]).
@@ -4040,6 +4057,7 @@ int pthread_join(pthread_t th, void **ret) {
   self->dep.join(t->dep);
   self->dep.c[t->id] = t->endEv + 1;
   t->joined = true;
+  if (t->prunedEv >= 0 && self->prunedEv < 0) self->prunedEv = S->nevents;
   int ev = logEv(EvJoin, Acquire, nullptr, 0, 0, 0, self->lastSrc);
   S->events[ev].sync = t->endEv;
   S->events[ev].other = t->id;
@@ -4209,9 +4227,15 @@ static void onceEnd(const void *o, bool done, const char *src) {
 
 int pthread_once(pthread_once_t *o, void (*fn)()) {
   if (!active()) return ((int (*)(pthread_once_t *, void (*)()))sym("pthread_once"))(o, fn);
+  // *o is as in glibc: 0 for a new object, 2 once done. Done without a record
+  // here: it ran before the test.
+  constexpr int kDone = 2;
+  if (*o == 0) { if (auto it = Once.find(o); it != Once.end() && it->second.state == 2) Once.erase(it); }
+  else if (*o == kDone && !Once.count(o)) return 0;
   const char *src = self->lastSrc;
   if (onceBegin(o, src)) {
-    fn();
+    try { fn(); } catch (...) { onceEnd(o, false, src); throw; }
+    *o = kDone;
     onceEnd(o, true, src);
   }
   return 0;
@@ -4336,13 +4360,14 @@ static int condWait(pthread_cond_t *c, pthread_mutex_t *m, const timespec *abs, 
   Thread &t = *self;
   t.curStk = stackHash();
   mutexUnlock(m, src);
-  logEv(EvWait, Relaxed, nullptr, (uintptr_t)c, 0, 0, src);
+  int ev = logEv(EvWait, Relaxed, nullptr, (uintptr_t)c, 0, 0, src);
   auto &sp = t.spurious[(const char *)c];
   bool spurious = false;
   if (sp.n < O.spurious) spurious = choose(2, ChWake) == 1;
   else if (sp.stk != t.curStk || sp.nw != t.wsig) S->capped |= CapSpurious;
   sp = {spurious ? sp.n + 1 : 0, t.curStk, t.wsig};
   bool timeout = !spurious && blockUntil(WCond, c, abs, clk);
+  S->events[ev].old = timeout;
   mutexLock(m, src, isRecursive(m));
   return timeout ? ETIMEDOUT : 0;
 }
@@ -4410,7 +4435,7 @@ static long futexWait(int *addr, int val, const timespec *abs, clockid_t clk, ui
   futexTid = t.id, futexInWait = true;
   __adbg_load(addr, 4, Relaxed, &cur, src);
   futexTid = -1, futexInWait = false;
-  logEv(EvWait, Relaxed, nullptr, (uintptr_t)addr, 4, val, src);
+  int ev = logEv(EvWait, Relaxed, nullptr, (uintptr_t)addr, 4, val, src);
   if (cur != val) { errno = EAGAIN; return -1; }
   t.curStk = stackHash();
   auto &sp = t.spurious[(const char *)addr];
@@ -4420,7 +4445,7 @@ static long futexWait(int *addr, int val, const timespec *abs, clockid_t clk, ui
   sp = {spurious ? sp.n + 1 : 0, t.curStk, t.wsig};
   if (spurious) return 0;
   t.futexBits = bits, t.futexPrivate = priv;
-  if (blockUntil(WFutex, addr, abs, clk)) { errno = ETIMEDOUT; return -1; }
+  if (blockUntil(WFutex, addr, abs, clk)) { S->events[ev].old = 1; errno = ETIMEDOUT; return -1; }
   return 0;
 }
 
@@ -4590,6 +4615,7 @@ int main(int argc, char **argv) {
   F = (Found *)mmap(nullptr, sizeof(Found) * kFound, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (S == MAP_FAILED || V == MAP_FAILED || F == MAP_FAILED) { perror("mmap"); return 2; }
   int outFd = memfd_create("adbg-output", 0);
+  for (const Test &t : tests()) O.ntests += O.test.empty() || O.test == t.name;
   int failed = 0, ran = 0;
   for (const Test &t : tests()) {
     if (!O.test.empty() && O.test != t.name) continue;

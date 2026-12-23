@@ -194,6 +194,7 @@ struct Options {
   std::string graphs;        // append each kept execution's graph here, one JSON object per line
   std::string coverage;      // write source lines of executed atomic operations here
   std::string test;          // only run this test
+  int ntests = 0;            // tests this run checks
   std::string model = "rc11"; // --model as given
   bool quiet = false;
   bool stats = false; // --stats: count runs by what became of them

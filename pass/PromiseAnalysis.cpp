@@ -1,11 +1,12 @@
 // Which atomic reads need promises under --model c++.
 //
 // A read r of thread R takes a value from a later write only if that write
-// depends on r. For that, R must write something after r that another thread
-// reads. So r needs no promises if two things hold:
-//  * No other thread reads what R may write after r. "After" is in program
-//    order, through calls and returns.
-//  * R starts no thread after r.
+// depends on r. The dependency leaves R through a write that another thread
+// reads, a thread that R starts, or a join of R. So r needs no promises if
+// two things hold for what R does after r, and for what any thread does after
+// a join. "After" is in program order, through calls and returns.
+//  * No other thread reads what it may write.
+//  * It starts no thread.
 // A promise stays open until every thread that could keep it finishes. In
 // loops, such as a seqlock reader's, that is most of the cost of the search.
 //
@@ -94,6 +95,8 @@ bool named(StringRef N, std::initializer_list<const char *> L) {
     if (N == s) return true;
   return false;
 }
+
+bool joins(StringRef N) { return named(N, {"pthread_join", "_ZNSt6thread4joinEv"}); }
 
 // External functions are unknown code unless modelled: by name here and in
 // the analysis below, or by LLVM's model of the C library (libEffects).
@@ -567,6 +570,8 @@ struct Analysis {
       StringRef S = IA->getAsmString();
       if (!S.trim().empty() && !S.contains("mfence") && !S.contains("lock") && giveUp.empty())
         giveUp = "inline assembly at " + where(&CB);
+      if (!CB.getType()->isVoidTy()) // it may return its inputs
+        for (const Use &A : CB.args()) add(&CB, pts(A.get()));
       return;
     }
     int unknownTarget = -1;
@@ -959,6 +964,21 @@ struct Analysis {
     }
   }
 
+  // Per function, the effects of what runs after a join in it.
+  std::map<const Function *, Effects> AfterJoin;
+  void joined() {
+    for (const Function &F : M)
+      for (const Instruction &I : instructions(F)) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        const Function *C = CB ? CB->getCalledFunction() : nullptr;
+        if (!C || !joins(C->getName())) continue;
+        Effects &e = AfterJoin[&F];
+        e.add(Local[&I]); // pthread_join stores the thread's result
+        e.add(after(&I));
+        e.add(Cont[&F]);
+      }
+  }
+
   const std::set<const Function *> &reach(const Function *E) {
     auto [it, fresh] = Reach.try_emplace(E);
     if (fresh) {
@@ -994,6 +1014,25 @@ struct Analysis {
     return r;
   }
 
+  // How effects a of a thread with entry E reach another thread of a test with
+  // entries ks; "" if they do not. Sets why if the analysis cannot tell.
+  std::string leaves(const Effects &a, const Function *E, bool multiE,
+                     const std::vector<std::pair<const Function *, bool>> &ks, std::string &why) {
+    for (auto &[E2, multi2] : ks) {
+      if (E2 == E && (!multiE || mutant == 2)) continue;
+      const Effects &o = Summary[E2];
+      for (int w : a.wr) {
+        if (Objs[w].kind == Object::Unknown) {
+          if (!o.rd.empty() && why.empty()) why = Objs[w].why;
+        } else if (o.rd.count(w))
+          return "writes " + name(w) + ", which " + demangle(E2->getName().str()) + " reads";
+      }
+      for (int r : o.rd)
+        if (Objs[r].kind == Object::Unknown && !a.wr.empty() && why.empty()) why = Objs[r].why;
+    }
+    return "";
+  }
+
   ReadVerdict verdict(const Instruction &I) {
     if (!giveUp.empty()) return {Verdict::Unknown, giveUp};
     const Function *F = I.getFunction();
@@ -1011,18 +1050,16 @@ struct Analysis {
         if (!reach(E).count(F)) continue;
         reached = true;
         if (a.spawn) return {Verdict::Keep, "a thread starts after the read"};
-        for (auto &[E2, multi2] : ks) {
-          if (E2 == E && (!multiE || mutant == 2)) continue;
-          const Effects &o = Summary[E2];
-          for (int w : a.wr) {
-            if (Objs[w].kind == Object::Unknown) {
-              if (!o.rd.empty() && why.empty()) why = Objs[w].why;
-            } else if (o.rd.count(w))
-              return {Verdict::Keep, "writes " + name(w) + ", which " + demangle(E2->getName().str()) + " reads"};
+        if (std::string s = leaves(a, E, multiE, ks, why); !s.empty()) return {Verdict::Keep, s};
+        if (E == X) continue; // the test's own thread is not joined
+        for (auto &[J, multiJ] : ks)
+          for (const Function *G : reach(J)) {
+            auto j = AfterJoin.find(G);
+            if (j == AfterJoin.end()) continue;
+            if (j->second.spawn) return {Verdict::Keep, "a thread starts after a join"};
+            if (std::string s = leaves(j->second, J, multiJ, ks, why); !s.empty())
+              return {Verdict::Keep, "after a join, " + demangle(J->getName().str()) + " " + s};
           }
-          for (int r : o.rd)
-            if (Objs[r].kind == Object::Unknown && !a.wr.empty() && why.empty()) why = Objs[r].why;
-        }
       }
     }
     if (a.unknown >= 0) return {Verdict::Unknown, Objs[a.unknown].why};
@@ -1042,6 +1079,7 @@ analysePromises(Module &M, std::function<std::string(const Instruction *)> where
     A.summarise();
     A.threads();
     A.continuations();
+    A.joined();
   }
   DenseMap<const Instruction *, ReadVerdict> r;
   const char *logPath = getenv("ADBG_ANALYSIS_LOG"); // appends "source verdict reason" per read
