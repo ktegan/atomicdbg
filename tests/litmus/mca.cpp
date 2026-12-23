@@ -1,5 +1,5 @@
-// --model mca: any reordering the memory orders allow the compiler, run on
-// hardware that shows each write to all other threads at once (x86, AArch64,
+// --model mca: the compiler may make any reordering the memory orders allow.
+// The hardware shows each write to all other threads at once (x86, AArch64,
 // RISC-V). POWER and ARMv7 do not, so they get --model c++.
 #include <atomic>
 #include <thread>
@@ -107,9 +107,9 @@ ADBG_TEST(lb_data_mca) {
   ADBG_ASSERT(!(r1 == 1 && r2 == 1), "value out of thin air");
 }
 
-// A release fence keeps earlier reads before later writes, an acquire fence
-// earlier reads before everything after; acq_rel does not order a write
-// before a later read.
+// A release fence keeps earlier reads before later writes. An acquire fence
+// keeps earlier reads before everything after it. An acq_rel fence does not
+// order a write before a later read.
 // args fences_mca: --model mca
 ADBG_TEST(fences_mca) {
   atomic<int> x{0}, y{0};
@@ -146,9 +146,9 @@ ADBG_TEST(iriw_acq_power) { iriw<ACQ, ACQ>(true); }
 ADBG_TEST(iriw_acq_armv7) { iriw<ACQ, ACQ>(true); }
 
 // An acq_rel RMW, then a relaxed store. AArch64 may run the RMW as an
-// LDAXR/STLXR pair, whose write nothing orders before the later store;
-// RISC-V does so for compare-exchange (LR/SC) but not fetch_add (one AMO);
-// x86's locked instructions are full barriers.
+// LDAXR/STLXR pair, and nothing orders the pair's write before the later
+// store. RISC-V does so for compare-exchange (LR/SC) but not for fetch_add
+// (one AMO). x86's locked instructions are full barriers.
 template <bool Cas>
 void rmw_then_store(bool allowed) {
   atomic<int> x{0}, y{0};

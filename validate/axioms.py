@@ -1,17 +1,16 @@
 """Checks an atomicdbg execution graph against the C++20 memory model,
-independently of the runtime: happens-before, release sequences and
-synchronizes-with are derived here from the events, reads-from and
-modification order.
+independently of the runtime. It derives happens-before, release sequences and
+synchronizes-with itself, from the events, reads-from and modification order.
 
-The axioms are those of RC11 (Lahav et al., "Repairing Sequential
-Consistency in C/C++11", PLDI 2017), which C++20 adopted for seq_cst (P0668),
-with the C++20 release sequence (P0982). --model rc11 adds RC11's ban on
-po|rf cycles; --model mca adds the single global order of multi-copy-atomic
-hardware described in README.md.
+The axioms start from RC11 (Lahav et al., "Repairing Sequential Consistency in
+C/C++11", PLDI 2017). C++20 based its seq_cst rules on RC11 (P0668). The
+release sequence is the C++20 one (P0982). --model rc11 adds RC11's ban on po|rf
+cycles. --model mca adds the single global order of multi-copy-atomic hardware
+described in README.md.
 
 Synchronization of library primitives (mutexes, condition variables, futex
-wait) is taken from the trace's `sync` field; spawn and join are derived.
-Futex wait and wake count as seq_cst fences, as in the runtime.
+wait) comes from the trace's `sync` field. Spawn and join are derived. Futex
+wait and wake count as seq_cst fences, as in the runtime.
 """
 
 READS = {"load", "rmw", "cas_fail"}
@@ -37,10 +36,10 @@ CITE = {
 
 
 def renumber_freed(ev):
-    """Events with locations renumbered so that storage reused after a free
-    is a new location: a deallocation happens before the next allocation of
-    the same storage ([new.delete.dataraces]), so accesses before the free
-    and after it never race. Events are in execution order."""
+    """Events with locations renumbered, so that storage reused after a free is
+    a new location. A deallocation happens before the next allocation of the
+    same storage ([new.delete.dataraces]). So accesses before the free never
+    race with accesses after it. Events are in execution order."""
     frees = [(e["id"], e["addr"], e["addr"] + e["size"]) for e in ev if e["kind"] == "free"]
     ids, out = {}, []
     for e in ev:
@@ -310,15 +309,15 @@ class Graph:
     def check_mca(self):
         """One order of all operations (not fences) must fit:
         - program order where the compiler must keep it: after an acquire,
-          before a release, seq_cst operations among themselves, the same
-          location, and across a fence between them (a seq_cst fence orders
-          everything, an acquire fence what reads before it, a release fence
-          what writes after it);
+          before a release, between seq_cst operations, and on one location;
+        - program order across a fence: a seq_cst fence orders everything, an
+          acquire fence the reads before it, a release fence the writes after
+          it;
         - happens-before, reads-from between threads, modification order and
           from-reads.
-        An RMW marked "pair" (a load/store-exclusive pair) is two points: its
-        acquire orders what follows the read, its release what precedes the
-        write, and nothing orders later operations after the write."""
+        An RMW marked "pair" (a load/store-exclusive pair) is two points. Its
+        acquire orders what follows the read. Its release orders what precedes
+        the write. Nothing orders later operations after the write."""
         n, ev = self.n, self.ev
         kind = lambda i: ev[i]["kind"] if i < len(ev) else "init"  # initial writes come after the events
         kinds = PLAIN | {"lock", "unlock", "spawn", "join", "start", "end"}

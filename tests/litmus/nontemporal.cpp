@@ -1,5 +1,5 @@
-// Non-temporal stores (MOVNT*): x86 orders them only by SFENCE, MFENCE and
-// locked instructions, so a release store does not publish them.
+// Non-temporal stores (MOVNT*). x86 orders them only by SFENCE, MFENCE and
+// locked instructions. A release store does not publish them.
 #include <atomic>
 #include <atomicdbg.h>
 #include <immintrin.h>

@@ -1,12 +1,11 @@
 // adbg-reorder: per-function analysis of which memory operations the C++
 // memory model lets the compiler or CPU reorder.
 //
-// For every function it collects atomic operations, fences and plain
-// accesses to possibly shared memory, and links them into a flow graph that
-// follows the function's control flow (clang CFG): branches, loops, and the
-// bodies of called functions, which are inlined. Two operations x, y with a
-// path from x to y are ordered when every such path keeps y after x through
-// a chain of these rules:
+// It collects each function's atomic operations, fences and plain accesses to
+// possibly shared memory. It links them into a flow graph from the clang CFG,
+// with branches and loops. The bodies of called functions are inlined. Take
+// two operations x and y with a path from x to y. They are ordered if every
+// such path keeps y after x through a chain of these rules:
 //   same location     operations on the same object keep their order
 //   acquire           nothing after an acquire operation moves above it
 //   release           nothing before a release operation moves below it
@@ -14,16 +13,15 @@
 //   release fence     earlier operations stay before later atomic stores
 //   acquire fence     earlier atomic loads stay before later operations
 //   seq_cst fence     atomic operations on both sides stay on their side
-//   dependency        a store whose address or value depends on a loaded
-//                     value stays after that load
 // Every other pair may be swapped. In a loop, an operation can also pair
 // with one on the next iteration.
 //
-// Approximations: locations are identified by declaration (variable or
-// member path); two different pointers are assumed not to alias. Data flow
-// through local variables is flow-insensitive. Control dependencies, and
-// dependencies between loads (kept only by memory_order_consume), are not
-// used. Calls are inlined up to 4 deep when their body is available.
+// Approximations:
+//  * Locations are identified by declaration (variable or member path). Two
+//    different pointers are assumed not to alias.
+//  * Data flow through local variables is flow-insensitive.
+//  * Dependencies are not used. C++ keeps them only for memory_order_consume.
+//  * Calls are inlined up to 4 deep, when their body is available.
 
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
@@ -541,9 +539,9 @@ private:
     }
     setOrder(o, order);
     if (name.starts_with("compare_exchange")) {
-      // A failed compare_exchange is a load with the failure order (by
-      // default the success order without release), and stores nothing:
-      // rules hold only if they hold for both outcomes.
+      // A failed compare_exchange stores nothing. It is a load with the
+      // failure order, which defaults to the success order without release. So
+      // a rule holds only if it holds for both outcomes.
       if (fail.empty() || isa<CXXDefaultArgExpr>(orders[1]->IgnoreImplicit()))
         fail = order == "acq_rel" ? "acquire" : order == "release" ? "relaxed" : order;
       Op f;
@@ -878,8 +876,8 @@ void transfer(const Func &F, int x, int v, State &s) {
   }
 }
 
-// For each op x, a forward data flow over the graph: facts meet (and)
-// where paths join, and loops run until nothing changes.
+// For each op x, a forward data flow over the graph. Facts meet (and) where
+// paths join. Loops run until nothing changes.
 Analysis analyze(const Func &F) {
   size_t n = F.ops.size(), N = F.nodeOp.size();
   Analysis R(n, std::vector<Rel>(n));

@@ -1,0 +1,18 @@
+C lb_ctrl_one
+Source=C++20 [atomics.order] p9
+Why=Only one thread has a control dependency.
+Expect=rc11.cat=F rc11=F cpp20=A promising=A imm=A c++=A
+
+{ }
+
+P0(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(x, memory_order_relaxed);
+  if (r0 == 1) { atomic_store_explicit(y, 1, memory_order_relaxed); }
+}
+
+P1(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(y, memory_order_relaxed);
+  atomic_store_explicit(x, 1, memory_order_relaxed);
+}
+
+exists (0:r0=1 /\ 1:r0=1)

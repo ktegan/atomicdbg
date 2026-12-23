@@ -1,0 +1,14 @@
+AArch64 lb_strong_rmw_exclusive
+(* lb_strong_rmw as compiled to an exclusive loop, successful at once. Expect: Sometimes *)
+{ 0:X1=y; 0:X3=z; 1:X1=y; 1:X3=z; 1:X5=x; }
+ P0          | P1               ;
+ LDR W0,[X1] | LDR W0,[X3]      ;
+ CMP W0,#1   | LDXR W6,[X5] ;
+ B.NE L0     | ADD W7,W6,#1 ;
+ MOV W2,#1   | STLXR W8,W7,[X5] ;
+ STR W2,[X3] | CBNZ W8,L1 ;
+ L0:         | CBNZ W6,L1 ;
+             | MOV W2,#1        ;
+             | STR W2,[X1]      ;
+             | L1:              ;
+exists (0:X0=1 /\ 1:X0=1 /\ 1:X6=0)

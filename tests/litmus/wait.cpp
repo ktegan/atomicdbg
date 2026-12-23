@@ -2,11 +2,11 @@
 //
 // libstdc++'s notify skips the futex wake when its seq_cst load of the waiter
 // count reads 0. The waiter adds to the count (seq_cst) and then reads the
-// value; the notifier writes the value and then loads the count. Unless the
-// notifier's write is seq_cst, C++ lets both reads see the old values (store
-// buffering), so the wakeup is lost. x86-TSO allows this for a plain release
-// store; an RMW, or ARM and POWER, forbid it in hardware. The report names
-// these, and --ignore libstdc++-notify skips them.
+// value. The notifier writes the value and then loads the count. C++ lets both
+// reads see the old values (store buffering), and the wakeup is then lost.
+// Only a seq_cst write by the notifier prevents this. In hardware, x86-TSO
+// allows it for a plain release store, but not for an RMW. ARM and POWER
+// forbid it. The report names these, and --ignore libstdc++-notify skips them.
 #include <atomic>
 #include <barrier>
 #include <latch>

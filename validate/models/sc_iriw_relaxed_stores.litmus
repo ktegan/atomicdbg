@@ -1,0 +1,26 @@
+C sc_iriw_relaxed_stores
+Source=C++20 [atomics.order] p3.4
+Why=One seq_cst load misses a relaxed store and another sees it. C++20 puts the first before the second. RC11 does not, and GenMC uses RC11's rule.
+Expect=rc11.cat=A rc11=F cpp20=F promising=F imm=A c++=F
+
+{ }
+
+P0(atomic_int *x) {
+  atomic_store_explicit(x, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *y) {
+  atomic_store_explicit(y, 1, memory_order_relaxed);
+}
+
+P2(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(x, memory_order_seq_cst);
+  int r1 = atomic_load_explicit(y, memory_order_seq_cst);
+}
+
+P3(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(y, memory_order_seq_cst);
+  int r1 = atomic_load_explicit(x, memory_order_seq_cst);
+}
+
+exists (2:r0=1 /\ 2:r1=0 /\ 3:r0=1 /\ 3:r1=0)

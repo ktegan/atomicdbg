@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Explains one execution in terms of the C++ memory model, from relations
-derived independently of the runtime (axioms.py): which operations
-synchronize and why, which reads see an older value and why C++ allows it,
-and which accesses race.
+"""Explains one execution in terms of the C++ memory model:
+- which operations synchronize, and why
+- which reads see an older value, and why C++ allows it
+- which accesses race
+The relations come from axioms.py, which shares no code with the runtime.
 
   validate/explain.py REPORT.json            (adbg check --json)
   validate/explain.py GRAPHS.jsonl --line N  (adbg check --graphs)

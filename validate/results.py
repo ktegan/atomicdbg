@@ -3,9 +3,9 @@
 
   validate/results.py build/litmus/rc11.json build/litmus/c++.json ...
 
-One row per report: the reference, how many tests ran, how they compared,
-and how many of atomicdbg's passing searches were exhaustive (a failing one
-ends at a concrete execution).
+One row per report: the reference, how many tests ran, how they compared, and
+how many of atomicdbg's passing searches were exhaustive. A failing search ends
+at a concrete execution, so it does not count.
 """
 import json, sys, pathlib
 

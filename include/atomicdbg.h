@@ -56,11 +56,11 @@ void __adbg_observe(const char *name, long long value);
 
 #ifdef __cplusplus
 namespace adbg {
-// Accesses made while a RacyScope is alive are deliberate races (seqlock-style
-// reads/writes of a payload). They are modelled as relaxed atomic accesses of
+// Accesses made while a RacyScope is alive are deliberate races, such as a
+// seqlock's payload copy. They are modelled as relaxed atomic accesses of
 // aligned units (--granule bytes, default 8), like P1478
-// atomic_load_per_byte_memcpy, so stale and torn values are explored instead
-// of being reported as undefined behaviour.
+// atomic_load_per_byte_memcpy. Stale and torn values are then explored, not
+// reported as undefined behaviour.
 struct RacyScope {
   RacyScope() { __adbg_racy(1); }
   ~RacyScope() { __adbg_racy(0); }

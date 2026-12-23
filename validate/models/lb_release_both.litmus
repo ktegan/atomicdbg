@@ -1,0 +1,19 @@
+C lb_release_both
+Source=Kang et al. 2017 section 4.1 (LBr); Podkopaev et al. 2019 example 3.3
+Why=A release store is never promised. Arm and POWER keep the load before it. The axioms allow the outcome.
+Paper=F
+Expect=rc11.cat=F rc11=F cpp20=A promising=F imm=F c++=F
+
+{ }
+
+P0(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(x, memory_order_relaxed);
+  atomic_store_explicit(y, 1, memory_order_release);
+}
+
+P1(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(y, memory_order_relaxed);
+  atomic_store_explicit(x, 1, memory_order_release);
+}
+
+exists (0:r0=1 /\ 1:r0=1)

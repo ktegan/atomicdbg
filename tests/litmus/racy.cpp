@@ -29,9 +29,9 @@ ADBG_TEST(racy_disjoint_fields_coherence) {
   ADBG_ASSERT(!(r1 == 2 && r2 == 0), "b went back from 2 to 0");
 }
 
-// x86 may store a byte of a fast-string instruction (REP STOS, REP MOVS)
-// again after another thread's store to it. b reads the memset's 5, stores
-// 2, and reads 5 again: only a repeated store gives that.
+// A fast-string instruction (REP STOS, REP MOVS) may store a byte again after
+// another thread's store to it. b reads the memset's 5, stores 2, and reads 5
+// again. Only a repeated store gives that.
 template <bool Copy>
 void string_repeat(bool allowed) {
   static char buf[32], five[32];

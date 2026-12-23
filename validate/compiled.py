@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""The compiled-code layer: compiles each thread of C11 litmus tests with the
-real compiler (clang -O2) for a target, turns the assembly it emits into a
-litmus test for that architecture, runs it on herd7's model of the hardware,
-and checks that every outcome is one atomicdbg allows for the target
-(`--model aarch64|x86|riscv`). This covers what the compiler actually emits
-rather than the textbook mappings that herd_diff.py --arch assumes (the
-approach of Téléchat, Geeson and Sewell).
+"""The compiled-code layer: checks the code a real compiler emits.
+
+For each C11 litmus test, it compiles each thread with clang -O2 for a target.
+It turns the assembly into a litmus test for that architecture, and runs it on
+herd7's model of the hardware. atomicdbg must allow every outcome for the
+target (`--model aarch64|x86|riscv`). In contrast, herd_diff.py --arch assumes
+the textbook mappings. The approach is that of Téléchat (Geeson and Sewell).
 
   validate/compiled.py --arch aarch64 --report build/litmus/aarch64.json [TEST.litmus | DIR]...
 
-REPORT.json is from `herd_diff.py --arch ARCH --report ...` (its atomicdbg
-outcomes). Registers are passed out through memory, so herd observes them:
-through pointer parameters on aarch64 and riscv, through globals on x86
-(too few argument registers). --conditions prints herd's verdict on each
-test's own exists clause.
+The atomicdbg outcomes come from the report of `herd_diff.py --arch ARCH
+--report ...`. Each thread writes its registers to memory, so that herd
+observes them. It uses pointer parameters on aarch64 and riscv, and globals on
+x86, which has too few argument registers. --conditions prints herd's verdict
+on each test's own exists clause.
 """
 import argparse, concurrent.futures as cf, json, os, pathlib, re, subprocess, sys, tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).parent))

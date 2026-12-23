@@ -1,0 +1,21 @@
+C lb_sc_fence_both
+Source=C++20 [atomics.order] p4
+Why=With seq_cst fences the axioms forbid the outcome too.
+Paper=F
+Expect=rc11.cat=F rc11=F cpp20=F promising=F imm=F c++=F
+
+{ }
+
+P0(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(x, memory_order_relaxed);
+  atomic_thread_fence(memory_order_seq_cst);
+  atomic_store_explicit(y, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(y, memory_order_relaxed);
+  atomic_thread_fence(memory_order_seq_cst);
+  atomic_store_explicit(x, 1, memory_order_relaxed);
+}
+
+exists (0:r0=1 /\ 1:r0=1)

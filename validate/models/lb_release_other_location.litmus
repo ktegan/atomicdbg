@@ -1,0 +1,21 @@
+C lb_release_other_location
+Source=Kang et al. 2017 section 4.1; Podkopaev et al. 2019 section 3.3 (bob)
+Why=A relaxed store may be promised over a release store to another location.
+Paper=A
+Expect=rc11.cat=F rc11=F cpp20=A promising=A imm=A c++=A
+
+{ }
+
+P0(atomic_int *x, atomic_int *y, atomic_int *z) {
+  int r0 = atomic_load_explicit(x, memory_order_relaxed);
+  atomic_store_explicit(z, 1, memory_order_release);
+  atomic_store_explicit(y, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *w, atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(y, memory_order_relaxed);
+  atomic_store_explicit(w, 1, memory_order_release);
+  atomic_store_explicit(x, 1, memory_order_relaxed);
+}
+
+exists (0:r0=1 /\ 1:r0=1)

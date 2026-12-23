@@ -1,0 +1,18 @@
+C lb_read_newer_first
+Source=Kang et al. 2017 section 2
+Why=A thread that read x = 2 cannot put its own store before it.
+Paper=F
+Expect=rc11.cat=F rc11=F cpp20=F promising=F imm=F c++=F
+
+{ }
+
+P0(atomic_int *x) {
+  int r0 = atomic_load_explicit(x, memory_order_relaxed);
+  atomic_store_explicit(x, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *x) {
+  atomic_store_explicit(x, 2, memory_order_relaxed);
+}
+
+exists (0:r0=2 /\ x=2)

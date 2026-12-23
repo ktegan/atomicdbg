@@ -61,14 +61,16 @@ void __adbg_reachable(const char *name, int hit, const char *src) {
 
 void __adbg_racy(int enter) { (void)enter; }
 
-// Threads. A test's threads run on a pool of workers that spin while idle,
-// as in litmus7. Runs alternate between two schedules. In even runs a new
-// thread is held until its creator joins a thread (or for at most `hold`
-// spins), so that threads which only the joining thread waits for start
-// together. In odd runs it starts at once and its creator waits a random
-// number of spins, so that a creating thread that takes part in the test
-// overlaps with it. Every thread also waits a random number of spins
-// before it starts. thread_local variables keep their values between runs.
+// Threads. A test's threads run on a pool of workers that spin while idle, as
+// in litmus7. Runs alternate between two schedules.
+// - Even runs: a new thread is held until its creator joins a thread, or for
+//   at most `hold` spins. Threads that only the joining thread waits for then
+//   start together.
+// - Odd runs: a new thread starts at once, and its creator waits a random
+//   number of spins. The two then overlap if the creator takes part in the
+//   test.
+// Every thread also waits a random number of spins before it starts.
+// thread_local variables keep their values between runs.
 static unsigned max_delay = 40;
 static long hold = 20000;
 static atomic_uint go;  // bumped by each join: held threads start

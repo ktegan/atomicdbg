@@ -1,0 +1,19 @@
+C rs_rmw_same_thread
+Source=C++20 [intro.races] p5
+Why=An RMW by the releasing thread continues the release sequence.
+Expect=rc11.cat=F rc11=F cpp20=F promising=F imm=F c++=F
+
+{ }
+
+P0(atomic_int *x, atomic_int *y) {
+  atomic_store_explicit(x, 1, memory_order_relaxed);
+  atomic_store_explicit(y, 1, memory_order_release);
+  int r2 = atomic_fetch_add_explicit(y, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(y, memory_order_acquire);
+  int r1 = atomic_load_explicit(x, memory_order_relaxed);
+}
+
+exists (1:r0=2 /\ 1:r1=0)

@@ -1,0 +1,14 @@
+AArch64 imm_detour
+(* imm_detour as compiled. Expect: Never *)
+{ 0:X1=x; 1:X1=x; 1:X3=z; 1:X5=y; 2:X3=z; 2:X5=y; }
+ P0          | P1            | P2          ;
+ MOV W0,#1   | LDR W0,[X3]   | LDR W0,[X5] ;
+ STR W0,[X1] | SUB W2,W0,#1  | CMP W0,#1   ;
+             | STR W2,[X1]   | B.NE L2     ;
+             | LDR W4,[X1]   | MOV W2,#1   ;
+             | CMP W4,#1     | STR W2,[X3] ;
+             | B.NE L1       | L2:         ;
+             | MOV W6,#1     |             ;
+             | STR W6,[X5]   |             ;
+             | L1:           |             ;
+exists (1:X0=1 /\ 1:X4=1 /\ 2:X0=1)

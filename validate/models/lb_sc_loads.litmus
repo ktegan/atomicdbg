@@ -1,0 +1,18 @@
+C lb_sc_loads
+Source=Kang et al. 2017 section 4.1
+Why=The loads are seq_cst but the stores are relaxed. The stores are not in the seq_cst order.
+Expect=rc11.cat=F rc11=F cpp20=A promising=A imm=F c++=A
+
+{ }
+
+P0(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(x, memory_order_seq_cst);
+  atomic_store_explicit(y, 1, memory_order_relaxed);
+}
+
+P1(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(y, memory_order_seq_cst);
+  atomic_store_explicit(x, 1, memory_order_relaxed);
+}
+
+exists (0:r0=1 /\ 1:r0=1)

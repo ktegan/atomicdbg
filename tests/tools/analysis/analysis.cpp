@@ -234,10 +234,10 @@ ADBG_TEST(keep_before_unknown_code) {
   w.join();
 }
 
-// gz's address held as an integer (cast back in a function before the one
-// that stores it) and an error category's virtual call in r, exceptions
-// built, copied and destroyed in w: r's read writes nothing w reads, so it
-// needs no later writes' values.
+// r holds gz's address as an integer, and casts it back in a function before
+// the one that stores it. r also makes a virtual call on an error category. w
+// builds, copies and destroys exceptions. r writes nothing that w reads, so
+// r's read needs no later writes' values.
 static atomic<int> gz;
 static uintptr_t heldZ;
 atomic<int> *viaInteger() { return reinterpret_cast<atomic<int> *>(heldZ); }

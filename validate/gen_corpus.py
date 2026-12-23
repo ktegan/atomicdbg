@@ -3,12 +3,18 @@
 combination of memory orders on their accesses, and with fences in place of
 program order.
 
-  validate/gen_corpus.py OUTDIR [--max-events N] [--rmw]
+  validate/gen_corpus.py OUTDIR [--max-events N] [--rmw | --deps]
 
---rmw adds, for each two-thread test, variants with one store replaced by an
-exchange of the same value, with the store's order and with acq_rel. diy7's
-C exchange edge only places an RMW inside the cycle, not before stores as
-in a seqlock writer.
+--rmw adds variants of each two-thread test. Each replaces one store by an
+exchange of the same value, with the store's order or with acq_rel. diy7's C
+exchange edge only places an RMW inside the cycle. It cannot place one before
+stores, as in a seqlock writer.
+
+--deps writes tests with dependencies instead. It uses the shapes that have a
+load before a store, and puts one of two dependencies between them:
+- data: the stored value is 1 + (r ^ r), which is always 1
+- control: the load decides whether the store happens
+Compare these with cat/cpp20-promising-ctrl.cat.
 """
 import argparse, concurrent.futures, itertools, os, pathlib, re, subprocess
 
@@ -40,8 +46,12 @@ ORDERS = {"W": ["Rlx", "Rel", "Sc"], "R": ["Rlx", "Acq", "Sc"]}
 FENCES = ["Rel", "Acq", "AR", "Sc"]
 
 
+DEPS = ["DpDatadW", "DpCtrldW"]
+
+
 def dirs(edge):
     """(source, target) direction of an edge."""
+    if edge in DEPS: return "R", "W"
     if edge[:3] in ("Pod", "Pos"): return edge[3], edge[4]
     return {"Rfe": ("W", "R"), "Fre": ("R", "W"), "Wse": ("W", "W")}[edge]
 
@@ -63,6 +73,18 @@ def cycles(shape, max_events):
             if i in pods: out.append(f"Fence{f}d{e[3:5]}")
             else: out.append(e + "RlxRlx")
         yield out
+
+
+def dep_cycles(shape):
+    """Every way to put a dependency on some of the shape's load-store pairs:
+    with every order of the four accesses for two threads, all relaxed for more."""
+    edges = shape.split()
+    ways = [["PodRW", *DEPS] if e == "PodRW" else [e] for e in edges]
+    for es in itertools.product(*ways):
+        if list(es) == edges: continue
+        ev = [dirs(e)[0] for e in es]
+        for ords in itertools.product(*(ORDERS[d][:2] if len(edges) <= 4 else ["Rlx"] for d in ev)):
+            yield [e + ords[i] + ords[(i + 1) % len(es)] for i, e in enumerate(es)]
 
 
 def render(cycle):
@@ -88,10 +110,11 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--max-events", type=int, default=6)
     ap.add_argument("--rmw", action="store_true", help="also write exchange variants of two-thread tests")
+    ap.add_argument("--deps", action="store_true", help="write the tests with dependencies")
     a = ap.parse_args()
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    todo = [c for s in SHAPES.values() for c in cycles(s, a.max_events)]
+    todo = [c for s in SHAPES.values() for c in (dep_cycles(s) if a.deps else cycles(s, a.max_events))]
     names = set()
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as ex:
         for text in ex.map(render, todo):
@@ -100,6 +123,8 @@ def main():
             name = text.split()[1]
             if name in names: continue
             names.add(name)
+            # diyone7 writes r & 128. herd7 cannot solve a cycle of those, even without axioms.
+            if a.deps: text = re.sub(r"\((\w+) & 128\)", r"(\1 ^ \1)", text)
             (out / (re.sub(r"[^\w+.=-]", "_", name) + ".litmus")).write_text(text)
             for new, body in (xchg_variants(text) if a.rmw else ()):
                 names.add(new)

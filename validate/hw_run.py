@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Runs C11 litmus tests natively with litmus7 (compiled by gcc -O2, so the
-real compiler and this machine's hardware) and checks every observed final
-state against the states atomicdbg allows.
+"""Runs C11 litmus tests on this machine with litmus7, compiled by gcc -O2.
+atomicdbg must allow every final state observed.
 
   validate/hw_run.py --report REPORT.json [--runs N] [--size N] [TEST.litmus | DIR]...
 
-REPORT.json comes from `validate/herd_diff.py --arch x86 --report ...` (or
-aarch64/riscv on such a machine): its `results[test].adbg` are the states
-atomicdbg allows under --model x86. A state seen on the hardware that
-atomicdbg forbids is a model bug. States atomicdbg allows and the hardware
-never showed are listed as "allowed, not seen" (rare or not produced here).
+REPORT.json comes from `validate/herd_diff.py --arch x86 --report ...`, or
+aarch64 or riscv on such a machine. Its `results[test].adbg` are the states
+atomicdbg allows under --model x86. If the hardware shows a state that
+atomicdbg forbids, the model has a bug. States that atomicdbg allows and the
+hardware never showed are listed as "allowed, not seen".
 """
 import argparse, json, os, pathlib, platform, re, shutil, subprocess, sys, tempfile
 

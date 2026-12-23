@@ -1,8 +1,10 @@
 // adbg reorder: branches, loops, calls, dependencies and locations.
-// Each "reorder" line names a function, two line labels (written after an
-// at sign) and whether those operations may swap (swap), keep their order
-// (fixed), never run in the same pass (exclusive), or whether one of them is
-// not a memory operation at all (none).
+// Each "reorder" line names a function, two line labels and what is expected
+// of those operations. A label is written after an at sign.
+//   swap       they may swap
+//   fixed      they keep their order
+//   exclusive  they never run in the same pass
+//   none       one of them is not a memory operation at all
 #include <atomic>
 #include "atomicdbg.h"
 using namespace std;
@@ -126,7 +128,7 @@ void captures() {
 }
 
 // Store forwarding: the acquire load can read the thread's own store before
-// that store is visible to others, so y's store can become visible first.
+// other threads see that store. So y's store can become visible first.
 // reorder fwd_acq: fs fy swap
 void fwd_acq() {
   x.store(1, memory_order_relaxed); // @fs

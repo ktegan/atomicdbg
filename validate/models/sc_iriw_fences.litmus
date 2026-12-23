@@ -1,0 +1,29 @@
+C sc_iriw_fences
+Source=Podkopaev et al. 2019 example 3.8
+Why=With a seq_cst fence between the loads, the readers must agree.
+Paper=F
+Expect=rc11.cat=F rc11=F cpp20=F promising=F imm=F c++=F
+
+{ }
+
+P0(atomic_int *x) {
+  atomic_store_explicit(x, 1, memory_order_release);
+}
+
+P1(atomic_int *y) {
+  atomic_store_explicit(y, 1, memory_order_release);
+}
+
+P2(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(x, memory_order_acquire);
+  atomic_thread_fence(memory_order_seq_cst);
+  int r1 = atomic_load_explicit(y, memory_order_acquire);
+}
+
+P3(atomic_int *x, atomic_int *y) {
+  int r0 = atomic_load_explicit(y, memory_order_acquire);
+  atomic_thread_fence(memory_order_seq_cst);
+  int r1 = atomic_load_explicit(x, memory_order_acquire);
+}
+
+exists (2:r0=1 /\ 2:r1=0 /\ 3:r0=1 /\ 3:r1=0)

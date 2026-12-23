@@ -4,14 +4,16 @@ compares the verdicts with each other and with the file's expectations.
 
   validate/cases.py FILE.c [--model rc11|c++] [--genmc PATH]
 
-Conventions in FILE.c: each case is `CASE(name)` (ADBG_TEST under atomicdbg,
-a plain function otherwise); `main` calls RUN_CASE(), which GenMC gets as
--DRUN_CASE=name; `// expect name: assertion|data_race` lines give the
-expected failures, and unlisted cases are expected to pass.
+Conventions in FILE.c:
+- Each case is `CASE(name)`. This is ADBG_TEST under atomicdbg, and a plain
+  function otherwise.
+- `main` calls RUN_CASE(). GenMC gets it as -DRUN_CASE=name.
+- `// expect name: assertion|data_race` lines give the expected failures. Cases
+  not listed must pass.
 
 GenMC (Kokologiannakis et al.) implements RC11 and explores loops without a
-bound, so an agreeing verdict is independent evidence for both the model
-and the completeness of atomicdbg's exploration.
+bound. If it agrees, that is independent evidence for the model, and for the
+completeness of atomicdbg's search.
 """
 import argparse, pathlib, re, subprocess, sys
 

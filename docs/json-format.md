@@ -15,8 +15,11 @@ report, so pass `--test` to choose one.
 | `model` | `--model` as given: `rc11`, `c++`, `mca` or a hardware name (`x86`, `aarch64`, `arm64`, `riscv`, `power`, `armv7`) |
 | `base_model` | the model it means: `rc11`, `c++` or `mca` |
 | `ignored[]` | `{spec, executions}` per `--ignore` spec: how many executions it matched |
-| `executions`, `pruned`, `complete`, `exhaustive`, `preemption_bound` | search statistics. `complete` is true when the search finished; `exhaustive` when, in addition, no preemption bound, stale-read, spurious-failure, spin, later-write-value or `--promise-events` cap and no `--max-steps` cut off any execution |
-| `limits[]`, `how` | for a passing test: the caps the search ran into (the same text as the PASS line, e.g. `2 stale reads in a row (--stale-repeat)`), and the summary of how far the search went (`exhaustive`, `exhaustive up to ...`, `stopped at --max-execs, ...`) |
+| `executions`, `pruned`, `preemption_bound` | search statistics |
+| `complete` | true when the search finished |
+| `exhaustive` | true when the search finished and no limit cut off an execution. The limits are the preemption bound, `--max-steps`, `--promise-events`, and the caps on stale reads, spurious failures, spinning and later-write values |
+| `limits[]` | for a passing test: the caps the search ran into, with the text of the PASS line, e.g. `2 stale reads in a row (--stale-repeat)` |
+| `how` | for a passing test: how far the search went (`exhaustive`, `exhaustive up to ...`, `stopped at --max-execs, ...`) |
 | `hb_query` | `{a, b, checks}` when `--hb` was given |
 | `fail_src`, `fail_event` | where the failure happened (src object, event id, or -1) |
 | `race` | for `data_race`: `{tid, what, src}` of the earlier conflicting access |
@@ -24,13 +27,14 @@ report, so pass `--test` to choose one.
 | `events[]` | the failing execution in execution order (empty on a pass) |
 | `edges[]` | `{from, to, type}` between event ids |
 | `output` | what the program printed in that execution |
-| `outcomes[]`, `outcomes_complete` | each distinct set of `ADBG_OBSERVE` values over the passing executions, as `{name: value}`; `outcomes_complete` is false if the table filled up |
+| `outcomes[]` | each distinct set of `ADBG_OBSERVE` values over the passing executions, as `{name: value}` |
+| `outcomes_complete` | false if the table of outcomes filled up |
 
 Fields of each entry in `events[]`:
 - `id`, `tid`
 - `kind`: one of `load store rmw cas_fail fence read write spawn start end join lock unlock wait notify assert free`.
   `read` and `write` are plain accesses. `free` (only with `--graphs`) ends
-  the storage at `addr`, `size`: a later access there is to a new object.
+  the storage at `addr`, `size`. A later access there is to a new object.
 - `order`: `relaxed`, `consume`, `acquire`, `release`, `acq_rel` or `seq_cst`
 - `loc`: index into `locations`, or -1
 - `addr`, `size`
@@ -41,9 +45,10 @@ Fields of each entry in `events[]`:
 - `stale`: true if the load read a value that was not the newest
 - `racy`: true for an access inside a racy scope
 - `pair`: with `--model mca` or a hardware name, true for an RMW the
-  hardware may run as a load-exclusive/store-exclusive pair (every RMW for
-  `aarch64`/`arm64`/`mca`, compare-exchange for `riscv`). Its read and
-  write are then separate points in the single order of operations.
+  hardware may run as a load-exclusive/store-exclusive pair. That is every RMW
+  for `aarch64`, `arm64` and `mca`, and compare-exchange for `riscv`. The
+  RMW's read and write are then separate points in the single order of
+  operations.
 - `sync`: the release event this event synchronizes with, or -1
 - `mo_next`: the next write to the same location in modification order, or -1
 - `other`: the other thread for spawn and join events
@@ -59,10 +64,10 @@ Edge `type`:
 
 ## `adbg check --graphs FILE`
 
-One JSON object per line, appended for every explored execution that was
-not cut off: `test`, `status`, `model` (the base model), `outcome` (the
-`ADBG_OBSERVE` values), `locations[]` and `events[]` as above. Plain
-accesses are all included, so races can be checked without the runtime.
+Appends one JSON object per line for every explored execution that was not cut
+off. Its fields are `test`, `status`, `model` (the base model), `outcome` (the
+`ADBG_OBSERVE` values), and `locations[]` and `events[]` as above. It includes
+every plain access, so races can be checked without the runtime.
 
 ## `adbg reorder --json FILE` (`"kind": "reorder"`)
 
@@ -72,12 +77,12 @@ accesses are all included, so races can be checked without the runtime.
 |---|---|
 | `name`, `file`, `line_start`, `line_end` | the function (template instantiations are listed separately) |
 | `ops[]` | memory operations, including those of inlined callees, in control-flow order (fields below) |
-| `must_precede[]` | `{from, to, reason}`: whenever op `to` runs after op `from`, it stays after it. Edges implied through an operation on every path between them are left out |
+| `must_precede[]` | `{from, to, reason}`: when op `to` runs after op `from`, it cannot be reordered before it. An edge is left out if other edges on every path imply it |
 | `may_swap[]` | `[a, b]` pairs of ops (not fences) where `b` can run after `a` but may be reordered before it |
-
-Ops in different branches appear in neither list. In a loop, `from`/`a` can
-come after `to`/`b` in `ops[]`: the pair is then across iterations.
 | `notes[]` | explanations of common pitfalls |
+
+Ops in different branches appear in neither list. If `from`/`a` comes after
+`to`/`b` in `ops[]`, the pair is in a loop and spans two iterations.
 
 Fields of each entry in `ops[]`:
 - `id`
