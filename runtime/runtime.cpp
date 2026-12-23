@@ -1503,7 +1503,7 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
 //    first (mayDepend).
 //  * The values offered for a location are those written to it in earlier
 //    executions (S->futures), by threads that had read something. The search
-//    repeats while it finds new ones.
+//    repeats while it finds new ones that some load could take (S->asked).
 //  * Each promised write has bounds on its place in modification order
 //    (Promise::low, high, adj, before). They stop accesses after a promised
 //    read from reading or writing what coherence would reject at the end.
@@ -1609,11 +1609,28 @@ bool unpromisedLoad; // this execution loaded a location that takes no promises
 // Values a new promise may give: offered ones that no candidate or joinable
 // promise J has, written by a thread that may still write. An access after
 // the open promises H starts one only if fewer than --stale-repeat.
+Asked *findAsked(uint64_t a, uint32_t n) { // its slot, or a free one
+  for (size_t i = mix(a, n) % kMaxFutureSets, k = 0; k < kMaxFutureSets; ++k, i = (i + 1) % kMaxFutureSets)
+    if (Asked &x = S->asked[i]; !x.addr || (x.addr == a && x.size == n)) return &x;
+  return nullptr;
+}
+void noteAsked(uint64_t a, uint32_t n, uint32_t tids) {
+  if (Asked *x = findAsked(a, n)) *x = {a, n, x->tids | tids};
+  else S->askedFull = true;
+}
+bool isAsked(uint64_t a, uint32_t n, uint32_t tids) {
+  Asked *x = findAsked(a, n);
+  return S->askedFull || !x || x->tids & tids;
+}
+
 std::vector<uint64_t> futureVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
                                  const std::vector<int> &J) {
   std::vector<uint64_t> r;
   if (O.cxx && (L.racy || L.size > (int)kMaxPromised)) unpromisedLoad = true;
   if (!O.cxx || readNoPromises || soloMask || L.racy || L.size > (int)kMaxPromised) return r;
+  uint32_t may = 0; // threads not started yet all count: S->spawners may not know yet who starts them
+  for (int u = 0; u < kMaxThreads; ++u) may |= (uint32_t)(u >= nthreads || mayWrite(u, self->id, self->vc.c[self->id])) << u;
+  noteAsked(L.addr, L.size, may);
   if (!promiseBudget(L) || (int)H.size() >= O.staleRepeat) {
     if (findSet(S->futures, L.addr, L.size, false)) S->capped |= CapStale;
     return r;
@@ -2887,11 +2904,13 @@ double now() {
 }
 
 // --model c++: merges the values found in this round into those offered;
-// true if any are new.
+// true if some load could take a new one. If none could, another round would
+// only repeat this one.
 bool mergeFutures() {
   bool grew = false;
   for (const FutureSet &f : S->newFutures)
-    for (uint32_t i = 0; f.addr && i < f.n; ++i) grew |= addValue(S->futures, f.addr, f.size, f.vals[i], f.tids[i]);
+    for (uint32_t i = 0; f.addr && i < f.n; ++i)
+      grew |= addValue(S->futures, f.addr, f.size, f.vals[i], f.tids[i]) && isAsked(f.addr, f.size, f.tids[i]);
   memset(S->newFutures, 0, sizeof S->newFutures);
   return grew;
 }
@@ -3270,6 +3289,9 @@ void mergeWorker(const Shared &w) {
     }
   for (const FutureSet &f : w.newFutures)
     for (uint32_t i = 0; f.addr && i < f.n; ++i) addValue(S->newFutures, f.addr, f.size, f.vals[i], f.tids[i]);
+  for (const Asked &x : w.asked)
+    if (x.addr) noteAsked(x.addr, x.size, x.tids);
+  S->askedFull |= w.askedFull;
   for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= w.spawners[k];
 }
 
@@ -3286,7 +3308,7 @@ struct Checkpoint {
   uint64_t certRuns, certifications;
   uint32_t nitems, poolUsed;
 };
-constexpr char kMagic[8] = "adbgck2";
+constexpr char kMagic[8] = "adbgck3";
 int ckDone = -2;
 bool ckHit = true;
 bool resuming;

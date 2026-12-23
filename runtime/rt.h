@@ -86,6 +86,8 @@ struct FutureSet {
   uint64_t vals[kMaxFutureVals];
   uint32_t tids[kMaxFutureVals]; // mask of threads that wrote each value
 };
+// A location with loads that take promised values, and the threads that could still write it at one of them.
+struct Asked { uint64_t addr; uint32_t size, tids; };
 
 // --model c++: the bytes of offered values of 9 to 16 bytes, by their hash
 // (toVal). An execution may read such a value before anything writes it.
@@ -157,6 +159,8 @@ struct TestOut {
   Outcome outcomes[kMaxOutcomes];
   FutureSet futures[kMaxFutureSets];    // offered to loads in this round of the search
   FutureSet newFutures[kMaxFutureSets]; // found in this round, offered in the next
+  Asked asked[kMaxFutureSets];          // hash set by addr and size
+  bool askedFull;
   WideVal wide[kMaxWide];               // hash set by key
   uint32_t spawners[kMaxThreads];       // per thread id, mask of threads that spawned it
   CertEntry certs[kMaxCerts];

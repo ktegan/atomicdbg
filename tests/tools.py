@@ -266,6 +266,14 @@ def stats_counts():
             and "discarded: reached an already explored state" in b), a + b
 
 
+def rounds_only_if_useful():
+    # no load of this reader can take a later write's value, so --model c++ searches once, as rc11 does
+    f = ROOT / "examples" / "seqlock_test.cpp"
+    a, b = (adbg("check", f, "--test", "seqlock_with_fences", "--model", m, "--bound", 1, "--stats")[1] for m in ("c++", "rc11"))
+    runs = re.findall(r"runs: .*", a + b)
+    return len(runs) == 2 and runs[0] == runs[1], a + b
+
+
 def analysis_library_and_integer_pointers():
     # error categories' virtual calls, and integers converted to pointers before
     # the stores that give them pointees, are followed (pruned at -O0 and -O2)
@@ -373,6 +381,6 @@ CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_s
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
-         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed,
+         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, rounds_only_if_useful, heap_identity, stuck_child_killed,
          jobs_same_result, checkpoint_resume, jobs_workers_end, mixed_size_counted_once, model_bounds,
          analysis_join_and_asm, random_mode, explain_names_limits]
