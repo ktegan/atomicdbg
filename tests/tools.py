@@ -157,6 +157,15 @@ def graphs_consistent_cxx():
         return rc == 0 and " 0 inconsistent" in out, out[-500:]
 
 
+def graphs_consistent_locks():
+    # the checker follows a writer's lock to every reader's unlock, and a wait to every post
+    with tempfile.TemporaryDirectory() as d:
+        g = pathlib.Path(d) / "g.jsonl"
+        _, run = adbg("check", FIX / "graphs" / "locks.cpp", "--graphs", g)
+        rc, out = py(ROOT / "validate" / "check.py", g)
+        return run.count("PASS") == 2 and rc == 0 and " 0 inconsistent" in out, run + out[-500:]
+
+
 def promise_events_limit():
     # the cap is off by default and reported when it cut a search
     lb = ROOT / "tests" / "litmus" / "lb.cpp"
@@ -239,6 +248,17 @@ def analysis_keep_before_unknown_code():
     return "PASS  keep_before_unknown_code" in out and "a=1; b=2;" in out.replace("b=2; a=1;", "a=1; b=2;"), out
 
 
+def analysis_pointers_from_outside():
+    # pointers that an uninstrumented function returns in a struct, or as integers, may point to anything
+    d, tmp = FIX / "analysis", pathlib.Path(tempfile.mkdtemp(prefix="adbg-test-"))
+    try:
+        subprocess.run(["clang", "-c", str(d / "outside.c"), "-o", str(tmp / "outside.o")], check=True)
+        _, out = adbg("check", d / "from_outside.cpp", tmp / "outside.o", "--model", "c++", "--bound", -1)
+        return "PASS  returned_struct" in out and "PASS  returned_integers" in out and "2 not covered" in out, out
+    finally:
+        shutil.rmtree(tmp)
+
+
 def analysis_join_and_asm():
     # a dependency through a join, or a pointer through an empty asm, keeps the reads: a=1; b=1 is found
     out = ""
@@ -255,6 +275,9 @@ def random_mode():
     for m in ("rc11", "c++"):
         _, out = adbg("check", f, "--test", name, "--model", m, "--random", 100, "--quiet")
         ok, outs = ok and "100 executions (random sample)" in out, outs + out
+    t0 = time.time()
+    _, out = adbg("check", f, "--test", name, "--random", 10**8, "--time", 1, "--quiet")
+    ok, outs = ok and time.time() - t0 < 60 and "(random sample)" in out, outs + out
     return ok, outs
 
 
@@ -366,7 +389,7 @@ def start_search(args, jobs):
 
 
 def checkpoint_resume():
-    # a run stopped by SIGTERM resumes from its checkpoint, with other --jobs, to the full count
+    # a run stopped by SIGTERM resumes from its checkpoint, with other --jobs, to the full count, but not with other options
     with tempfile.TemporaryDirectory() as d:
         ck = pathlib.Path(d) / "ck"
         args = ["check", ROOT / "examples" / "seqlock_test.cpp", "--test", "seqlock_with_fences", "--model", "c++",
@@ -376,8 +399,9 @@ def checkpoint_resume():
         p.send_signal(signal.SIGTERM)
         first = p.communicate(timeout=600)[0]
         saved = ck.exists()
+        other, why = adbg(*args, "--spurious", "2")
         rc, out = adbg(*args, "--jobs", "3")
-        return (p.returncode == 3 and "STOPPED  seqlock_with_fences" in first and saved and rc == 0 and
+        return (other == 2 and "the options differ" in why and p.returncode == 3 and "STOPPED  seqlock_with_fences" in first and saved and rc == 0 and
                 "seqlock_with_fences  845 executions" in out and not ck.exists()), first + out
 
 
@@ -419,9 +443,9 @@ def nothing_left_running():
 
 CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_cost, weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
-         explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
+         explain_claim_limits, graphs_consistent_cxx, graphs_consistent_locks, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, rounds_only_if_useful, kernel_threads_same_search, heap_identity, stuck_child_killed,
          jobs_same_result, checkpoint_resume, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
-         analysis_join_and_asm, random_mode, explain_names_limits]
+         analysis_pointers_from_outside, analysis_join_and_asm, random_mode, explain_names_limits]

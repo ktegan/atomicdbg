@@ -27,7 +27,7 @@
 // (validate/fuzz.py) catch analysis bugs: 1 stores through loaded pointers
 // lost, 2 a thread's own reads ignored, 3 memcpy lost, 4 indirect calls lost,
 // 5 callees' effects lost, 6 branches and loops after the read ignored, 7
-// callers' rest ignored, 8 every read pruned.
+// callers' rest ignored, 8 every read pruned, 9 joins ignored.
 
 #include "PromiseAnalysis.h"
 #include "llvm/Analysis/CaptureTracking.h"
@@ -96,21 +96,29 @@ bool named(StringRef N, std::initializer_list<const char *> L) {
   return false;
 }
 
-bool joins(StringRef N) { return named(N, {"pthread_join", "_ZNSt6thread4joinEv"}); }
+bool starts(StringRef N) {
+  return N == "pthread_create" || N == "thrd_create" || N.starts_with("_ZNSt6thread15_M_start_thread");
+}
+bool joins(StringRef N) { return named(N, {"pthread_join", "thrd_join", "_ZNSt6thread4joinEv"}); }
+bool once(StringRef N) { return N == "pthread_once" || N == "call_once"; }
+bool makesKey(StringRef N) { return N == "pthread_key_create" || N == "tss_create"; }
+bool setsKey(StringRef N) { return N == "pthread_setspecific" || N == "tss_set"; }
+bool getsKey(StringRef N) { return N == "pthread_getspecific" || N == "tss_get"; }
 
 // External functions are unknown code unless modelled: by name here and in
 // the analysis below, or by LLVM's model of the C library (libEffects).
 
-// No effect on the test's memory. (Destructors that exceptions' last users
-// run: throwDtors; __cxa_thread_atexit's: atExit. __cxa_atexit's run at process
-// exit, after the tests.)
+// No effect on the test's memory, apart from the functions they run (runs).
+// Those __cxa_atexit registers run at process exit, after the tests.
 bool noEffect(StringRef N) {
   return N.starts_with("__adbg_") || (N.starts_with("_ZSt") && N.contains("__throw_")) || N.starts_with("_ZdlPv") ||
          N.starts_with("_ZdaPv") ||
          named(N, {"free", "putchar", "abort", "_exit", "__assert_fail", "_ZSt9terminatev",
                    "_ZSt21__glibcxx_assert_failPKciS0_S0_", "_ZNSt6thread6_StateD2Ev", "_ZNSt6thread4joinEv",
                    "_ZNSt13__future_base12_Result_baseD2Ev",
-                   "_ZNSt6thread6detachEv", "pthread_self", "pthread_equal", "sched_yield", "usleep", "sleep", "rand",
+                   "_ZNSt6thread6detachEv", "pthread_self", "pthread_equal", "pthread_exit",
+                   "pthread_key_delete", "pthread_setspecific", "pthread_getspecific", "thrd_current", "thrd_equal",
+                   "thrd_exit", "thrd_detach", "thrd_yield", "tss_delete", "tss_set", "tss_get", "sched_yield", "usleep", "sleep", "rand",
                    "__cxa_throw", "__cxa_rethrow", "__cxa_begin_catch", "__cxa_end_catch", "__cxa_free_exception",
                    "__cxa_get_exception_ptr", "__cxa_current_exception_type", "__cxa_pure_virtual",
                    "__cxa_deleted_virtual", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length",
@@ -208,11 +216,15 @@ std::vector<std::pair<unsigned, unsigned>> atomicCopies(StringRef N) {
   return {};
 }
 // Read and write what their pointer arguments point to (locks and
-// pthread_once's flag; nanosleep's remaining time).
+// the flag of pthread_once; nanosleep's remaining time).
 bool locks(StringRef N) {
   return N.starts_with("pthread_mutex_") || N.starts_with("pthread_cond_") || N.starts_with("pthread_rwlock_") ||
          N.starts_with("pthread_spin_") || N.starts_with("sem_") || N.starts_with("__cxa_guard_") ||
-         N == "nanosleep" || N == "pthread_once";
+         N.starts_with("mtx_") || N.starts_with("cnd_") || N == "nanosleep" || N == "thrd_sleep" || once(N);
+}
+
+bool holdsPointer(const Type *T) {
+  return T->isPointerTy() || any_of(T->subtypes(), [](const Type *S) { return holdsPointer(S); });
 }
 
 struct Analysis {
@@ -234,6 +246,7 @@ struct Analysis {
   int catObj; // libstdc++'s error categories (category): no contents, so no call targets
   Pts ThreadRets; // what pthread entries return or pass to pthread_exit
   Pts ThrowDtors; // destructors of exceptions, which runsThrowDtors functions may run
+  Pts KeyDtors, KeyVals; // of all thread-specific keys: destructors, values
   TargetLibraryInfoImpl TLII;
   std::unique_ptr<Module> LibM; // declarations for LLVM's library model
   DenseMap<const Function *, std::optional<MemoryEffects>> LibME;
@@ -420,20 +433,32 @@ struct Analysis {
   }
 
   // Threads spawn call CB may start, binding their argument: per thread,
-  // the entries it runs one after another.
-  std::vector<std::set<const Function *>> spawned(const CallBase &CB) {
-    const Function *F = CB.getCalledFunction();
-    if (!F) return {};
+  // the entries it runs one after another. Sets hidden if there may be others.
+  std::vector<std::set<const Function *>> spawned(const CallBase &CB, bool *hidden = nullptr) {
     std::vector<std::set<const Function *>> r;
-    if (F->getName() == "pthread_create") {
-      for (Cell c : pts(CB.getArgOperand(2)))
-        if (Objs[c.obj].kind == Object::Func) {
-          auto *E = cast<Function>(Objs[c.obj].v);
+    // Binds the argument of the functions f may be, and adds them to run.
+    auto entries = [&](const Pts &f, const Pts &arg, std::set<const Function *> &run) {
+      for (Cell c : f) {
+        auto *E = Objs[c.obj].kind == Object::Func ? cast<Function>(Objs[c.obj].v) : nullptr;
+        if (hidden && (E ? E->isDeclaration() && !noEffect(E->getName()) : Objs[c.obj].kind == Object::Unknown)) *hidden = true;
+        if (!E) continue;
+        run.insert(E);
+        if (E->arg_size()) add(E->getArg(0), arg);
+      }
+    };
+    for (const Function *F : targets(CB)) {
+      StringRef N = F->getName();
+      if (!F->isDeclaration() || !starts(N)) continue;
+      if (N == "pthread_create" || N == "thrd_create") {
+        unsigned a = N == "pthread_create" ? 2 : 1; // the entry, then its argument
+        std::set<const Function *> es;
+        entries(pts(CB.getArgOperand(a)), pts(CB.getArgOperand(a + 1)), es);
+        for (const Function *E : es) {
           r.push_back({E});
-          if (E->arg_size()) add(E->getArg(0), pts(CB.getArgOperand(3)));
           changed |= insert(ThreadRets, Ret.lookup(E));
         }
-    } else if (F->getName().starts_with("_ZNSt6thread15_M_start_thread")) {
+        continue;
+      }
       // std::thread runs the virtual _M_run of the state its unique_ptr
       // argument owns, then deletes the state. So every function of the
       // state's vtable is taken as an entry. libstdc++ allocates the state in
@@ -448,41 +473,29 @@ struct Analysis {
           here.insert(s);
       for (Cell s : here.empty() ? states : here) {
         std::set<const Function *> run;
-        for (Cell vp : load(s, 8))
-          for (Cell f : load({vp.obj, Any}, 8))
-            if (Objs[f.obj].kind == Object::Func) {
-              auto *E = cast<Function>(Objs[f.obj].v);
-              run.insert(E);
-              if (E->arg_size()) add(E->getArg(0), {s});
-            }
+        for (Cell vp : load(s, 8)) entries(load({vp.obj, Any}, 8), {s}, run);
         if (!run.empty()) r.push_back(run);
       }
     }
     return r;
   }
-  // Destructors of thread_locals that call CB registers: they run when the
-  // calling thread ends.
-  std::vector<const Function *> atExit(const CallBase &CB) {
-    std::vector<const Function *> r;
-    const Function *F = CB.getCalledFunction();
-    if (F && F->getName() == "__cxa_thread_atexit" && CB.arg_size())
-      for (Cell c : pts(CB.getArgOperand(0)))
-        if (Objs[c.obj].kind == Object::Func) r.push_back(cast<Function>(Objs[c.obj].v));
-    return r;
+  // Functions registered by external function N, called at CB, to run when the
+  // calling thread ends: destructors of thread_locals and of thread-specific
+  // values. Their argument is CB's second.
+  Pts atExit(const CallBase &CB, StringRef N) {
+    return N == "__cxa_thread_atexit" ? pts(CB.getArgOperand(0)) : setsKey(N) ? KeyDtors : Pts();
   }
-  // pthread_once runs its init function; libstdc++'s __once_proxy runs the
-  // function std::call_once stored in __once_call.
-  std::vector<const Function *> onceRuns(const CallBase &CB) {
-    std::vector<const Function *> r;
-    const Function *F = CB.getCalledFunction();
-    if (!F || F->getName() != "pthread_once" || CB.arg_size() != 2) return r;
+  // Functions that external function N, called at CB, runs or registers.
+  // libstdc++'s __once_proxy runs the function std::call_once stored in
+  // __once_call.
+  Pts runs(const CallBase &CB, StringRef N) {
+    if (runsThrowDtors(N)) return ThrowDtors;
+    if (!once(N) || CB.arg_size() != 2) return atExit(CB, N);
+    Pts r;
     for (Cell c : pts(CB.getArgOperand(1))) {
-      if (Objs[c.obj].kind != Object::Func) continue;
-      auto *I = cast<Function>(Objs[c.obj].v);
-      if (I->getName() != "__once_proxy") r.push_back(I);
-      else if (auto *V = M.getNamedGlobal("_ZSt11__once_call"))
-        for (Cell d : load({obj(Object::Global, V), 0}, 8))
-          if (Objs[d.obj].kind == Object::Func) r.push_back(cast<Function>(Objs[d.obj].v));
+      auto *I = Objs[c.obj].kind == Object::Func ? cast<Function>(Objs[c.obj].v) : nullptr;
+      if (!I || I->getName() != "__once_proxy") r.insert(c);
+      else if (auto *V = M.getNamedGlobal("_ZSt11__once_call")) merge(r, load({obj(Object::Global, V), 0}, 8));
     }
     return r;
   }
@@ -522,14 +535,10 @@ struct Analysis {
       return argsOnly(F->getMemoryEffects());
     }
   }
-  std::vector<const Function *> throwDtors() {
-    std::vector<const Function *> r;
-    for (Cell c : ThrowDtors)
-      if (Objs[c.obj].kind == Object::Func) r.push_back(cast<Function>(Objs[c.obj].v));
-    return r;
-  }
-  static bool isSpawn(const Function *F) {
-    return F && (F->getName() == "pthread_create" || F->getName().starts_with("_ZNSt6thread15_M_start_thread"));
+  // Binds the first argument of the function c may be.
+  void bind(Cell c, const Pts &arg) {
+    if (Objs[c.obj].kind != Object::Func) return;
+    if (auto *F = cast<Function>(Objs[c.obj].v); F->arg_size()) add(F->getArg(0), arg);
   }
 
   void unknownCall(const CallBase &CB, const std::string &what) {
@@ -560,7 +569,7 @@ struct Analysis {
     // Others create pointers only by returning them or writing memory
     // (memset writes bytes).
     auto ME = intrinsicEffects(F);
-    if (CB.getType()->isPointerTy() || !ME || (isModSet(ME->getModRef()) && !isa<MemSetInst>(CB)))
+    if (holdsPointer(CB.getType()) || !ME || (isModSet(ME->getModRef()) && !isa<MemSetInst>(CB)))
       unknownCall(CB, "intrinsic " + F->getName().str());
   }
 
@@ -603,13 +612,15 @@ struct Analysis {
         if (N == "__cxa_begin_catch")
           for (Cell c : pts(CB.getArgOperand(0))) add(&CB, load({c.obj, Any}, 8));
       }
-      else if (N == "pthread_create" || N.starts_with("_ZNSt6thread15_M_start_thread")) spawned(CB);
+      else if (starts(N)) spawned(CB);
       else if (N == "pthread_exit") changed |= insert(ThreadRets, pts(CB.getArgOperand(0)));
       else if (N == "pthread_join" && CB.arg_size() == 2)
         for (Cell c : pts(CB.getArgOperand(1))) store(c, 8, ThreadRets);
-      else if (N == "__cxa_thread_atexit") {
-        for (const Function *D : atExit(CB))
-          if (D->arg_size()) add(D->getArg(0), pts(CB.getArgOperand(1)));
+      else if (makesKey(N)) changed |= insert(KeyDtors, pts(CB.getArgOperand(1)));
+      else if (getsKey(N)) add(&CB, KeyVals);
+      else if (N == "__cxa_thread_atexit" || setsKey(N)) {
+        if (setsKey(N)) changed |= insert(KeyVals, pts(CB.getArgOperand(1)));
+        for (Cell c : atExit(CB, N)) bind(c, pts(CB.getArgOperand(1)));
       } else if (auto C = atomicCopies(N); !C.empty() && CB.arg_size() > 3) {
         for (auto [d, s] : C) copy(CB.getArgOperand(d), CB.getArgOperand(s), CB.getArgOperand(0));
       } else if ((N == "__cxa_throw" || N == "__cxa_init_primary_exception") && CB.arg_size() == 3) {
@@ -624,15 +635,12 @@ struct Analysis {
       } else if (N.starts_with("_ZNSt15__exception_ptr13exception_ptrC") && CB.arg_size() == 2) {
         for (Cell c : pts(CB.getArgOperand(0))) store(c, 8, pts(CB.getArgOperand(1)));
       } else if (runsThrowDtors(N)) {
-        for (const Function *D : throwDtors())
-          if (D->arg_size()) add(D->getArg(0), {{excObj, Any}});
+        for (Cell c : ThrowDtors) bind(c, {{excObj, Any}});
       } else if (auto ME = libEffects(CB, F); (ME && ME->onlyReadsMemory()) || N == "__adbg_register_test" ||
                noEffect(N) || readsArgs(CB, N) || locks(N) || exceptionPtr(N) || errorDtor(N) || errorCtor(N) ||
                bytesOnly(N)) {
-        if (CB.getType()->isPointerTy()) unknownCall(CB, "call to " + demangle(N.str()));
-      } else if (std::any_of(CB.arg_begin(), CB.arg_end(), [](const Use &U) { return U->getType()->isPointerTy(); }) ||
-                 CB.getType()->isPointerTy())
-        unknownCall(CB, "call to " + demangle(N.str()));
+        if (holdsPointer(CB.getType())) unknownCall(CB, "call to " + demangle(N.str()));
+      } else unknownCall(CB, "call to " + demangle(N.str()));
     }
     if (unknownTarget >= 0) unknownCall(CB, "call through " + Objs[unknownTarget].why);
   }
@@ -807,14 +815,14 @@ struct Analysis {
         else if (F->isIntrinsic()) {
           if (auto ME = intrinsicEffects(F)) args(*ME);
           else unk(unknown("intrinsic " + F->getName().str() + " at " + where(&I)));
-        } else if (isSpawn(F)) {
-          e.spawn = true;
+        } else if (starts(N) || makesKey(N)) {
+          e.spawn |= starts(N);
           wr(CB->getArgOperand(0));
         } else if (locks(N) || !atomicCopies(N).empty() || exceptionPtr(N)) {
           for (const Use &A : CB->args())
             if (A->getType()->isPointerTy()) rd(A.get()), wr(A.get());
           if (exceptionPtr(N)) e.rd.insert(excObj), e.wr.insert(excObj);
-        } else if (N == "pthread_join" && CB->arg_size() == 2) {
+        } else if (joins(N) && CB->arg_size() == 2) {
           wr(CB->getArgOperand(1));
         } else if (N == "_ZNSt13__future_base12_Result_baseC2Ev" && CB->arg_size() == 1) {
           wr(CB->getArgOperand(0)); // its vtable pointer
@@ -831,6 +839,10 @@ struct Analysis {
         } else if (auto ME = libEffects(*CB, F)) args(*ME);
         else if (!noEffect(N) && !allocates(N) && !category(N) && N != "__adbg_register_test")
           unk(unknown("call to " + demangle(N.str()) + " at " + where(&I)));
+        for (Cell c : runs(*CB, N))
+          if (Objs[c.obj].kind == Object::Unknown) unk(c.obj);
+          else if (auto *D = dyn_cast_or_null<Function>(Objs[c.obj].v); D && D->isDeclaration() && !noEffect(D->getName()))
+            unk(unknown("call to " + demangle(D->getName().str()) + " through the one at " + where(&I)));
       }
       if (unknownTarget >= 0) unk(unknownTarget);
     }
@@ -840,19 +852,21 @@ struct Analysis {
   DenseMap<const Function *, Effects> Summary; // F and everything it calls
   std::map<const Instruction *, Effects> Local;
 
+  // Adds the module's functions in p to r.
+  void defined(const Pts &p, std::vector<const Function *> &r) {
+    for (Cell c : p)
+      if (Objs[c.obj].kind == Object::Func)
+        if (auto *F = cast<Function>(Objs[c.obj].v); !F->isDeclaration()) r.push_back(F);
+  }
+
   std::vector<const Function *> callees(const Instruction &I) {
     std::vector<const Function *> r;
     if (auto *CB = dyn_cast<CallBase>(&I))
       if (!isa<InlineAsm>(CB->getCalledOperand()))
-        for (const Function *F : targets(*CB))
+        for (const Function *F : targets(*CB)) {
           if (!F->isDeclaration()) r.push_back(F);
-          else {
-            std::vector<const Function *> later = atExit(*CB), once = onceRuns(*CB);
-            later.insert(later.end(), once.begin(), once.end());
-            if (runsThrowDtors(F->getName())) later = throwDtors();
-            for (const Function *D : later)
-              if (!D->isDeclaration()) r.push_back(D);
-          }
+          else defined(runs(*CB, F->getName()), r);
+        }
     return r;
   }
 
@@ -924,10 +938,14 @@ struct Analysis {
     for (auto &Es : Runs) entries.insert(entries.end(), Es.begin(), Es.end());
     for (const Function &F : M)
       for (const Instruction &I : instructions(F))
-        if (auto *CB = dyn_cast<CallBase>(&I))
-          for (const Function *D : atExit(*CB))
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          std::vector<const Function *> ds;
+          for (const Function *C : targets(*CB))
+            if (C->isDeclaration()) defined(atExit(*CB, C->getName()), ds);
+          for (const Function *D : ds)
             for (const Function *E : entries)
               if (reach(E).count(&F)) Cont[E].add(Summary[D]);
+        }
     if (mutant == 7) return;
     for (bool grew = true; grew;) {
       grew = false;
@@ -955,11 +973,12 @@ struct Analysis {
           if (C && C->getName() == "__adbg_register_test" && CB->arg_size() == 2)
             for (Cell c : pts(CB->getArgOperand(1)))
               if (Objs[c.obj].kind == Object::Func) roots.push_back(cast<Function>(Objs[c.obj].v));
-          if (isSpawn(C))
-            for (auto &run : spawned(*CB)) {
-              Spawns[&F].insert(run.begin(), run.end());
-              Runs.push_back(run);
-            }
+          bool hidden = false;
+          for (auto &run : spawned(*CB, &hidden)) {
+            Spawns[&F].insert(run.begin(), run.end());
+            Runs.push_back(run);
+          }
+          if (hidden && giveUp.empty()) giveUp = "a thread with an unknown entry starts at " + where(&I);
         }
     }
   }
@@ -970,8 +989,7 @@ struct Analysis {
     for (const Function &F : M)
       for (const Instruction &I : instructions(F)) {
         auto *CB = dyn_cast<CallBase>(&I);
-        const Function *C = CB ? CB->getCalledFunction() : nullptr;
-        if (!C || !joins(C->getName())) continue;
+        if (!CB || none_of(targets(*CB), [](const Function *C) { return C->isDeclaration() && joins(C->getName()); })) continue;
         Effects &e = AfterJoin[&F];
         e.add(Local[&I]); // pthread_join stores the thread's result
         e.add(after(&I));

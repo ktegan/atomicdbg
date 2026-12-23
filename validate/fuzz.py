@@ -159,6 +159,12 @@ class Gen:
         regs = sorted(set(ctx["regs"]), key=lambda s: int(s[1:]))
         return "".join(f"int {x} = 0; " for x in regs), body, regs
 
+    def pthread(self, f):
+        """pthread_create or pthread_join: the name, or a pointer to it."""
+        if self.r.random() < 0.8: return "pthread_" + f
+        self.features.add("called_by_pointer")
+        return "p_" + f
+
     def join_chain(self):
         """Threads and main's code in which a read's value can leave its thread
         only through a join: R reads b and ends; once R is joined, main or a
@@ -176,8 +182,8 @@ class Gen:
         def spawn(t, body):
             if not pthread: return f"thread {t}([&] {{ {body} }});"
             self.entries.append(f"static void *run_{t}(void *) {{ {body} return nullptr; }}")
-            return f"pthread_t {t}; pthread_create(&{t}, nullptr, run_{t}, nullptr);"
-        join = lambda t: f"pthread_join({t}, nullptr);" if pthread else f"{t}.join();"
+            return f"pthread_t {t}; {self.pthread('create')}(&{t}, nullptr, run_{t}, nullptr);"
+        join = lambda t: f"{self.pthread('join')}({t}, nullptr);" if pthread else f"{t}.join();"
         reader = spawn("R", f'{noise()}int x = {read(b)}; ADBG_OBSERVE("b", x);')
         writer = spawn("W", f'int x = {read(a)}; ADBG_OBSERVE("a", x); {noise()}{b}.store({value}, {weak("store")});')
         joiner = f"{reader} {join('R')} {noise()}{a}.store(1, {weak('store')});"
@@ -190,6 +196,7 @@ class Gen:
         chain = r.random() < 0.15
         out = ["#include <atomicdbg.h>", "#include <atomic>", "#include <thread>", "#include <pthread.h>",
                "#include <cstring>", "using namespace std;"]
+        out += ["static auto *volatile p_create = pthread_create;", "static auto *volatile p_join = pthread_join;"]
         fields = " ".join(f"atomic<int> a{i}{{0}};" for i in range(n))
         out.append(f"struct Shared {{ {fields} }};")
         out.append(f"struct Args {{ atomic<int> *p[{n}]; int *res; }};")
@@ -229,12 +236,17 @@ class Gen:
             elif same:
                 ptrs = ", ".join(f"&{self.loc_main(i)}" for i in range(n))
                 test.append(f"Args args{t} = {{{{{ptrs}}}, {res_name or 'nullptr'}}};")
-                spawns.append(f"pthread_t t{t}; pthread_create(&t{t}, nullptr, entry{code}, &args{t});")
-                joins.append(f"pthread_join(t{t}, nullptr);")
+                spawns.append(f"pthread_t t{t}; {self.pthread('create')}(&t{t}, nullptr, entry{code}, &args{t});")
+                joins.append(f"{self.pthread('join')}(t{t}, nullptr);")
             else:
                 loc = lambda i: f"(*a->p[{i}])"
                 decl, body, regs = self.thread_code(t, loc, "a->res" if reports else None, obs)
                 if not reports: body += [f"(void){x};" for x in regs]
+                if r.random() < 0.2:  # a store by the destructor of a thread-specific value
+                    self.features.add("key_destructor")
+                    entries.append(f"static pthread_key_t key{t};\nstatic void end{t}(void *v) {{ ((Args *)v)->p[{r.randrange(n)}]->store(1, {self.order('store')}); }}")
+                    test.append(f"pthread_key_create(&key{t}, end{t});")
+                    body.insert(r.randrange(len(body) + 1), f"pthread_setspecific(key{t}, a);")
                 entries.append(f"static void *entry{t}(void *v) {{\n  Args *a = (Args *)v; {decl}\n  " + "\n  ".join(body) + "\n  return nullptr;\n}")
                 ptrs = ", ".join(f"&{self.loc_main(i)}" for i in range(n))
                 test.append(f"Args args{t} = {{{{{ptrs}}}, {res_name or 'nullptr'}}};")
@@ -242,8 +254,8 @@ class Gen:
                 if style == "pthread_copy":  # passed through a struct copy (memcpy)
                     test.append(f"Args copy{t}; memcpy(&copy{t}, &args{t}, sizeof copy{t});")
                     arg = f"&copy{t}"
-                spawns.append(f"pthread_t t{t}; pthread_create(&t{t}, nullptr, entry{t}, {arg});")
-                joins.append(f"pthread_join(t{t}, nullptr);")
+                spawns.append(f"pthread_t t{t}; {self.pthread('create')}(&t{t}, nullptr, entry{t}, {arg});")
+                joins.append(f"{self.pthread('join')}(t{t}, nullptr);")
             if reports: observe += [f'ADBG_OBSERVE("t{t}_{k}", res{t}[{k}]);' for k in range(4)]
         decl, body, regs = self.thread_code(0, self.loc_main, "res0") if not chain and r.random() < 0.6 else ("", [], [])
         test.insert(0, "int res0[4] = {0, 0, 0, 0};")
