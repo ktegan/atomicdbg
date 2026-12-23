@@ -2115,7 +2115,15 @@ const CertEntry &certified(const Promise &p, uint64_t hash, uint32_t nch, uint32
   uint64_t key = mix(mix(mix(hash, lin), rtid | (uint64_t)nev << 8 | (uint64_t)ks << 40), mix(mix(p.L->addr, p.L->size), p.val)) | 1;
   for (uint32_t i = key % kMaxCerts, n = 0; n < kMaxCerts && S->certs[i].key; ++n, i = (i + 1) % kMaxCerts)
     if (S->certs[i].key == key) return S->certs[i];
-  S->certReq = {key, nch, nev, rtid, ks, lin, p.L->addr, p.val, (uint32_t)p.L->size};
+  uint64_t like = mix(mix(p.L->addr, p.val), lin);
+  for (uint32_t i = 0; i < S->nevents; ++i)
+    if (const Event &e = S->events[i]; ks >> e.tid & 1) like = mix(like, mix(e.addr, mix(e.value, e.old)));
+  for (auto &[a, L] : Locs) {
+    uint64_t h = a;
+    for (int w : L->mo) h = mix(h, W[w].val);
+    like += mix(h);
+  }
+  S->certReq = {key, like, nch, nev, rtid, ks, lin, p.L->addr, p.val, (uint32_t)p.L->size};
   finish(StCert, nullptr, "a promise needs certification");
 }
 
@@ -3282,6 +3290,12 @@ bool addEarlySet(CertEntry &c, const EarlySet &a) {
   return true;
 }
 
+// The choices with which a thread wrote a promised value alone. A similar
+// certification tries them first, as one success is enough. Not on the heap
+// (see certify).
+struct Witness { uint64_t like; uint32_t n; Choice c[24]; };
+Witness witnesses[1024];
+
 // Decides the certification an execution stopped for after `stopped`
 // choices (see certified): replays the choices before the promise's first
 // read, then searches the writing thread's own choices.
@@ -3302,6 +3316,15 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
   S->random = false;
   S->earlySkipped = false;
   ++certifications;
+  Witness &wit = witnesses[q.like % std::size(witnesses)];
+  if (wit.like == q.like) {
+    std::copy(wit.c, wit.c + wit.n, S->choices + q.n0);
+    S->prefixLen = q.n0 + wit.n;
+    S->certEarly = false;
+    runOne(t, outFd);
+    ++certRuns;
+    if (S->certOk) e.res = 2;
+  }
   // First without early stores. If that fails, with them: every set that
   // works, or no condition if there are too many.
   for (int early = 0; early < 2 && e.res == 1 && (!early || S->earlySkipped); ++early) {
@@ -3315,6 +3338,10 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
       }
       runOne(t, outFd);
       ++certRuns;
+      if (S->certOk && !early && S->nchoices - q.n0 <= std::size(wit.c)) {
+        wit.like = q.like, wit.n = S->nchoices - q.n0;
+        std::copy(S->choices + q.n0, S->choices + S->nchoices, wit.c);
+      }
       if (S->certOk && !addEarlySet(e, S->early)) { e.res = 2; break; }
       int i = (int)S->nchoices - 1;
       while (i >= (int)q.n0 && S->choices[i].idx + 1 >= S->choices[i].count) --i;

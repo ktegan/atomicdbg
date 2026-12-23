@@ -106,6 +106,7 @@ struct WideVal { uint64_t key; uint8_t bytes[kMaxPromised]; }; // key 0: empty
 // lineage lin; if it does not exist yet, it runs alone once it is spawned.
 struct CertReq {
   uint64_t key;
+  uint64_t like; // equal for certifications that will likely go the same way (see Witness)
   uint32_t n0, nev;
   int32_t rtid;
   uint32_t mask;
