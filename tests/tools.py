@@ -2,7 +2,7 @@
 
 Each case returns (ok, detail). Run through tests/run.py.
 """
-import os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
+import os, pathlib, platform, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADBG = ROOT / "adbg"
@@ -61,6 +61,18 @@ def weaken_non_exhaustive():
     return weakened(out) in (0, None), out
 
 
+def weaken_cost():
+    # the orders with a barrier come first; each change shows its effect on this machine's code, or that it has none
+    rc, out = adbg("weaken", FIX / "weaken_cost" / "mp.cpp")
+    tried = re.findall(r"^  mp.cpp:\d+ +(\w+) .*->", out.split("Compiled code")[0], re.M)
+    ok = rc == 0 and weakened(out) == 4
+    if platform.machine() == "x86_64":
+        ok &= (sorted(tried[:2]) == ["fence", "store"] and len(re.findall(r"^  mp.cpp:9 .*-> release: .*xchg", out, re.M)) == 1
+               and len(re.findall(r"^  mp.cpp:13 .*the fence can go", out, re.M)) == 1
+               and len(re.findall(r"mp.cpp:(?:10|12) .*it makes no difference", out)) == 2)
+    return ok, out
+
+
 def weaken_crlf_utf8():
     # A header with CRLF line endings and non-ASCII text keeps both, and gets valid orders.
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="adbg-test-"))
@@ -77,7 +89,9 @@ def weaken_crlf_utf8():
         text = (tmp / "mp.h").read_bytes().decode()
         orders = re.findall(r"[\w:]*memory_order\w*", text)
         good = (rc == 0 and weakened(out) == 2 and "Café" in text and text.count("\r\n") == hdr.count("\r\n")
-                and orders == ["std::memory_order_release", "std::memory_order_acquire"])
+                and orders[0] == "std::memory_order_release"
+                # acquire would do for the load, but makes no difference on these machines
+                and (orders[1] == "std::memory_order_seq_cst" or platform.machine() not in ("x86_64", "aarch64")))
         return good, out + "\n" + text
     finally:
         shutil.rmtree(tmp)
@@ -404,7 +418,7 @@ def nothing_left_running():
     return not left, "\n".join(left)
 
 CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
-         weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
+         weaken_cost, weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,

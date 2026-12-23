@@ -181,7 +181,20 @@ tries two such changes in different threads.
 
 `weaken` accepts a result only when the search is exhaustive (within the
 preemption bound); a search cut off by `--max-execs` or `--max-steps`
-weakens nothing.
+weakens nothing. It changes one order at a time and starts with those that
+cost a barrier. So the result is a local optimum: another combination of
+orders may be cheaper.
+
+It then compares the machine code before and after each change, on the machine
+it runs on. A weaker order that changes nothing there is only a remark, and
+`--write` leaves that order alone:
+
+```
+  spsc_ring.h:17         seq_cst could be acquire, but on x86_64 it makes no difference; left as it is
+  spsc_ring.h:19         seq_cst -> release: +3 movq, -3 xchgq
+```
+
+Such an order may still make a difference on another machine.
 
 ## Example: the "When Nanoseconds Matter" queue
 
