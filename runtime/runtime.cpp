@@ -3,7 +3,7 @@
 // c++ it is the C++ standard's model, which also allows load buffering.
 //
 // Each execution runs in a forked child. Threads are real pthreads, but only
-// one runs at a time. The runtime picks which thread performs the next atomic
+// one runs at a time, all on one kernel thread (see switchTo). The runtime picks which thread performs the next atomic
 // operation, and which write each atomic load reads from. It records every
 // choice, so the parent can enumerate alternatives depth-first.
 //
@@ -48,6 +48,7 @@
 #include <semaphore.h>
 #include <signal.h>
 #include <string>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/prctl.h>
@@ -238,6 +239,9 @@ struct Thread {
   int joining = -1;                     // at the scheduling point of a join of this thread
   bool joined = false;
   pthread_t handle{};
+  void *ret = nullptr;                  // for pthread_join
+  void *sp = nullptr;                   // its saved stack pointer while another thread runs (see switchTo)
+  int saved = 0;                        // 1 once sp is set for the first time
   // Non-temporal stores not yet performed, oldest first (ntPerform).
   struct NtStore { uintptr_t a; std::vector<uint8_t> bytes; const char *src; bool racy; };
   std::vector<NtStore> nt;
@@ -648,6 +652,85 @@ bool foundBefore();
 
 // ---------------------------------------------------------------- scheduling
 
+// Switching threads. pthread_create gives each test thread its stack and its
+// thread-local storage. On x86-64 the first thread's kernel thread then runs
+// them all: a switch changes the stack pointer and the FS register, which
+// points to the thread-local storage. The new kernel threads stop at once and
+// never run again. Elsewhere each thread keeps its kernel thread and waits for
+// g_turn.
+#ifdef __x86_64__
+extern "C" {
+// Saves the current thread, its stack pointer in *sp, and continues the thread saved as `to`.
+void adbgSwitch(void **sp, void *to);
+// Saves the current thread the same way, sets *saved, and stops the kernel
+// thread. It no longer uses the stack once *saved is set.
+void adbgPark(void **sp, int *saved);
+}
+asm(R"(
+.pushsection .text
+.macro ADBG_SAVE
+  push %rbx
+  push %rbp
+  push %r12
+  push %r13
+  push %r14
+  push %r15
+  sub $8, %rsp
+  stmxcsr (%rsp)
+  fnstcw 4(%rsp)
+  rdfsbase %rax
+  push %rax
+  mov %rsp, (%rdi)
+.endm
+.globl adbgSwitch
+.hidden adbgSwitch
+.type adbgSwitch, @function
+adbgSwitch:
+  ADBG_SAVE
+  mov %rsi, %rsp
+  pop %rax
+  wrfsbase %rax
+  ldmxcsr (%rsp)
+  fldcw 4(%rsp)
+  add $8, %rsp
+  pop %r15
+  pop %r14
+  pop %r13
+  pop %r12
+  pop %rbp
+  pop %rbx
+  ret
+.size adbgSwitch, . - adbgSwitch
+.globl adbgPark
+.hidden adbgPark
+.type adbgPark, @function
+adbgPark:
+  ADBG_SAVE
+  movl $1, (%rsi)
+  mov %rsi, %rdi       # futex(saved, FUTEX_WAKE, 1)
+  mov $1, %esi
+  mov $1, %edx
+  mov $202, %eax
+  syscall
+1:
+  mov $34, %eax        # pause()
+  syscall
+  jmp 1b
+.size adbgPark, . - adbgPark
+.popsection
+)");
+const bool oneKernelThread = getauxval(AT_HWCAP2) & 2; // HWCAP2_FSGSBASE: the kernel allows wrfsbase
+#else
+constexpr bool oneKernelThread = false;
+void adbgSwitch(void **, void *) {}
+void adbgPark(void **, int *) {}
+#endif
+
+long rawCall(long nr, long a = 0, long b = 0, long c = 0, long d = 0) { return REAL(syscall)(nr, a, b, c, d, 0L, 0L); }
+void waitWhile(int *f, int v) {
+  while (__atomic_load_n(f, __ATOMIC_ACQUIRE) == v) rawCall(SYS_futex, (long)f, FUTEX_WAIT, v);
+}
+
 void futexWait(int v) {
   REAL(syscall)(SYS_futex, (int *)&g_turn, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
 }
@@ -659,6 +742,21 @@ void giveTurn(int id) {
 
 void waitTurn(int id) {
   for (int v; (v = g_turn.load(std::memory_order_acquire)) != id;) futexWait(v);
+}
+
+void switchTo(Thread *next) {
+  Thread *t = self;
+  if (oneKernelThread) return adbgSwitch(&t->sp, next->sp);
+  giveTurn(next->id);
+  if (t->st != Finished) waitTurn(t->id);
+}
+
+// A new thread waits here to be switched to for the first time.
+void waitFirstTurn() {
+  if (!oneKernelThread) return waitTurn(self->id);
+  uint64_t all = ~0ull; // signals go to the kernel thread that runs
+  rawCall(SYS_rt_sigprocmask, SIG_BLOCK, (long)&all, 0, sizeof all);
+  adbgPark(&self->sp, &self->saved);
 }
 
 
@@ -1053,8 +1151,7 @@ void pickNext(bool countSteps, bool commutes) {
   if (next != t->id) t->spin.freeReads = 0;
   if (T[next]->st == Blocked) timeOut(T[next]);
   if (next == t->id) return;
-  giveTurn(next);
-  if (t->st != Finished) waitTurn(t->id);
+  switchTo(T[next]);
 }
 
 // Inlined into the entry points: the instrumented caller's frame starts above
@@ -2667,7 +2764,7 @@ void *trampoline(void *p) {
   Thread *t = (Thread *)p;
   self = t;
   t->stackTop = (char *)__builtin_frame_address(0);
-  waitTurn(t->id);
+  waitFirstTurn();
   // glibc reuses the stacks (with their static TLS) of threads that have
   // ended, after they have exited: to this thread they are new memory.
   pthread_attr_t at;
@@ -2680,9 +2777,10 @@ void *trampoline(void *p) {
   int ev = logEv(EvStart, Relaxed, nullptr, 0, 0, 0, nullptr);
   S->events[ev].sync = t->spawnEv;
   // Registered first, so it runs last of the thread's thread_local
-  // destructors: their effects come before the thread ends.
+  // destructors: their effects come before the thread ends. With one kernel
+  // thread it does not return.
   __cxa_thread_atexit_impl([](void *) { threadExit(); }, nullptr, &__dso_handle);
-  return t->fn(t->arg);
+  return t->ret = t->fn(t->arg);
 }
 
 // Newest first: handles of joined threads are reused.
@@ -4025,6 +4123,7 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
   self->vc.c[self->id]++;
   int r = REAL(pthread_create)(&n->handle, attr, trampoline, n);
   *th = n->handle;
+  if (oneKernelThread && !r) waitWhile(&n->saved, 0);
   return r;
 }
 
@@ -4054,7 +4153,14 @@ int pthread_join(pthread_t th, void **ret) {
   int ev = logEv(EvJoin, Acquire, nullptr, 0, 0, 0, self->lastSrc);
   S->events[ev].sync = t->endEv;
   S->events[ev].other = t->id;
-  return REAL(pthread_join)(th, ret);
+  if (ret) *ret = t->ret;
+  return 0;
+}
+
+void pthread_exit(void *ret) {
+  if (active()) self->ret = ret;
+  ((void (*)(void *))dlsym(RTLD_NEXT, "pthread_exit"))(ret);
+  __builtin_unreachable();
 }
 
 int pthread_mutex_lock(pthread_mutex_t *m) {
