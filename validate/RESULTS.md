@@ -120,7 +120,7 @@ every layer for these variants, including the litmus versions on each
 hardware model, the compiled code, and stress runs on this machine.
 
 `--model c++` gives the same verdicts on all ten variants. The search is
-exhaustive up to 2 stale reads in a row, and takes about 15 minutes for all
+exhaustive up to 2 stale reads in a row, and takes under a minute for all
 ten. On the four passing ones it finds as many distinct executions as
 `--model rc11` (1634, 1634, 1626, 1626), so load buffering adds none.
 

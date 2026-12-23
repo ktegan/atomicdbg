@@ -44,35 +44,34 @@ double now() {
 // --model c++: merges the values found in this round into those offered;
 // true if some load could take a new one. If none could, another round would
 // only repeat this one.
-bool mergeFutures() {
+bool mergeOffers() {
   bool grew = false;
-  for (const FutureSet &f : S->newFutures)
+  for (const OfferSet &f : S->newOffers)
     for (uint32_t i = 0; f.addr && i < f.n; ++i)
-      grew |= addValue(S->futures, f.addr, f.size, f.vals[i], f.tids[i]) && isAsked(f.addr, f.size, f.tids[i]);
-  memset(S->newFutures, 0, sizeof S->newFutures);
+      grew |= addValue(S->offers, f.addr, f.size, f.vals[i], f.tids[i]) && isAsked(f.addr, f.size, f.tids[i]);
+  memset(S->newOffers, 0, sizeof S->newOffers);
   return grew;
 }
 
 constexpr int kCertRuns = 64; // executions one certification may try
 uint64_t certRuns, certifications;
 Discarded discarded[32];
-void noteDiscarded(const char *why) {
+void noteDiscarded(const char *why, uint64_t n) {
   for (Discarded &d : discarded)
     if (!d.n || !strcmp(d.why, why)) {
       if (!d.n) snprintf(d.why, sizeof d.why, "%s", why);
-      ++d.n;
+      d.n += n;
       return;
     }
 }
 
-// Runs one execution with the current choice prefix.
 // A child may die or hang with promises open, where its own handlers cannot
 // help. For example, a stray write through a promised pointer can wreck its
 // stack. Such a failure would count only once the promises are kept, and they
 // cannot be.
 static void unconfirmed() {
   if (!S->promisesOpen) return;
-  S->status = StRedundant;
+  S->status = StDiscarded;
   S->capped |= CapUnconfirmed;
   snprintf(S->msg, sizeof S->msg, "a promised value was never written (the execution ended unexpectedly)");
 }
@@ -130,6 +129,7 @@ static pid_t startFromSnap() {
   return S->runner;
 }
 
+// Runs one execution with the current choice prefix.
 void runOne(const Test &t, int outFd) {
   static_cast<ExecOut &>(*S) = {};
   S->explorer = getpid();
@@ -281,7 +281,7 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
 // until a failure, the end of the search, --max-execs or `deadline`.
 static void search(const Test &t, int outFd, Search &r, double deadline) {
   if (resuming) return searchParallel(t, outFd, r, deadline);
-  ++vGen, ++sGen;
+  ++roundGen, ++searchGen;
   S->prefixLen = 0;
   S->boundHit = false;
   r.rounds = 0;
@@ -299,26 +299,26 @@ static void search(const Test &t, int outFd, Search &r, double deadline) {
       continue;
     }
     S->checkedTo = 0;
-    if (S->status != StRedundant || S->ignoredDrop) // count executions each --ignore spec matched
+    if (S->status != StDiscarded || S->ignoredDrop) // count executions each --ignore spec matched
       for (size_t k = 0; k < O.ignore.size(); ++k) S->ignored[k] += S->ignoredNow >> k & 1;
-    if (S->status == StRedundant) { // explored before, or no valid seq_cst order
+    if (S->status == StDiscarded) { // explored before, or no valid seq_cst order
       ++r.redundant;
       if (O.stats) noteDiscarded(S->msg);
     } else ++r.execs;
     if (S->status == StBound) ++r.pruned;
-    else if (S->status != StOk && S->status != StRedundant) { r.failed = true; return; }
+    else if (S->status != StOk && S->status != StDiscarded) { r.failed = true; return; }
     if (S->random) {
-      if (O.cxx) mergeFutures();
+      if (O.cxx) mergeOffers();
       if (r.execs >= O.randomRuns || r.execs + r.redundant >= O.maxExecs || (deadline && now() > deadline)) return;
       S->prefixLen = 0;
       continue;
     }
     int i = (int)S->nchoices - 1;
     while (i >= 0 && S->choices[i].idx + 1 >= S->choices[i].count) --i;
-    if (i < 0 && O.cxx && mergeFutures()) {
+    if (i < 0 && O.cxx && mergeOffers()) {
       // Search again, offering the new values.
-      if (++r.rounds < kMaxRounds) { ++vGen; S->prefixLen = 0; continue; }
-      S->capped |= CapFuture;
+      if (++r.rounds < kMaxRounds) { ++roundGen; S->prefixLen = 0; continue; }
+      S->capped |= CapOffers;
     }
     if (i < 0) { r.complete = true; return; }
     S->choices[i].idx++;
@@ -393,7 +393,7 @@ bool explore(const Test &t, int outFd) {
   add(S->capped & CapStale, std::to_string(O.staleRepeat) + " stale reads in a row (--stale-repeat)");
   add(S->capped & CapSpurious, std::to_string(O.spurious) + " spurious CAS failures or wakeups in a row (--spurious)");
   add(S->capped & CapSpin, std::to_string(kSpinCap) + " continued spin loop iterations");
-  add(S->capped & CapFuture, std::to_string(kMaxFutureVals) + " values per location and " + std::to_string(kMaxRounds) +
+  add(S->capped & CapOffers, std::to_string(kMaxOfferVals) + " values per location and " + std::to_string(kMaxRounds) +
                                  " rounds for later writes (--model " + O.model + ")");
   add(S->capped & CapPromise, std::to_string(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
   add(S->capped & CapCert, std::to_string(kCertRuns) + " executions per certification (--model " + O.model + ")");

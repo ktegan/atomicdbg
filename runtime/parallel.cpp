@@ -3,9 +3,9 @@
 // away the other choices at its shallowest open choice point. A round ends
 // when every worker is idle. The explorer then merges what the workers found
 // (later writes' values, certifications, outcomes) and starts the next round.
-// F is shared, so each execution graph counts once. Workers do not allocate on
-// the heap, because executions forked from any of them must see the same
-// addresses.
+// The table `found` is shared, so each execution graph counts once. Workers do
+// not allocate on the heap, because executions forked from any of them must see
+// the same addresses.
 //
 // --checkpoint FILE: the explorer saves the search to FILE every
 // --checkpoint-every seconds, and on SIGINT or SIGTERM. The workers first put
@@ -119,7 +119,7 @@ static void donate(uint32_t &floor) {
   signal(SIGTERM, SIG_IGN);
   S = Sw[j];
   // The worker's own state cache, in place of the explorer's: the same layout.
-  if (mmap(V, sizeof(Visited) * kVisited, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+  if (mmap(visited, sizeof(Visited) * kVisited, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
     _exit(3);
   if (doneFd[0] >= 0) close(doneFd[0]), close(doneFd[1]), doneFd[0] = doneFd[1] = -1;
   int outFd = memfd_create("adbg-output", 0);
@@ -142,14 +142,14 @@ static void donate(uint32_t &floor) {
       }
       S->checkedTo = 0;
       ++C->runs;
-      if (S->status != StRedundant || S->ignoredDrop)
+      if (S->status != StDiscarded || S->ignoredDrop)
         for (size_t k = 0; k < O.ignore.size(); ++k) S->ignored[k] += S->ignoredNow >> k & 1;
-      if (S->status == StRedundant) {
+      if (S->status == StDiscarded) {
         ++w.redundant;
         if (O.stats) noteDiscarded(S->msg);
       } else ++w.execs;
       if (S->status == StBound) ++w.pruned;
-      else if (S->status != StOk && S->status != StRedundant) {
+      else if (S->status != StOk && S->status != StDiscarded) {
         std::string out = readFd(outFd);
         w.outLen = std::min(out.size(), sizeof w.out);
         memcpy(w.out, out.data(), w.outLen);
@@ -222,8 +222,8 @@ static void mergeWorker(const Shared &w) {
       if (S->certs[i].key == c.key) break;
       if (!S->certs[i].key) { S->certs[i] = c; break; }
     }
-  for (const FutureSet &f : w.newFutures)
-    for (uint32_t i = 0; f.addr && i < f.n; ++i) addValue(S->newFutures, f.addr, f.size, f.vals[i], f.tids[i]);
+  for (const OfferSet &f : w.newOffers)
+    for (uint32_t i = 0; f.addr && i < f.n; ++i) addValue(S->newOffers, f.addr, f.size, f.vals[i], f.tids[i]);
   for (const Asked &x : w.asked)
     if (x.addr) noteAsked(x.addr, x.size, x.tids);
   S->askedFull |= w.askedFull;
@@ -239,7 +239,7 @@ struct Checkpoint {
   int bound, done;      // explore: the bound being searched, the largest searched completely
   bool hit;
   Search r;
-  uint32_t vGen, sGen;
+  uint32_t roundGen, searchGen;
   double left;          // --time seconds left
   uint64_t certRuns, certifications;
   uint32_t nitems, poolUsed;
@@ -298,14 +298,14 @@ static void saveCheckpoint(const Test &t, const Search &r, double deadline) {
   memcpy(h.layout, layout, sizeof layout);
   h.args = std::hash<std::string>()(O.fixedArgs);
   h.bound = O.bound, h.done = ckDone, h.hit = ckHit, h.r = r;
-  h.vGen = vGen, h.sGen = sGen;
+  h.roundGen = roundGen, h.searchGen = searchGen;
   h.left = deadline ? deadline - now() : 0;
   h.certRuns = certRuns, h.certifications = certifications;
   h.nitems = C->nitems, h.poolUsed = C->poolUsed;
   static char tmp[4096]; // not on the heap (see the --jobs comment)
   snprintf(tmp, sizeof tmp, "%s.tmp", O.checkpoint.c_str());
   int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  bool ok = fd >= 0 && writeAll(fd, &h, sizeof h) && writeAll(fd, S, sizeof *S) && writeAll(fd, F, sizeof(Found) * kFound) &&
+  bool ok = fd >= 0 && writeAll(fd, &h, sizeof h) && writeAll(fd, S, sizeof *S) && writeAll(fd, found, sizeof(Found) * kFound) &&
             writeAll(fd, discarded, sizeof discarded) && writeAll(fd, C->items, sizeof(Item) * h.nitems) &&
             writeAll(fd, C->pool, sizeof(Choice) * h.poolUsed) && fsync(fd) == 0;
   if (fd >= 0) close(fd);
@@ -327,13 +327,13 @@ bool loadCheckpoint(const Test &t, Search &r, double &deadline) {
   if (memcmp(h.layout, layout, sizeof layout))
     bad("the memory layout differs (another build, command line or environment; runs with a checkpoint need "
         "address randomization off, which adbg sets)");
-  if (!readAll(fd, S, sizeof *S) || !readAll(fd, F, sizeof(Found) * kFound) || !readAll(fd, discarded, sizeof discarded) ||
+  if (!readAll(fd, S, sizeof *S) || !readAll(fd, found, sizeof(Found) * kFound) || !readAll(fd, discarded, sizeof discarded) ||
       h.nitems > kMaxItems || h.poolUsed > kPool || !readAll(fd, C->items, sizeof(Item) * h.nitems) ||
       !readAll(fd, C->pool, sizeof(Choice) * h.poolUsed))
     bad("the file is truncated");
   close(fd);
   O.bound = h.bound, ckDone = h.done, ckHit = h.hit, r = h.r;
-  vGen = h.vGen, sGen = h.sGen;
+  roundGen = h.roundGen, searchGen = h.searchGen;
   if (deadline) deadline = now() + h.left;
   certRuns = h.certRuns, certifications = h.certifications;
   C->nitems = h.nitems, C->poolUsed = h.poolUsed;
@@ -362,7 +362,7 @@ void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
       memcpy(Sw[j], S, sizeof(Shared));
       Sw[j]->hbChecks = 0;
       memset(Sw[j]->ignored, 0, sizeof Sw[j]->ignored);
-      memset(Sw[j]->newFutures, 0, sizeof Sw[j]->newFutures);
+      memset(Sw[j]->newOffers, 0, sizeof Sw[j]->newOffers);
       if ((pids[j] = fork()) == 0) worker(t, j, deadline, self);
     }
     bool cut = false, lost = false;
@@ -387,7 +387,7 @@ void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
       r.execs += w.execs, r.pruned += w.pruned, r.redundant += w.redundant;
       certRuns += w.certRuns, certifications += w.certifications;
       for (const Discarded &d : w.discarded)
-        for (uint64_t n = 0; n < d.n; ++n) noteDiscarded(d.why);
+        if (d.n) noteDiscarded(d.why, d.n);
       if (w.failed && failed < 0) failed = j;
       cut |= w.cut;
       mergeWorker(*Sw[j]);
@@ -423,9 +423,9 @@ void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
       fresh = false;
       continue;
     }
-    if (O.cxx && mergeFutures()) {
-      if (++r.rounds < kMaxRounds) { ++vGen; continue; }
-      S->capped |= CapFuture;
+    if (O.cxx && mergeOffers()) {
+      if (++r.rounds < kMaxRounds) { ++roundGen; continue; }
+      S->capped |= CapOffers;
     }
     r.complete = true;
     return;

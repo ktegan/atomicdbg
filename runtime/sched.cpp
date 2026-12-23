@@ -25,7 +25,7 @@ static const char *waitDesc(Thread *t) {
 }
 
 [[noreturn]] static void stuck() {
-  if (!Promises.empty()) finish(StRedundant, nullptr, "a promised value was never written");
+  if (!Promises.empty()) finish(StDiscarded, nullptr, "a promised value was never written");
   std::string m;
   bool spin = false;
   for (int i = 0; i < nthreads; ++i) {
@@ -60,7 +60,7 @@ void pickNext(bool countSteps, bool commutes) {
   if (S->nevents != S->checkedAt) {
     S->checkedAt = S->nevents;
     if (!S->random && !S->certifying && S->nchoices >= S->prefixLen && S->nevents > S->checkedTo && seenState())
-      finish(StRedundant, nullptr, "reached an already explored state");
+      finish(StDiscarded, nullptr, "reached an already explored state");
   }
   // Spinning threads yield. A yield spinner may also continue, at the cost of
   // a preemption; a pure spinner would only repeat itself.
@@ -90,12 +90,10 @@ void pickNext(bool countSteps, bool commutes) {
   if (freeTimeouts)
     for (int k = 0; k < nt; ++k) alts[n++] = tmo[k];
   if (n == 0) {
-    // Only spinning threads remain. Let them run again; report a livelock if
-    // pure spinners keep spinning with no other progress. A round counts only
-    // once each spinner rereads a location it already reread since the last
-    // progress: a loop may reread several unchanged locations before one that
-    // changed. With a thread parked at a failure, spinners only matter if
-    // they keep the promises: yield spinners get kSpinCap rounds.
+    // Only spinning threads remain. Let each go round again. It is a livelock
+    // once pure spinners have reread all their locations and nothing changed.
+    // With a thread parked at a failure, the others run only to keep the
+    // promises. Yield spinners then get kSpinCap rounds.
     bool anySpin = false, pure = true, fresh = false;
     for (int i = 0; i < nthreads; ++i)
       if (Spin &sp = T[i]->spin; T[i]->st == Runnable && sp.kind && may(i)) {

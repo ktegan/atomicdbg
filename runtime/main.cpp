@@ -16,41 +16,6 @@ std::vector<Test> &tests() { static std::vector<Test> t; return t; }
 
 static uint64_t parseNum(const char *s) { return strtoull(s, nullptr, 10); }
 
-static void usage() {
-  fprintf(stderr,
-          "usage: %s [options]\n"
-          "  --test NAME         run only this test\n"
-          "  --model M           rc11 (default); c++ (also allows load buffering); mca (c++ where writes\n"
-          "                      reach all other threads at once); or hardware: x86, aarch64/arm64,\n"
-          "                      riscv (= mca with their RMW instructions), power, armv7 (= c++)\n"
-          "  --bound N           preemption bound (default 2, -1 = unbounded)\n"
-          "  --random N          sample N random executions instead of systematic search\n"
-          "  --seed N            random seed\n"
-          "  --max-execs N       stop after N runs, discarded ones included (default 1000000)\n"
-          "  --max-steps N       prune executions longer than N operations (default 20000)\n"
-          "  --stale-repeat N    a thread may read stale values of one location N times in a row (default 2)\n"
-          "  --promise-events N  --model c++: drop executions where a load's value from a later write stays\n"
-          "                      unwritten for N events (default 0: no limit)\n"
-          "  --no-promise-analysis  --model c++: offer later writes' values at every read, also where the\n"
-          "                      static analysis found that no later write can depend on the read\n"
-          "  --fail-if-not-safe  --model c++: fail at a read the static analysis does not cover\n"
-          "  --spurious N        a compare_exchange_weak may fail spuriously N times in a row, and a condition\n"
-          "                      variable or futex wait may wake spuriously N times in a row (default 1)\n"
-          "  --time SEC          raise the preemption bound from 0 until SEC seconds are spent\n"
-          "  --granule N         bytes per tearing unit in racy scopes: 1,2,4,8 (default 8)\n"
-          "  --timeout SEC       per-execution timeout (default 10)\n"
-          "  --hb A B            check that every B is preceded (happens-before) by some A;\n"
-          "                      A and B are file:line or line\n"
-          "  --json FILE         write a machine-readable report\n"
-          "  --graphs FILE       append each execution's graph to FILE, one JSON object per line\n"
-          "  --jobs N            search in N processes (default 1)\n"
-          "  --checkpoint FILE   save the search to FILE every 10 minutes and on SIGINT or SIGTERM;\n"
-          "                      the same command resumes from it (needs --test)\n"
-          "  --checkpoint-every SEC  save every SEC seconds instead\n"
-          "  --quiet             only print the result line\n",
-          "adbg-test");
-}
-
 static bool parseArgs(int argc, char **argv) {
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -111,7 +76,7 @@ static bool parseArgs(int argc, char **argv) {
       }
       O.ignore.push_back(s);
     }
-    else { usage(); return false; }
+    else { fprintf(stderr, "unknown or incomplete option %s: see adbg check --help\n", a.c_str()); return false; }
   }
   if (!O.checkpoint.empty() && (O.test.empty() || O.randomRuns)) {
     fprintf(stderr, "--checkpoint needs --test and no --random\n");
@@ -152,10 +117,10 @@ int main(int argc, char **argv) {
   initClocks();
   loadSymbols();
   S = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  V = (Visited *)mmap(nullptr, sizeof(Visited) * kVisited, PROT_READ | PROT_WRITE,
+  visited = (Visited *)mmap(nullptr, sizeof(Visited) * kVisited, PROT_READ | PROT_WRITE,
                       MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  F = (Found *)mmap(nullptr, sizeof(Found) * kFound, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (S == MAP_FAILED || V == MAP_FAILED || F == MAP_FAILED) { perror("mmap"); return 2; }
+  found = (Found *)mmap(nullptr, sizeof(Found) * kFound, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (S == MAP_FAILED || visited == MAP_FAILED || found == MAP_FAILED) { perror("mmap"); return 2; }
   int outFd = memfd_create("adbg-output", 0);
   for (const Test &t : tests()) O.ntests += O.test.empty() || O.test == t.name;
   int failed = 0, ran = 0;

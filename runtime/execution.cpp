@@ -166,14 +166,14 @@ static void signalDone() {
     // The execution is only valid if the promised writes happen.
     if (self && (st == StAssert || st == StHb || st == StDeadlock || st == StError)) defer(st, src, msg);
     if (st == StOk) {
-      st = StRedundant;
+      st = StDiscarded;
       snprintf(msg, sizeof msg, "a promised value was never written");
     }
   }
   if (int k = ignoreSpec(st, src); k >= 0) {
     countIgnored(k);
     S->ignoredDrop = true;
-    st = StRedundant;
+    st = StDiscarded;
     snprintf(msg, sizeof msg, "ignored (--ignore %s)", O.ignore[k].c_str());
   } else if (staleWaiterCount(st)) {
     size_t n = strlen(msg);
@@ -182,7 +182,7 @@ static void signalDone() {
   }
   if (st == StOk && !S->certifying) addOutcome(S->obs);
   if (st == StOk && !S->certifying && !S->random && foundBefore()) {
-    st = StRedundant;
+    st = StDiscarded;
     snprintf(msg, sizeof msg, "an execution found before");
   }
   S->status = st;
@@ -192,7 +192,7 @@ static void signalDone() {
   // The report code below must not reach the runtime's interposed functions
   // (its function-local statics would run the scheduler).
   g_active = false;
-  if (!O.graphs.empty() && st != StRedundant && st != StCert && !S->certifying) writeGraph();
+  if (!O.graphs.empty() && st != StDiscarded && st != StCert && !S->certifying) writeGraph();
   fflush(stdout);
   fflush(stderr);
   signalDone();
@@ -210,9 +210,10 @@ bool checked() {
 }
 
 static void onSignal(int sig) {
+  if (sig == SIGALRM && self && !oneKernelThread) self = T[g_turn]; // any kernel thread may get the alarm
   if (self && sig != SIGALRM && !Promises.empty()) defer(StSignal, self->lastSrc, strsignal(sig));
   if (self && !Promises.empty()) { // a timeout: the promises cannot be kept now
-    S->status = StRedundant;
+    S->status = StDiscarded;
     S->capped |= CapUnconfirmed;
     snprintf(S->msg, sizeof S->msg, "a promised value was never written (timed out)");
     signalDone();

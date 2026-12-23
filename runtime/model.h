@@ -72,6 +72,7 @@ struct WriteRec {
   int ev = -1;
 };
 
+// Thread tid read write w at its clock clk. Coherence orders what happens after.
 struct ReadRec {
   int tid;
   uint32_t clk;
@@ -247,17 +248,19 @@ struct Thread {
   int spawnEv = -1, endEv = -1;
   uint64_t lin = 1;    // lineage: the same in every execution, unlike id
   uint32_t nspawned = 0;
-  int inEv = -1;       // last event that may have brought in other threads' values (a read, lock, join...)
-  int prunedEv = -1;   // first read the promise analysis cleared, or join of a thread with one: no other
+  int lastInput = -1;  // last event that may have brought in other threads' values (a read, lock, join...)
+  int clearedEv = -1;  // first read the promise analysis cleared, or join of a thread with one: no other
                        // thread reads what this thread writes later
   uint32_t nallocs = 0; // heap blocks allocated so far (see heapKey)
-  VC dep;              // per thread j, 1 + last event of j this thread's events may depend on through
-                       // sb and rf (promised reads aside); locks and waits count as depending on all
+  VC dep;              // this thread's next event may depend on thread j's first dep.c[j] events, through
+                       // sb and rf from writes already made. Locks and waits depend on all events
   const char *lastSrc = nullptr;
-  uint32_t opChoice = 0, opNev = 0; // choices made and own events at the start of its current operation
-  uint64_t opHash = 0;              // ... and the hash of those choices
+  // At the start of its current operation: choices made, own events, hash of
+  // the choices. Certifications replay to there.
+  uint32_t opChoice = 0, opNev = 0;
+  uint64_t opHash = 0;
   bool branched = false;            // made a choice since it was last certified (see recertify)
-  uint32_t certEv = 0;              // ... S->nevents then
+  uint32_t certEv = 0;              // S->nevents when it was last certified
   uint64_t h = 0;      // hash of this thread's events so far
   uint32_t nev = 0;    // events so far
   uint64_t timedOutAt = 0; // hash of the values of nev at which a wait timed out
@@ -415,8 +418,8 @@ extern std::vector<Promise> Promises; // open ones
 extern std::vector<Deferred> deferred;
 extern bool parked; // a thread stopped at a deferred failure
 extern bool allKept; // the last open promise was kept in the current operation
-extern int soloMask; // certifying: the threads that may run (0: not started)
-extern int soloWrites; // ... and W.size() when they started
+extern int soloMask; // while threads run alone to certify a promise: mask of those that may run, else 0
+extern int soloWrites; // W.size() when they started to
 extern int analysedModules;
 std::map<const char *, const char *> &unanalysedWhy();
 extern bool readNoPromises; // the current read takes no promised values
@@ -426,7 +429,7 @@ void analysedRead(int bits, const char *src);
 void checkAnalysis(int u, int wev, const char *src, const char *what);
 void markSpread();
 void checkKeepable();
-bool addValue(FutureSet *tab, uint64_t a, uint32_t n, uint64_t v, uint32_t mask);
+bool addValue(OfferSet *tab, uint64_t a, uint32_t n, uint64_t v, uint32_t mask);
 extern std::vector<std::pair<const char *, const char *>> heldReach; // (name, src)
 void markReach(const char *name, const char *src, bool hit);
 void noteValue(Loc &L, uint64_t v, int tid);
@@ -437,8 +440,8 @@ void boundBy(const Loc &L, const std::vector<int> &H, int w);
 bool promiseBudget(const Loc &L);
 void noteAsked(uint64_t a, uint32_t n, uint32_t tids);
 bool isAsked(uint64_t a, uint32_t n, uint32_t tids);
-std::vector<uint64_t> futureVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
-                                 const std::vector<int> &J);
+std::vector<uint64_t> offeredVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
+                                  const std::vector<int> &J);
 bool precedes(int b, const Promise &a);
 void certifyFor(Promise &p, int u);
 void madeEarly(const Loc &L, int id);
@@ -446,7 +449,7 @@ int readPromise(Loc &L, const std::vector<int> &H, int k, uint64_t v, int order,
 void promisesKept();
 [[noreturn]] void startSolo();
 void recertify();
-void fulfill(Loc &L, int id);
+void keepPromises(Loc &L, int id);
 
 // order.cpp: checks of the whole execution against the model
 bool scCyclic();
@@ -454,10 +457,10 @@ bool mcaCyclic();
 bool incoherent();
 
 // graph.cpp: states and execution graphs explored before
-extern Visited *V; // shared with the parent
-extern uint32_t vGen; // current round of the search
-extern Found *F; // shared with the parent
-extern uint32_t sGen; // current search
+extern Visited *visited; // shared with the parent
+extern uint32_t roundGen; // current round of the search
+extern Found *found; // shared with the parent
+extern uint32_t searchGen; // current search
 extern std::vector<std::pair<int, uint32_t>> evId; // event -> (thread, index in thread)
 extern bool refold; // a kept promise changed events that may be folded already
 bool foundBefore();

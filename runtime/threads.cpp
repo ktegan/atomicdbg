@@ -92,7 +92,7 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
   n->id = nthreads;
   n->vc = self->vc;
   n->vc.c[n->id] = 1;
-  n->inEv = self->inEv;
+  n->lastInput = self->lastInput;
   n->dep = self->dep;
   n->fn = fn;
   n->arg = arg;
@@ -134,7 +134,7 @@ int pthread_join(pthread_t th, void **ret) {
   self->dep.join(t->dep);
   self->dep.c[t->id] = t->endEv + 1;
   t->joined = true;
-  if (t->prunedEv >= 0 && self->prunedEv < 0) self->prunedEv = S->nevents;
+  if (t->clearedEv >= 0 && self->clearedEv < 0) self->clearedEv = S->nevents;
   int ev = logEv(EvJoin, Acquire, nullptr, 0, 0, 0, self->lastSrc);
   S->events[ev].sync = t->endEv;
   S->events[ev].other = t->id;

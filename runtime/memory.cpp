@@ -38,7 +38,7 @@ int logEv(EvKind k, int order, Loc *L, uintptr_t addr, uint64_t size, uint64_t v
   if (src) self->lastSrc = src;
   // Plain reads need no entry: one that saw another thread's write without
   // happens-before is a race.
-  if (k == EvLoad || k == EvRmw || k == EvCasFail || k == EvLock || k == EvJoin || k == EvWait) self->inEv = id;
+  if (k == EvLoad || k == EvRmw || k == EvCasFail || k == EvLock || k == EvJoin || k == EvWait) self->lastInput = id;
   if (k == EvLock || k == EvWait)
     for (uint32_t &c : self->dep.c) c = id;
   if (k == EvWrite || k == EvUnlock || k == EvNotify) markSpread();
@@ -212,11 +212,10 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
   else L.reads.push_back({t.id, clk, w});
   t.spin.read(L.addr, wr.val, src, w, e.stale);
 }
-bool scRecheck;  // a seq_cst read got its write: check the seq_cst order again
-bool mcaRecheck; // a read got a later write, or happens-before grew: check --model mca again
 
 // Adds a write to L's modification order; returns the write id.
-// atEnd: place it last in modification order. rp: the promise an RMW reads.
+// rmwOf: the write an RMW read, or -1. rp: the index of the promise it read, or
+// -1. atEnd: place it last.
 int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd, int rp) {
   Thread &t = *self;
   const CertReq &q = S->certReq;
@@ -253,7 +252,7 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd, in
     int lo = lowBound(L, t), hi = rp >= 0 && Promises[rp].high >= 0 ? pos(L, Promises[rp].high) : n;
     for (int q = hi; q > lo; --q)
       if ((q == n || !W[L.mo[q - 1]].rmwTaken) && writeFits(L, H, q)) ps.push_back(q);
-    if (ps.empty()) finish(StRedundant, nullptr, "no place in modification order fits the promises");
+    if (ps.empty()) finish(StDiscarded, nullptr, "no place in modification order fits the promises");
     auto next = [&](int q) { return std::find_if(L.mo.begin() + q, L.mo.end(), [](int w) { return w < soloWrites; }); };
     if (soloMask && !S->certEarly && std::erase_if(ps, [&](int q) { return next(q) != L.mo.end(); })) S->earlySkipped = true;
     p = ps[choose(ps.size(), ChMo)];
@@ -269,9 +268,9 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd, in
   madeEarly(L, id);
   if (rp >= 0) Promises[rp].adj = true;
   // A promise needs a writer that may depend on its read, and not a release (ownRelease).
-  if (t.inEv >= 0 && !isRel(order)) noteValue(L, W[id].val, t.id);
+  if (t.lastInput >= 0 && !isRel(order)) noteValue(L, W[id].val, t.id);
   markSpread();
-  if (!Promises.empty()) fulfill(L, id);
+  if (!Promises.empty()) keepPromises(L, id);
   if (p == n) {
     fromVal((void *)L.addr, W[id].val, L.size);
     if (W[id].val != prevNewest) progress(restored ? &t : nullptr, L.addr);
@@ -279,6 +278,9 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd, in
   if (isRel(order)) t.vc.c[t.id]++;
   return id;
 }
+
+bool scRecheck;  // a seq_cst read got its write: check the seq_cst order again
+bool mcaRecheck; // a read got a later write, or happens-before grew: check --model mca again
 
 // Ends the current operation; discards the execution if no seq_cst order
 // fits. Once the open promises are kept, checks the whole execution and
@@ -290,19 +292,19 @@ void opDone() {
   anySc |= o.sc;
   anyScFence |= o.sc && o.fence;
   if (anySc && (o.sc || anyScFence || scRecheck || allKept) && scCyclic())
-    finish(StRedundant, nullptr, "no seq_cst total order is consistent with this execution");
+    finish(StDiscarded, nullptr, "no seq_cst total order is consistent with this execution");
   scRecheck = false;
   if (O.mca) {
     // Only a read of an older write or a write placed before a newer one
     // can close a cycle; the other edges follow execution order.
     bool back = o.L && (o.ww >= 0 ? o.L->mo.back() != o.ww : o.rw >= 0 && o.L->mo.back() != o.rw);
     if ((back || mcaRecheck || allKept) && mcaCyclic())
-      finish(StRedundant, nullptr, "no single order of writes, as multi-copy-atomic hardware has, fits this execution");
+      finish(StDiscarded, nullptr, "no single order of writes, as multi-copy-atomic hardware has, fits this execution");
     mcaRecheck = false;
   }
   if (allKept) {
     allKept = false;
-    if (incoherent()) finish(StRedundant, nullptr, "the promised writes break coherence");
+    if (incoherent()) finish(StDiscarded, nullptr, "the promised writes break coherence");
     promisesKept();
   }
 }

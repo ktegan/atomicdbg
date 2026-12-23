@@ -26,10 +26,25 @@ enum EvKind : uint8_t {
   EvSpawn, EvStart, EvEnd, EvJoin, EvLock, EvUnlock, EvWait, EvNotify, EvAssert, EvFree,
 };
 
-enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, CapCert = 16, CapPromise = 32, CapLateSync = 64,
-                     CapUnconfirmed = 128 };
-enum Status : int32_t { StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang, StBound, StError, StRedundant,
-                       StCert }; // StCert: stopped for a certification (Shared::certReq)
+// Limits that cut off some choice of the search. The result line names them.
+enum Cap : uint8_t {
+  CapStale = 1,        // --stale-repeat
+  CapSpurious = 2,     // --spurious
+  CapSpin = 4,         // iterations of a spin loop
+  CapOffers = 8,       // values offered per location, or rounds of offers
+  CapCert = 16,        // executions per certification
+  CapPromise = 32,     // --promise-events
+  CapLateSync = 64,    // releases not promised, after a load that takes no promises
+  CapUnconfirmed = 128 // crashed or timed out while a promise was open
+};
+// How an execution ended.
+enum Status : int32_t {
+  StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang,
+  StBound,     // cut off by --max-steps
+  StError,     // misuse, something not supported, or a bug in atomicdbg
+  StDiscarded, // does not count: found before, not allowed by the model, or ignored
+  StCert       // stopped for a certification (Shared::certReq)
+};
 
 enum Go : int { GoWait, GoFork, GoRun }; // GoRun: be the run itself
 
@@ -80,14 +95,14 @@ struct Outcome {
   int64_t vals[kMaxObs];
 };
 
-// --model c++: values written to one atomic location, offered to loads as
-// values of writes that have not executed yet.
-constexpr uint32_t kMaxFutureSets = 1024, kMaxFutureVals = 16;
-struct FutureSet {
+// --model c++: values written to one atomic location. Loads are offered them
+// as values of writes that have not executed yet.
+constexpr uint32_t kMaxOfferSets = 1024, kMaxOfferVals = 16;
+struct OfferSet {
   uint64_t addr;  // 0: empty slot
   uint32_t size, n;
-  uint64_t vals[kMaxFutureVals];
-  uint32_t tids[kMaxFutureVals]; // mask of threads that wrote each value
+  uint64_t vals[kMaxOfferVals];
+  uint32_t tids[kMaxOfferVals]; // mask of threads that wrote each value
 };
 // A location with loads that take promised values, and the threads that could still write it at one of them.
 struct Asked { uint64_t addr; uint32_t size, tids; };
@@ -97,15 +112,12 @@ struct Asked { uint64_t addr; uint32_t size, tids; };
 constexpr uint32_t kMaxWide = 4096, kMaxPromised = 16;
 struct WideVal { uint64_t key; uint8_t bytes[kMaxPromised]; }; // key 0: empty
 
-// --model c++: a promised value is certified if the thread that writes it can
-// write it running alone, from where it was at the promise's first read. The
-// parent checks this by replaying the choices before that read (n0). The
-// reading thread rtid then stops at its event index nev. Only the threads in
-// mask and those they spawn run on. If rtid is one of them, it is about to
-// make its next step, and does not stop (see recertify). The writer has
-// lineage lin; if it does not exist yet, it runs alone once it is spawned.
+// --model c++: a certification the explorer is to run (see certified). The run
+// replays n0 choices. Thread rtid then stops at its event nev, unless it is in
+// mask. Only the threads in mask and those they spawn run on. It succeeds if
+// the thread with lineage lin writes val at addr.
 struct CertReq {
-  uint64_t key;
+  uint64_t key;  // in Shared::certs
   uint64_t like; // equal for certifications that will likely go the same way (see Witness)
   uint32_t n0, nev;
   int32_t rtid;
@@ -162,9 +174,9 @@ struct TestOut {
   uint32_t noutcomes;
   bool outcomesFull;                    // more than kMaxOutcomes distinct outcomes
   Outcome outcomes[kMaxOutcomes];
-  FutureSet futures[kMaxFutureSets];    // offered to loads in this round of the search
-  FutureSet newFutures[kMaxFutureSets]; // found in this round, offered in the next
-  Asked asked[kMaxFutureSets];          // hash set by addr and size
+  OfferSet offers[kMaxOfferSets];    // offered to loads in this round of the search
+  OfferSet newOffers[kMaxOfferSets]; // found in this round, offered in the next
+  Asked asked[kMaxOfferSets];          // hash set by addr and size
   bool askedFull;
   WideVal wide[kMaxWide];               // hash set by key
   uint32_t spawners[kMaxThreads];       // per thread id, mask of threads that spawned it

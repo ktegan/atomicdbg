@@ -13,7 +13,16 @@ answers a different question:
 | `cases.py` | do verdicts on programs with loops agree? | GenMC (RC11, loops unbounded) |
 | `hw_run.py` | does this machine show any outcome atomicdbg forbids? | litmus7, compiled by gcc -O2 and run natively |
 | `nt_stress.cpp` | does a seqlock that streams its payload with non-temporal stores tear here, and does SFENCE stop it? | the program, compiled by clang -O2 and run natively |
-| `conditions.py` | per test, do atomicdbg and herd7 agree on the `exists` clause? | the reports of the runs above |
+| `conditions.py` | which outcomes satisfy each test's `exists` clause, for atomicdbg and herd7? | the reports of the runs above |
+| `fuzz.py` | does the promise analysis change the result on generated programs, and does it catch planted bugs? | atomicdbg without the analysis |
+| `hard.py` | does the promise analysis ever clear a read that a later write depends on? | generated programs with a known dependency |
+| `test_axioms.py` | does `axioms.py` reject executions that break each axiom? | hand-written executions |
+
+Four files are not checks. `explain.py` implements `adbg explain`, on top of
+`axioms.py`. `gen_corpus.py` generates the tests. `results.py` prints the
+tables of `RESULTS.md`. `litmus.py`, `asm.py` and `checker.py` are shared code.
+`tests/run.py` runs `test_axioms.py`, `cases.py`, and `bounds.py` on `models/`.
+It also runs `check.py` on a few tests. The other checks are run by hand.
 
 ## Setup
 

@@ -20,13 +20,13 @@ std::vector<Test> &tests();
 // explore.cpp: the search
 std::string readFd(int fd);
 double now();
-bool mergeFutures();
+bool mergeOffers();
 constexpr int kMaxRounds = 8;
 extern uint64_t certRuns, certifications;
 // --stats: discarded runs by reason, and certification runs.
 struct Discarded { char why[sizeof S->msg]; uint64_t n; };
 extern Discarded discarded[32];
-void noteDiscarded(const char *why);
+void noteDiscarded(const char *why, uint64_t n = 1);
 extern char *runBase; // the runs' stack, below main's frame
 constexpr size_t kRunDepth = 1 << 20;
 void dropSnaps(uint32_t depth);

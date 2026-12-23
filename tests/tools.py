@@ -1,4 +1,4 @@
-"""Checks of adbg's command-line tools (weaken, --hb, build options) on the fixtures in tests/tools/.
+"""Checks of adbg's commands and options, and of the validation scripts, on the fixtures in tests/tools/.
 
 Each case returns (ok, detail). Run through tests/run.py.
 """
@@ -348,6 +348,13 @@ def kernel_threads_same_search():
     return True, out
 
 
+def hang_names_the_running_thread():
+    for env in ({}, {"ADBG_KERNEL_THREADS": "1"}):
+        out = adbg("check", FIX / "hang.cpp", "--timeout", 1, env=env)[1]
+        if "(hang," not in out or "at hang.cpp:8" not in out: return False, out
+    return True, out
+
+
 def analysis_library_and_integer_pointers():
     # error categories' virtual calls, and integers converted to pointers before
     # the stores that give them pointees, are followed (pruned at -O0 and -O2)
@@ -473,6 +480,6 @@ CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_s
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, analysis_library_effects, cutoff_warning,
-         stats_counts, rounds_only_if_useful, kernel_threads_same_search, heap_identity, stuck_child_killed,
+         stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, stuck_child_killed,
          jobs_same_result, checkpoint_resume, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, explain_names_limits]

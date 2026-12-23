@@ -149,10 +149,10 @@ def main():
 
     for g, t in tests.items():
         r, name = found["c++"][g], t["name"]
-        up = cats.get((g, "cpp20"), {})
-        if up.get("undef") or r["status"] == "data_race":
+        axioms = cats.get((g, "cpp20"), {})
+        if axioms.get("undef") or r["status"] == "data_race":
             n["racy"] += 1
-            if herd7 and (r["status"] != "data_race" or not up.get("undef")): bad.append(f"{name}: only one of herd7 and atomicdbg finds a data race")
+            if herd7 and (r["status"] != "data_race" or not axioms.get("undef")): bad.append(f"{name}: only one of herd7 and atomicdbg finds a data race")
             continue
         if r["status"] != "ok" or r["how"] != "exhaustive":
             bad.append(f"{name}: atomicdbg gives no complete answer: {r['status']} {r.get('how') or r.get('detail', '')}")
@@ -161,11 +161,11 @@ def main():
         states, i = r["states"], imm.get(g)
         # herd7 leaves out executions whose values depend on each other
         unevaluated = t["expect"].get("cpp20") == "-"
-        if "error" in up: n["herd7 error"] += 1
-        elif up and not unevaluated:
-            if extra := states - up["states"]:
+        if "error" in axioms: n["herd7 error"] += 1
+        elif axioms and not unevaluated:
+            if extra := states - axioms["states"]:
                 bad.append(f"{name}: not allowed by the C++20 axioms: " + "; ".join(map(litmus.fmt, extra)))
-            n["states only the C++20 axioms allow"] += len(up["states"] - states)
+            n["states only the C++20 axioms allow"] += len(axioms["states"] - states)
         if i:
             if i["outside"] is None: bad.append(f"{name}: no answer from GenMC")
             elif i["outside"]: bad.append(f"{name}: IMM allows a state atomicdbg does not")
@@ -176,8 +176,8 @@ def main():
                 n["states beyond RC11 that IMM allows" if ok else "states beyond RC11 that IMM forbids"] += 1
         got = {"c++": litmus.holds(t["cond"], states)}
         if t["expect"]:
-            low = found["rc11"][g]
-            got["rc11"] = litmus.holds(t["cond"], low["states"]) if low["status"] == "ok" else None
+            rc11 = found["rc11"][g]
+            got["rc11"] = litmus.holds(t["cond"], rc11["states"]) if rc11["status"] == "ok" else None
             for c in CATS:
                 if (g, c) not in cats: continue
                 h = cats[g, c]
@@ -192,7 +192,7 @@ def main():
                     if have != want: bad.append(f"{name}: {m} gives {have}, expected {want}")
         report[name] = dict(verdicts=got, states=sorted(map(litmus.fmt, states)),
                             beyond_rc11={litmus.fmt(s): ok for s, ok in i["beyond"].items()} if i else None,
-                            axioms_only=sorted(map(litmus.fmt, up["states"] - states)) if "states" in up else None)
+                            axioms_only=sorted(map(litmus.fmt, axioms["states"] - states)) if "states" in axioms else None)
     if a.report: pathlib.Path(a.report).write_text(json.dumps(report, indent=1))
     print(f"{len(tests)} tests, {skipped} not translated")
     for k, v in sorted(n.items()): print(f"  {k}: {v}")

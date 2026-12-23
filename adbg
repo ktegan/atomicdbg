@@ -382,7 +382,7 @@ def weaken(args, work):
         print(f"  {where:<22} {s['kind']:<6} {orig:<8} {mark} {current[i]:<8}  {s['text'].strip()[:60]}")
     changed = [(s, current[i]) for i, s in enumerate(sites) if current[i] != s["order"]]
     print(f"\n{len(changed)} of {len(sites) - unexercised} executed orders can be weakened "
-          "(tests still pass under the same bounds).")
+          f"under --model {args.model} (the tests still pass within the same bounds).")
     # A weaker order that changes nothing here is a remark, not a change. So the result has the code of the weakest orders.
     remarks = []
     if changed:
@@ -455,15 +455,13 @@ def add_run(p):
     p.add_argument("--stale-repeat", type=int, default=2, help="stale reads of one location in a row per thread")
     p.add_argument("--spurious", type=int, default=1, help="spurious compare_exchange_weak failures, or condition variable or futex wakeups, in a row")
     p.add_argument("--promise-events", type=int, default=0,
-                   help="--model c++: drop executions where a value read from a later write stays unwritten for "
-                        "N events (0: no limit); lets looping programs finish, reported as a limit")
+                   help="--model c++: drop an execution if a promised value is still unwritten after N events (0: no limit)")
     p.add_argument("--no-promise-analysis", action="store_true",
-                   help="--model c++: offer later writes' values at every read, also where the static analysis "
-                        "found that no later write can depend on the read (the slower search it is checked against)")
+                   help="--model c++: let every read take later writes' values (slower; used to check the analysis)")
     p.add_argument("--fail-if-not-safe", action="store_true",
                    help="--model c++: fail at a read the static analysis does not cover, rather than using the "
                         "slower search there")
-    p.add_argument("--granule", type=int, default=8, help="tearing unit for racy scopes (1,2,4,8)")
+    p.add_argument("--granule", type=int, default=8, help="bytes copied as one unit in racy scopes (1, 2, 4 or 8)")
     p.add_argument("--timeout", type=int, default=10)
     p.add_argument("--opt", default="-O0", help="optimization level for the test build (-O0 keeps source order)")
     p.add_argument("--cxxflags", nargs=argparse.REMAINDER, default=[], help="extra compiler flags (must be last)")

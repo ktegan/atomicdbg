@@ -6,10 +6,10 @@
 
 namespace adbg {
 
-Visited *V;        // shared with the parent
-uint32_t vGen;     // current round of the search
-Found *F;          // shared with the parent
-uint32_t sGen;     // current search
+Visited *visited;    // shared with the parent
+uint32_t roundGen;   // current round of the search
+Found *found;        // shared with the parent
+uint32_t searchGen;  // current search
 std::vector<std::pair<int, uint32_t>> evId; // event -> (thread, index in thread)
 static uint32_t folded;   // events already folded into thread hashes
 
@@ -108,22 +108,22 @@ bool foundBefore() {
   // sizes leave one behind in some interleavings only (dropUnwritten).
   for (Loc *L : AllLocs)
     if (L->mo.size() > 1) h += moHash(*L, L->key, false, graphId);
-  // --jobs: other workers' executions use F at the same time. A slot is
-  // claimed by setting gen to sGen | kBusy, then filled.
+  // --jobs: other workers' executions use the table at the same time. A slot is
+  // claimed by setting gen to searchGen | kBusy, then filled.
   constexpr uint32_t kBusy = 1u << 31;
   for (size_t i = h % kFound, probe = 0, spins = 0; probe < 64;) {
-    Found &f = F[i];
+    Found &f = found[i];
     uint32_t g = __atomic_load_n(&f.gen, __ATOMIC_ACQUIRE);
-    if (g == (sGen | kBusy) && ++spins < (1u << 24)) continue;
-    if (g != sGen && g != (sGen | kBusy)) {
-      if (__atomic_compare_exchange_n(&f.gen, &g, sGen | kBusy, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (g == (searchGen | kBusy) && ++spins < (1u << 24)) continue;
+    if (g != searchGen && g != (searchGen | kBusy)) {
+      if (__atomic_compare_exchange_n(&f.gen, &g, searchGen | kBusy, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         f.key = h;
-        __atomic_store_n(&f.gen, sGen, __ATOMIC_RELEASE);
+        __atomic_store_n(&f.gen, searchGen, __ATOMIC_RELEASE);
         return false;
       }
       continue;
     }
-    if (g == sGen && f.key == h) return true;
+    if (g == searchGen && f.key == h) return true;
     ++probe, spins = 0, i = (i + 1) % kFound;
   }
   return false;
@@ -135,8 +135,8 @@ bool seenState() {
   uint64_t h = stateHash();
   int pre = O.bound < 0 ? 0 : preemptions;
   for (size_t i = h % kVisited, probe = 0; probe < 64; ++probe, i = (i + 1) % kVisited) {
-    Visited &v = V[i];
-    if (v.gen != vGen) { v = {h, vGen, pre}; return false; }
+    Visited &v = visited[i];
+    if (v.gen != roundGen) { v = {h, roundGen, pre}; return false; }
     if (v.key != h) continue;
     if (v.preempt <= pre) return true;
     v.preempt = pre;

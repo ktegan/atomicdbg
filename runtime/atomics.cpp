@@ -58,9 +58,9 @@ static ReadChoice chooseRead(Loc &L, const std::vector<int> &H, const ReadUse &u
   auto J = joinable(L, H, [&](int k) { return use.writes(Promises[k].val); });
   // A taken write can only be read without writing: a promise may still give its value.
   std::erase_if(c, [&](int w) { return use.writes(W[w].val) && W[w].rmwTaken; });
-  for (uint64_t v : futureVals(L, H, c, J)) add(-1, v, -1, false);
+  for (uint64_t v : offeredVals(L, H, c, J)) add(-1, v, -1, false);
   for (int j : J) add(-1, Promises[j].val, j, false);
-  if (r.empty()) finish(StRedundant, nullptr, "no write fits the promises");
+  if (r.empty()) finish(StDiscarded, nullptr, "no write fits the promises");
   return r[choose(r.size(), ChRead)];
 }
 

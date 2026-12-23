@@ -7,9 +7,9 @@ asks each question separately for ten seqlock variants, using several
 independent tools.
 
 The code is in `examples/seqlock_cases.c`. It uses C11 atomics and pthreads,
-so GenMC can check the same file. Each variant is also in
-`validate/seqlock/*.litmus`, cut down to one writer update and one reader
-attempt. herd7 and litmus7 check those versions. The question is always the
+so GenMC can check the same file. All but `plain_data` are
+also in `validate/seqlock/*.litmus`, cut down to one writer update and one
+reader attempt. herd7 and litmus7 check those versions. The question is always the
 same. A reader's sequence-number check passes. Can it still return a torn
 pair, half old and half new?
 
@@ -54,7 +54,7 @@ How these were reached:
     GenMC's are unbounded.
   - C file with load buffering: `--model c++` also gives the same verdicts,
     and finds no execution that rc11 does not have. The search is exhaustive
-    up to `--stale-repeat 2`, and takes about 15 minutes for all ten. It can
+    up to `--stale-repeat 2`, and takes under a minute for all ten. It can
     finish because the promise analysis clears the reader's loads.
   - Litmus versions: atomicdbg `--model rc11` and `--model c++` produce the
     same outcome sets as herd7 with `rc11-cpp20.cat` and
@@ -135,11 +135,11 @@ this reader and still conform to the standard.
 - "Streaming the payload with `_mm_stream_si64` is fine on x86": not
   without `_mm_sfence` before the closing counter store. The release fence
   emits no instruction on x86, and does not order non-temporal stores.
-  Without the `SFENCE`, this machine returned 10M torn or stale values in
-  122M reads. With it, there were none in 114M
-  (`tests/litmus/nontemporal.cpp`).
+  Without the `SFENCE`, 20.9M of the 26.4M reads that this machine accepted
+  were torn, and 72K were stale. With it, none of 18.3M were
+  (`validate/nt_stress.cpp`).
 - "It passed millions of runs on my x86 box": this machine never showed a
-  torn read for any variant, including four that C++ does not allow.
+  torn read for any variant, including five that C++ does not allow.
   Testing on x86 says nothing about the standard or about other
   architectures.
 

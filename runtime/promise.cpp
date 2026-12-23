@@ -1,7 +1,7 @@
 // --model c++ drops RC11's requirement that sb and rf be acyclic. A load, RMW
 // or CAS may read a value from a promise: a write that has not executed yet.
 // An execution with promises counts if
-//  * a later write keeps each promise (fulfill);
+//  * a later write keeps each promise (keepPromises);
 //  * the writing thread could have promised the value. Running alone from the
 //    first read, it must write it (certified). This rules out out-of-thin-air
 //    values;
@@ -16,7 +16,7 @@
 //    the read, the search reaches the same execution by running that write
 //    first (mayDepend).
 //  * The values offered for a location are those written to it in earlier
-//    executions (S->futures), by threads that had read something. The search
+//    executions (S->offers), by threads that had read something. The search
 //    repeats while it finds new ones that some load could take (S->asked).
 //  * Each promised write has bounds on its place in modification order
 //    (Promise::low, high, adj, before). They stop accesses after a promised
@@ -32,8 +32,8 @@ static std::vector<KeptRead> Kept;    // reads of kept promises and the writes t
 std::vector<Deferred> deferred;
 bool parked;      // a thread stopped at a deferred failure
 bool allKept;     // the last open promise was kept in the current operation
-int soloMask;     // certifying: the threads that may run (0: not started)
-int soloWrites;   // ... and W.size() when they started
+int soloMask;     // while threads run alone to certify a promise: mask of those that may run, else 0
+int soloWrites;   // W.size() when they started to
 
 // Thread u, or a thread it spawns, may still write without happening after
 // thread tid's step at clock clk. A thread not spawned yet counts through the
@@ -84,7 +84,7 @@ void noteRead(const char *src, int bits) {
 void analysedRead(int bits, const char *src) {
   if (analysedModules != 1) bits = NotAnalysed;
   readNoPromises = O.cxx && O.promiseAnalysis && bits & NoPromises;
-  if (O.promiseAnalysis && bits & NoPromises && self->prunedEv < 0) self->prunedEv = S->nevents;
+  if (O.promiseAnalysis && bits & NoPromises && self->clearedEv < 0) self->clearedEv = S->nevents;
   if (!O.cxx || S->certifying) return;
   noteRead(src, bits);
   if (bits & NotAnalysed && O.failIfNotSafe && O.promiseAnalysis)
@@ -95,7 +95,7 @@ void analysedRead(int bits, const char *src) {
 // Run-time check of the analysis: a read of thread u's write wev by another
 // thread, or a thread u starts, must not follow u's cleared read.
 void checkAnalysis(int u, int wev, const char *src, const char *what) {
-  int pe = T[u]->prunedEv;
+  int pe = T[u]->clearedEv;
   if (pe >= 0 && wev >= pe)
     finish(StError, src, "the promise analysis is wrong: it found that nothing thread %d does after the read or join at %s reaches another thread, but %s",
            u, pe < (int)S->nevents && S->events[pe].src ? S->events[pe].src : "?", what);
@@ -116,7 +116,7 @@ void checkKeepable() {
   for (const Promise &p : Promises) {
     if (O.promiseEvents && !S->certifying && S->nevents - p.rd[0].ev > (uint32_t)O.promiseEvents) {
       S->capped |= CapPromise;
-      finish(StRedundant, nullptr, "a promise stayed open for --promise-events events");
+      finish(StDiscarded, nullptr, "a promise stayed open for --promise-events events");
     }
     bool live = p.spread, can = false;
     for (int u = 0; u < nthreads && !live; ++u) live = (T[u]->st != Finished || !T[u]->joined) && mayDepend(u, p);
@@ -124,13 +124,13 @@ void checkKeepable() {
     for (int u = 0; u < nthreads && live && !can; ++u)
       can = mayWrite(u, p.rd[0].tid, p.rd[0].clk) && (!(p.cannot >> u & 1) || maySpawn(u)) &&
             !(p.high >= 0 && lowBound(*p.L, *T[u]) >= pos(*p.L, p.high));
-    if (!can) finish(StRedundant, nullptr, "a promised value can no longer be written");
+    if (!can) finish(StDiscarded, nullptr, "a promised value can no longer be written");
   }
 }
 
-static FutureSet *findSet(FutureSet *tab, uint64_t a, uint32_t n, bool create) {
-  for (size_t i = mix(a, n) % kMaxFutureSets, k = 0; k < kMaxFutureSets; ++k, i = (i + 1) % kMaxFutureSets) {
-    FutureSet &f = tab[i];
+static OfferSet *findSet(OfferSet *tab, uint64_t a, uint32_t n, bool create) {
+  for (size_t i = mix(a, n) % kMaxOfferSets, k = 0; k < kMaxOfferSets; ++k, i = (i + 1) % kMaxOfferSets) {
+    OfferSet &f = tab[i];
     if (f.addr == a && f.size == n) return &f;
     if (!f.addr) {
       if (!create) return nullptr;
@@ -142,20 +142,20 @@ static FutureSet *findSet(FutureSet *tab, uint64_t a, uint32_t n, bool create) {
 }
 
 // Mask of threads that wrote v, or 0.
-static uint32_t writers(FutureSet *tab, uint64_t a, uint32_t n, uint64_t v) {
-  FutureSet *f = findSet(tab, a, n, false);
+static uint32_t writers(OfferSet *tab, uint64_t a, uint32_t n, uint64_t v) {
+  OfferSet *f = findSet(tab, a, n, false);
   for (uint32_t i = 0; f && i < f->n; ++i)
     if (f->vals[i] == v) return f->tids[i];
   return 0;
 }
 
 // Adds v, written by the threads in mask; false if nothing was new or v does not fit.
-bool addValue(FutureSet *tab, uint64_t a, uint32_t n, uint64_t v, uint32_t mask) {
-  FutureSet *f = findSet(tab, a, n, true);
-  if (!f) { S->capped |= CapFuture; return false; }
+bool addValue(OfferSet *tab, uint64_t a, uint32_t n, uint64_t v, uint32_t mask) {
+  OfferSet *f = findSet(tab, a, n, true);
+  if (!f) { S->capped |= CapOffers; return false; }
   uint32_t i = std::find(f->vals, f->vals + f->n, v) - f->vals;
   if (i == f->n) {
-    if (f->n == kMaxFutureVals) { S->capped |= CapFuture; return false; }
+    if (f->n == kMaxOfferVals) { S->capped |= CapOffers; return false; }
     f->vals[f->n] = v;
     f->tids[f->n++] = 0;
   }
@@ -180,7 +180,7 @@ void markReach(const char *name, const char *src, bool hit) {
 void noteValue(Loc &L, uint64_t v, int tid) {
   if (!O.cxx || soloMask || L.racy || L.size > (int)kMaxPromised) return;
   if (!Promises.empty()) heldVals.push_back({&L, v, tid});
-  else if (!(writers(S->futures, L.addr, L.size, v) >> tid & 1)) addValue(S->newFutures, L.addr, L.size, v, 1u << tid);
+  else if (!(writers(S->offers, L.addr, L.size, v) >> tid & 1)) addValue(S->newOffers, L.addr, L.size, v, 1u << tid);
 }
 
 // Open promises on L whose first read happens before the current thread's next step.
@@ -221,11 +221,9 @@ bool promiseBudget(const Loc &L) {
 
 static bool unpromisedLoad; // this execution loaded a location that takes no promises
 
-// Values a new promise may give: offered ones that no candidate or joinable
-// promise J has, written by a thread that may still write. An access after
-// the open promises H starts one only if fewer than --stale-repeat.
-static Asked *findAsked(uint64_t a, uint32_t n) { // its slot, or a free one
-  for (size_t i = mix(a, n) % kMaxFutureSets, k = 0; k < kMaxFutureSets; ++k, i = (i + 1) % kMaxFutureSets)
+// The slot of a location in S->asked, or a free one.
+static Asked *findAsked(uint64_t a, uint32_t n) {
+  for (size_t i = mix(a, n) % kMaxOfferSets, k = 0; k < kMaxOfferSets; ++k, i = (i + 1) % kMaxOfferSets)
     if (Asked &x = S->asked[i]; !x.addr || (x.addr == a && x.size == n)) return &x;
   return nullptr;
 }
@@ -238,8 +236,11 @@ bool isAsked(uint64_t a, uint32_t n, uint32_t tids) {
   return S->askedFull || !x || x->tids & tids;
 }
 
-std::vector<uint64_t> futureVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
-                                 const std::vector<int> &J) {
+// The values a new promise may give at an access of L: offered ones that no
+// candidate c and no joinable promise in J has, written by a thread that may
+// still write. None if --stale-repeat promises in H are already open.
+std::vector<uint64_t> offeredVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
+                                  const std::vector<int> &J) {
   std::vector<uint64_t> r;
   if (O.cxx && (L.racy || L.size > (int)kMaxPromised)) unpromisedLoad = true;
   if (!O.cxx || readNoPromises || soloMask || L.racy || L.size > (int)kMaxPromised) return r;
@@ -247,10 +248,10 @@ std::vector<uint64_t> futureVals(const Loc &L, const std::vector<int> &H, const 
   for (int u = 0; u < kMaxThreads; ++u) may |= (uint32_t)(u >= nthreads || mayWrite(u, self->id, self->vc.c[self->id])) << u;
   noteAsked(L.addr, L.size, may);
   if (!promiseBudget(L) || (int)H.size() >= O.staleRepeat) {
-    if (findSet(S->futures, L.addr, L.size, false)) S->capped |= CapStale;
+    if (findSet(S->offers, L.addr, L.size, false)) S->capped |= CapStale;
     return r;
   }
-  FutureSet *f = findSet(S->futures, L.addr, L.size, false);
+  OfferSet *f = findSet(S->offers, L.addr, L.size, false);
   for (uint32_t i = 0; f && i < f->n; ++i)
     for (int u = 0; u < kMaxThreads; ++u)
       if (f->tids[i] >> u & 1 && mayWrite(u, self->id, self->vc.c[self->id])) {
@@ -310,7 +311,7 @@ static void addCert(Promise &p, int k, const CertEntry &c, int ev) {
 static uint32_t wroteIt(const Promise &p) {
   uint32_t by = 0;
   for (uint32_t s : S->spawners) by |= s;
-  return by & (by - 1) ? ~0u : writers(S->futures, p.L->addr, p.L->size, p.val);
+  return by & (by - 1) ? ~0u : writers(S->offers, p.L->addr, p.L->size, p.val);
 }
 
 // No out-of-thin-air values, as in the promising semantics. The thread that
@@ -340,7 +341,7 @@ static const CertEntry &certified(const Promise &p, uint64_t hash, uint32_t nch,
   finish(StCert, nullptr, "a promise needs certification");
 }
 
-// ... for thread k at p's first read.
+// The certification of p for thread k, from p's first read.
 static const CertEntry &certified(const Promise &p, int k) {
   static const CertEntry fails{0, 1, 0, {}};
   const Reader &r = p.rd[0];
@@ -370,7 +371,7 @@ static void certifyNew(Promise &p) {
   for (int u = nthreads; u < kMaxThreads; ++u) later |= wroteIt(p) >> u & 1 && mayWrite(u, r.tid, r.clk);
   if (later)
     for (int u = 0; u < nthreads; ++u) p.base += mix(T[u]->lin, u == r.tid ? r.nev : T[u]->nev);
-  if (!any && !later) finish(StRedundant, nullptr, "a promised value cannot be certified");
+  if (!any && !later) finish(StDiscarded, nullptr, "a promised value cannot be certified");
 }
 
 static bool mayKeep(const Promise &p, int k) {
@@ -456,12 +457,12 @@ static void orderKept(Loc &L, const Promise &p, int id) {
     for (auto [b, strict] : p.before) {
       if (b != q.id) continue;
       if (q.adj) { // q's write stays right before its RMW
-        if (pos(L, id) < pos(L, q.high)) finish(StRedundant, nullptr, "promises on one location cannot be ordered");
+        if (pos(L, id) < pos(L, q.high)) finish(StDiscarded, nullptr, "promises on one location cannot be ordered");
       } else if (q.high < 0 || pos(L, id) < pos(L, q.high)) q.high = id, q.highEq = !strict;
       else if (q.high == id) q.highEq &= !strict;
     }
     if (q.high >= 0 && (pos(L, q.low) > pos(L, q.high) || (q.low == q.high && !(q.lowEq && q.highEq))))
-      finish(StRedundant, nullptr, "promises on one location cannot be ordered");
+      finish(StDiscarded, nullptr, "promises on one location cannot be ordered");
   }
 }
 
@@ -482,8 +483,8 @@ static bool ownRelease(const WriteRec &w, const Promise &p) {
 // promises are kept (see incoherent).
 static bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
   // A release after `at` would happen before what the thread ran since. The
-  // runtime does not see all of that (a frame's end, say). The search reaches
-  // the execution by running the release first instead. A release is never
+  // runtime does not see all of that, for example the end of a stack frame.
+  // The search reaches the execution by running the release first instead. A release is never
   // promised, as in the promising semantics, so the cycle then needs a promise
   // at another read. Loads of racy locations, or of atomics over 16 bytes,
   // take no promises. With such loads the search is not complete.
@@ -573,7 +574,7 @@ void recertify() {
 
 // Write id provides the value of the open promises on L it fits; keeping
 // each is a choice, as a later write may provide it instead.
-void fulfill(Loc &L, int id) {
+void keepPromises(Loc &L, int id) {
   const WriteRec &w = W[id];
   int q = pos(L, id);
   // Used if w releases. acq: the readers of p that acquire it now, as (thread,
@@ -633,7 +634,7 @@ void fulfill(Loc &L, int id) {
       }
     }
     for (const Reader &r : p.rd) {
-      T[r.tid]->inEv = S->nevents; // the value arrives now
+      T[r.tid]->lastInput = S->nevents; // the value arrives now
       S->events[r.ev].rf = w.ev;
       Ops[r.op].rw = id;
       Kept.push_back({r.tid, r.ev, id});
