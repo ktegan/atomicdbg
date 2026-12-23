@@ -10,7 +10,7 @@ ADDR = {0: 100, 1: 108, 2: 116}
 
 def graph(threads, rf=None, mo=None):
     """threads: lists of (kind, order, loc, value[, old]). rf: {(t, i): (t, i) or None}
-    for reads (None: initial value). mo: {loc: [(t, i), ...]} (default: execution order).
+    for reads (None: initial value; an int is stored as it is). mo: {loc: [(t, i), ...]} (default: execution order).
     Events run thread by thread; spawns and joins are added around them."""
     ev, idx = [], {}
 
@@ -28,7 +28,7 @@ def graph(threads, rf=None, mo=None):
     for e in ev:
         if e["kind"] in ("load", "rmw", "cas_fail"):
             src = (rf or {}).get(next(k for k, v in idx.items() if v == e["id"]))
-            e["rf"] = -1 if src is None else idx[src]
+            e["rf"] = -1 if src is None else src if isinstance(src, int) else idx[src]
     writes = {}
     for e in ev:
         if e["kind"] in ("store", "rmw"): writes.setdefault(e["loc"], []).append(e["id"])
@@ -71,7 +71,7 @@ def test():
                                 rf={(2, 0): (1, 0), (2, 1): None}), ["coherence"]))
     # Atomicity: two increments both read the initial value.
     inc = [[("rmw", "relaxed", 0, 1, 0)], [("rmw", "relaxed", 0, 1, 0)]]
-    cases.append(("RMW lost update", graph(inc, rf={(1, 0): None, (2, 0): None}), ["atomicity"]))
+    cases.append(("RMW lost update", graph(inc, rf={(1, 0): None, (2, 0): None}), ["atomicity", "coherence"]))
     inc_ok = [[("rmw", "relaxed", 0, 1, 0)], [("rmw", "relaxed", 0, 2, 1)]]
     cases.append(("RMW chain", graph(inc_ok, rf={(1, 0): None, (2, 0): (1, 0)}), []))
     # Release sequence through an RMW of another thread.
@@ -123,7 +123,22 @@ def test():
     g = graph(rs, rf={(1, 0): None, (2, 0): (1, 1), (2, 2): None})
     next(e for e in g["events"] if e["kind"] == "rmw")["pair"] = True
     cases.append(("RMW pair then store mca", g, [], "mca"))
-    bad = 0
+    # Reads that take their value from something other than a write to their location.
+    cases.append(("reads from another location", graph([[W("relaxed", 0, 1)], [R("relaxed", 1, 1)]], rf={(2, 0): (1, 0)}), ["rf"]))
+    cases.append(("reads from a load", graph([[R("relaxed", 0, 0)], [R("relaxed", 0, 0)]], rf={(2, 0): (1, 0)}), ["rf"]))
+    cases.append(("promise never kept", graph([[R("relaxed", 0, 0)]], rf={(1, 0): -2}), ["rf"]))
+    # An RMW reads a write that comes after its own in modification order.
+    late = [[("rmw", "relaxed", 0, 2, 1)], [W("relaxed", 0, 1)]]
+    cases.append(("RMW reads a later write", graph(late, rf={(1, 0): (2, 0)}, mo={0: [(1, 0), (2, 0)]}), ["coherence"]))
+    # Each thread's release happens before the acquire that precedes the other's.
+    lb_ra = [[R("acquire", 0, 1), W("release", 1, 1)], [R("acquire", 1, 1), W("release", 0, 1)]]
+    cases.append(("LB release/acquire", graph(lb_ra, rf={(1, 0): (2, 1), (2, 0): (1, 1)}), ["hb"]))
+    g = graph([[W("relaxed", 0, 1)], [W("relaxed", 0, 2)]])
+    for e in g["events"]: e["mo_next"] = -1
+    cases.append(("modification order in two parts", g, ["mo"]))
+    missing = set(axioms.CITE) - {a for c in cases for a in c[2]}
+    if missing: print(f"no test breaks: {sorted(missing)}")
+    bad = len(missing)
     for c in cases:
         name, g, want = c[:3]
         model = c[3] if len(c) > 3 else "c++"
@@ -132,7 +147,7 @@ def test():
             bad += 1
             print(f"FAIL {name} ({model}): expected {want}, got {got}")
             for p in axioms.Graph(g).check(model): print("   ", p["message"])
-    print(f"{len(cases) - bad}/{len(cases)} axiom tests pass")
+    print(f"{len(cases)} axiom tests, {bad} problems")
     return bad == 0
 
 
