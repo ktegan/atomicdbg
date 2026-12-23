@@ -62,7 +62,7 @@ ADBG_TEST(thread_not_ours) {
   auto create = (decltype(&pthread_create))dlsym(RTLD_NEXT, "pthread_create");
   pthread_t t;
   create(&t, nullptr, [](void *) -> void * { x.store(1); return nullptr; }, nullptr);
-  while (!x.load()) {}
+  ((decltype(&pthread_join))dlsym(RTLD_NEXT, "pthread_join"))(t, nullptr);
 }
 
 // expect barrier_unsupported: error
