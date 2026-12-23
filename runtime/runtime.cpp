@@ -86,7 +86,6 @@ struct WriteRec {
   int relEv = -1;     // event providing the release (for sw edges)
   bool rmwTaken = false;
   int ev = -1;
-  bool init = false;
 };
 
 struct ReadRec {
@@ -96,7 +95,6 @@ struct ReadRec {
 };
 
 struct Loc {
-  int id;                     // index in LocById
   int uid;                    // index in AllLocs, for events
   uintptr_t addr;
   uint64_t key;               // identity in execution graphs (heapKey)
@@ -128,8 +126,7 @@ struct Thread {
   VC vc;
   VC pendAcq;          // clocks from relaxed reads, joined by an acquire fence
   int pendRelEv = -1;
-  VC fenceRel;         // clock at the last release fence
-  bool hasFenceRel = false;
+  VC fenceRel;         // clock at the last release fence, zero before one
   int fenceRelEv = -1;
   // The thread's last read of a location, to detect spin loops. stk, nw and ns
   // are the thread's stack hash, write signature and stale read count at that
@@ -246,7 +243,6 @@ uint64_t choiceHash;
 int soloMask;     // certifying: the threads that may run (0: not started)
 int soloWrites;   // ... and W.size() when they started
 std::map<uintptr_t, Loc *> Locs; // live locations by address
-std::vector<Loc *> LocById;      // live locations
 std::vector<Loc *> AllLocs;      // including freed ones
 Thread *T[kMaxThreads];
 int nthreads;
@@ -746,7 +742,7 @@ uint64_t stateHash() {
     h += mix(ph);
   }
   for (const Deferred &d : deferred) h = mix(h, d.st | (uint64_t)d.failEvent << 8);
-  for (Loc *L : LocById) h += moHash(*L, L->addr);
+  for (auto &[a, L] : Locs) h += moHash(*L, a);
   return h;
 }
 
@@ -1327,14 +1323,11 @@ Loc &newLoc(uintptr_t a, int n, bool racy) {
   Loc &L = *(Locs[a] = new Loc);
   L.uid = AllLocs.size();
   AllLocs.push_back(&L);
-  L.id = LocById.size();
   L.addr = a;
   L.key = heapKey(a);
   L.size = n;
   L.racy = racy;
-  LocById.push_back(&L);
   WriteRec w;
-  w.init = true;
   w.val = toVal((void *)a, n);
   W.push_back(w);
   L.mo.push_back(W.size() - 1);
@@ -1382,7 +1375,7 @@ int pos(const Loc &L, int w) {
   return 0;
 }
 
-bool hbW(const WriteRec &w, const Thread &t) { return w.init || t.vc.c[w.tid] >= w.clk; }
+bool hbW(const WriteRec &w, const Thread &t) { return w.tid < 0 || t.vc.c[w.tid] >= w.clk; }
 
 // Oldest mo position thread t may still read (or must write after).
 int lowBound(const Loc &L, const Thread &t) {
@@ -2032,7 +2025,7 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = f
   w.dep = t.dep;
   w.dep.c[t.id] = ev + 1;
   if (isRel(order)) { w.msg = t.vc; w.relEv = ev; }
-  else if (t.hasFenceRel) { w.msg = t.fenceRel; w.relEv = t.fenceRelEv; }
+  else { w.msg = t.fenceRel; w.relEv = t.fenceRelEv; }
   if (rmwOf >= 0) {
     // Release sequence: an RMW passes on what the write it read released.
     w.msg.join(W[rmwOf].msg);
@@ -2392,12 +2385,7 @@ void plainWriteLocs(uintptr_t a, uint64_t n, int ev) {
 
 void eraseLocs(uintptr_t a, uint64_t n) {
   auto it = Locs.lower_bound(a);
-  while (it != Locs.end() && it->first < a + n) {
-    LocById[it->second->id] = nullptr;
-    it = Locs.erase(it);
-  }
-  LocById.erase(std::remove(LocById.begin(), LocById.end(), nullptr), LocById.end());
-  for (size_t i = 0; i < LocById.size(); ++i) LocById[i]->id = i;
+  while (it != Locs.end() && it->first < a + n) it = Locs.erase(it);
 }
 
 void eraseRange(uintptr_t a, uint64_t n) {
@@ -3914,7 +3902,6 @@ void __adbg_fence(int order, const char *src) {
   }
   if (isRel(order)) {
     t.fenceRel = t.vc;
-    t.hasFenceRel = true;
     t.fenceRelEv = ev;
     t.vc.c[t.id]++;
   }
