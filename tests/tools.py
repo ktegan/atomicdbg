@@ -2,15 +2,16 @@
 
 Each case returns (ok, detail). Run through tests/run.py.
 """
-import os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
+import os, pathlib, platform, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADBG = ROOT / "adbg"
 FIX = ROOT / "tests" / "tools"
 
 
-def adbg(*args, cwd=None):
-    r = subprocess.run([sys.executable, str(ADBG), *map(str, args)], capture_output=True, text=True, cwd=cwd, timeout=600)
+def adbg(*args, cwd=None, env=None):
+    r = subprocess.run([sys.executable, str(ADBG), *map(str, args)], capture_output=True, text=True, cwd=cwd, timeout=600,
+                       env={**os.environ, **(env or {})})
     return r.returncode, r.stdout + r.stderr
 
 
@@ -60,6 +61,18 @@ def weaken_non_exhaustive():
     return weakened(out) in (0, None), out
 
 
+def weaken_cost():
+    # the orders with a barrier come first; each change shows its effect on this machine's code, or that it has none
+    rc, out = adbg("weaken", FIX / "weaken_cost" / "mp.cpp")
+    tried = re.findall(r"^  mp.cpp:\d+ +(\w+) .*->", out.split("Compiled code")[0], re.M)
+    ok = rc == 0 and weakened(out) == 4
+    if platform.machine() == "x86_64":
+        ok &= (sorted(tried[:2]) == ["fence", "store"] and len(re.findall(r"^  mp.cpp:9 .*-> release: .*xchg", out, re.M)) == 1
+               and len(re.findall(r"^  mp.cpp:13 .*the fence can go", out, re.M)) == 1
+               and len(re.findall(r"mp.cpp:(?:10|12) .*it makes no difference", out)) == 2)
+    return ok, out
+
+
 def weaken_crlf_utf8():
     # A header with CRLF line endings and non-ASCII text keeps both, and gets valid orders.
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="adbg-test-"))
@@ -76,7 +89,9 @@ def weaken_crlf_utf8():
         text = (tmp / "mp.h").read_bytes().decode()
         orders = re.findall(r"[\w:]*memory_order\w*", text)
         good = (rc == 0 and weakened(out) == 2 and "Café" in text and text.count("\r\n") == hdr.count("\r\n")
-                and orders == ["std::memory_order_release", "std::memory_order_acquire"])
+                and orders[0] == "std::memory_order_release"
+                # acquire would do for the load, but makes no difference on these machines
+                and (orders[1] == "std::memory_order_seq_cst" or platform.machine() not in ("x86_64", "aarch64")))
         return good, out + "\n" + text
     finally:
         shutil.rmtree(tmp)
@@ -224,6 +239,33 @@ def analysis_keep_before_unknown_code():
     return "PASS  keep_before_unknown_code" in out and "a=1; b=2;" in out.replace("b=2; a=1;", "a=1; b=2;"), out
 
 
+def analysis_join_and_asm():
+    # a dependency through a join, or a pointer through an empty asm, keeps the reads: a=1; b=1 is found
+    out = ""
+    for t in ("store_after_join", "both_store_after_join", "pointer_through_asm"):
+        out += (r := analysis(t, "--opt=-O2"))
+        if f"PASS  {t}" not in r or "a=1; b=1;" not in r.replace("b=1; a=1;", "a=1; b=1;"): return False, out
+    return True, out
+
+
+def random_mode():
+    # a sample without a valid seq_cst order is replaced by a new one; certified promises do not fix later samples
+    f, outs, ok = ROOT / "tests" / "litmus" / "sb.cpp", "", True
+    name = re.search(r"ADBG_TEST\((\w*(?:sc|seq_cst)\w*)\)", f.read_text())[1]
+    for m in ("rc11", "c++"):
+        _, out = adbg("check", f, "--test", name, "--model", m, "--random", 100, "--quiet")
+        ok, outs = ok and "100 executions (random sample)" in out, outs + out
+    return ok, outs
+
+
+def explain_names_limits():
+    # executions pruned by --max-steps are a limit of the claim; a file with several tests needs --test
+    f = ROOT / "tests" / "litmus" / "wait.cpp"
+    _, many = adbg("explain", f)
+    _, cut = adbg("explain", FIX / "steps" / "steps.cpp", "--max-steps", 12)
+    return "choose one of the" in many and "within these limits" in cut and "(--max-steps)" in cut, many + cut
+
+
 def cutoff_warning():
     # a search cut off by --max-execs says how little of it it covered; an exhaustive one does not
     f = ROOT / "examples" / "seqlock_test.cpp"
@@ -237,6 +279,25 @@ def stats_counts():
     a, b = analysis("heap_in_threads"), analysis("heap_in_threads", "--stats")
     return ("heap_in_threads  2 executions" in a and "runs: 2 executions, " in b
             and "discarded: reached an already explored state" in b), a + b
+
+
+def rounds_only_if_useful():
+    # no load of this reader can take a later write's value, so --model c++ searches once, as rc11 does
+    f = ROOT / "examples" / "seqlock_test.cpp"
+    a, b = (adbg("check", f, "--test", "seqlock_with_fences", "--model", m, "--bound", 1, "--stats")[1] for m in ("c++", "rc11"))
+    runs = re.findall(r"runs: .*", a + b)
+    return len(runs) == 2 and runs[0] == runs[1], a + b
+
+
+def kernel_threads_same_search():
+    # the search is the same with a kernel thread for each test thread, as on machines other than x86-64
+    out = ""
+    for f, t, *args in (("tests/litmus/sync.cpp", "thread_results"), ("tests/litmus/sync.cpp", "condvar_handoff"),
+                        ("examples/seqlock_test.cpp", "seqlock_with_fences", "--model", "c++", "--bound", 1)):
+        runs = [adbg("check", ROOT / f, "--test", t, "--stats", *args, env=e)[1] for e in ({}, {"ADBG_KERNEL_THREADS": "1"})]
+        out += "".join(runs)
+        if "runs: " not in runs[0] or runs[0] != runs[1]: return False, out
+    return True, out
 
 
 def analysis_library_and_integer_pointers():
@@ -274,6 +335,7 @@ def model_bounds():
     r = subprocess.run([sys.executable, ROOT / "validate" / "bounds.py"], capture_output=True, text=True)
     return r.returncode == 0, r.stdout + r.stderr[-2000:]
 
+
 def jobs_same_result():
     # --jobs: the same verdicts and counts as one process
     f, outs = FIX / "jobs" / "lb_rmw.cpp", ""
@@ -287,6 +349,22 @@ def jobs_same_result():
         outs += dep + unused + seq
     return ok, outs[-2000:]
 
+def children(pid):
+    return [int(c) for c in pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+
+
+def start_search(args, jobs):
+    """Starts adbg in its own session and waits for its --jobs workers. Returns (process, explorer pid, worker pids)."""
+    p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args)], stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    for _ in range(600):
+        time.sleep(0.05)
+        for e in children(p.pid):
+            if len(w := children(e)) == jobs: return p, e, w
+    os.killpg(p.pid, signal.SIGKILL)
+    raise AssertionError("no --jobs workers started")
+
+
 def checkpoint_resume():
     # a run stopped by SIGTERM resumes from its checkpoint, with other --jobs, to the full count
     with tempfile.TemporaryDirectory() as d:
@@ -294,9 +372,7 @@ def checkpoint_resume():
         args = ["check", ROOT / "examples" / "seqlock_test.cpp", "--test", "seqlock_with_fences", "--model", "c++",
                 "--bound", "3", "--checkpoint", ck]
         adbg(*args[:6], "--bound", "0")  # compiles the test, so the signal reaches the search
-        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args), "--jobs", "2"], stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True)
-        time.sleep(1)
+        p, _, _ = start_search([*args, "--jobs", "2"], 2)
         p.send_signal(signal.SIGTERM)
         first = p.communicate(timeout=600)[0]
         saved = ck.exists()
@@ -304,28 +380,16 @@ def checkpoint_resume():
         return (p.returncode == 3 and "STOPPED  seqlock_with_fences" in first and saved and rc == 0 and
                 "seqlock_with_fences  845 executions" in out and not ck.exists()), first + out
 
+
 def jobs_workers_end():
     # --jobs workers end with their explorer, and the search ends when a worker dies
     f = ROOT / "examples" / "seqlock_test.cpp"
     args = ["check", f, "--test", "seqlock_with_fences", "--model", "c++", "--granule", "1", "--jobs", "3"]
     adbg(*args[:6], "--bound", "0")  # compiles the test
 
-    def children(pid):
-        return [int(c) for c in pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
-
-    def start():
-        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args)], stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        for _ in range(200):
-            time.sleep(0.05)
-            for e in children(p.pid):
-                if len(w := children(e)) == 3: return p, e, w
-        os.killpg(p.pid, signal.SIGKILL)
-        raise AssertionError("no --jobs workers started")
-
     ok, out = True, ""
     for victim in ("explorer", "worker"):
-        p, explorer, workers = start()
+        p, explorer, workers = start_search(args, 3)
         try:
             if victim == "explorer": os.kill(p.pid, signal.SIGTERM)
             else: os.kill(workers[1], signal.SIGKILL)
@@ -338,10 +402,26 @@ def jobs_workers_end():
         out += got
     return ok, out
 
+
+def nothing_left_running():
+    # no process of a search outlives it, whether it passes or stops at a failure
+    left = []
+    for f, t in (("sync.cpp", "thread_results"), ("sync.cpp", "unprotected_counter"), ("coherence.cpp", "lb_relaxed")) * 4:
+        p = subprocess.Popen([sys.executable, str(ADBG), "check", str(ROOT / "tests" / "litmus" / f), "--test", t, "--model", "c++"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        p.wait(timeout=600)
+        time.sleep(0.3)
+        for q in filter(str.isdigit, os.listdir("/proc")):
+            try: stat = pathlib.Path(f"/proc/{q}/stat").read_text().rsplit(")", 1)[1].split()
+            except OSError: continue
+            if int(stat[3]) == p.pid and stat[0] != "Z": left.append(f"{t}: {q}"); os.kill(int(q), signal.SIGKILL)
+    return not left, "\n".join(left)
+
 CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
-         weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
+         weaken_cost, weaken_crlf_utf8, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
-         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, heap_identity, stuck_child_killed,
-         jobs_same_result, checkpoint_resume, jobs_workers_end, mixed_size_counted_once, model_bounds]
+         analysis_containers_and_exit, analysis_library_and_integer_pointers, cutoff_warning, stats_counts, rounds_only_if_useful, kernel_threads_same_search, heap_identity, stuck_child_killed,
+         jobs_same_result, checkpoint_resume, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
+         analysis_join_and_asm, random_mode, explain_names_limits]

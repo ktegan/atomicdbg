@@ -85,7 +85,7 @@ def main():
         for n in names: print(f"  condition {obs.get(n, '?'):<22} {n}")
     if a.out:
         pathlib.Path(a.out).write_text(json.dumps(dict(seen=seen, observations=obs, bad=bad, missing=missing), indent=1))
-    return 1 if bad else 0
+    return 1 if bad or len(missing) == len(names) else 0
 
 
 if __name__ == "__main__":

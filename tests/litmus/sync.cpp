@@ -119,3 +119,48 @@ ADBG_TEST(key_destructor) {
   b.join();
   pthread_key_delete(key);
 }
+
+// expect spurious_is_not_timeout: assertion
+// A spurious wakeup and a timeout leave the same events, but the caller can tell them apart.
+ADBG_TEST(spurious_is_not_timeout) {
+  mutex m;
+  condition_variable cv;
+  atomic<int> x{0};
+  unique_lock<mutex> l(m);
+  bool timedOut = cv.wait_for(l, chrono::milliseconds(1)) == cv_status::timeout;
+  x.store(1);
+  ADBG_ASSERT(timedOut, "woke spuriously");
+}
+
+int initLocal(bool fail) {
+  once_flag f;
+  int n = 0;
+  for (int i = 0; i < 2; ++i)
+    try { call_once(f, [&] { if (fail && !i) throw 1; ++n; }); } catch (int) {}
+  return n;
+}
+
+// The second call's flag is a new object in the same place. An initialization that throws runs again.
+ADBG_TEST(once_flag_reused_or_throws) {
+  ADBG_ASSERT(initLocal(false) == 1, "first flag");
+  ADBG_ASSERT(initLocal(false) == 1, "second flag");
+  ADBG_ASSERT(initLocal(true) == 1, "after an exception");
+}
+
+// Threads keep their thread_local variables apart, run the destructors when
+// they end, and pass on their result, also through pthread_exit.
+static atomic<int> ended;
+static thread_local int mine = 5;
+struct AtEnd { ~AtEnd() { ended.fetch_add(10); } };
+static void *returns(void *) { thread_local AtEnd d; (void)d; ended.fetch_add(1); return (void *)(long)++mine; }
+static void *exits(void *) { AtEnd d; ended.fetch_add(1); pthread_exit((void *)7L); }
+ADBG_TEST(thread_results) {
+  pthread_t s, t;
+  void *a, *b;
+  mine = 40;
+  pthread_create(&s, nullptr, returns, nullptr);
+  pthread_create(&t, nullptr, exits, nullptr);
+  pthread_join(s, &a);
+  pthread_join(t, &b);
+  ADBG_ASSERT((long)a == 6 && (long)b == 7 && ended == 22 && mine == 40, "results, destructors or thread_local");
+}

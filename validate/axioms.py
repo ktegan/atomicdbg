@@ -20,6 +20,7 @@ ACQ = {"acquire", "consume", "acq_rel", "seq_cst"}
 REL = {"release", "acq_rel", "seq_cst"}
 
 CITE = {
+    "rf": "a read takes the value of one write to its location, or the location's initial value",
     "hb": "[intro.races]: happens-before is a strict order (irreflexive and transitive)",
     "coherence": "[intro.races] coherence (write-write, read-read, read-write, write-read): "
                  "hb must not contradict modification order and reads-from",
@@ -147,7 +148,12 @@ class Graph:
         # Reads-from and modification order.
         self.rf = {}
         for i, e in enumerate(ev):
-            if self.isR[i]: self.rf[i] = self.init[e["loc"]] if e["rf"] < 0 else e["rf"]
+            if not self.isR[i]: continue
+            w = e["rf"]
+            if w != -1 and not (0 <= w < n0 and self.isW[w] and ev[w]["loc"] == e["loc"]):
+                self.problem("rf", f"{self.label(i)} reads from no write to its location (rf {w})", [i])
+                w = -1
+            self.rf[i] = self.init[e["loc"]] if w < 0 else w
         self.mo_list = {}
         nxt = {i: e["mo_next"] for i, e in enumerate(ev) if self.isW[i] and e["mo_next"] >= 0}
         for l in locs:
@@ -172,9 +178,11 @@ class Graph:
         for r, w in self.rf.items(): self.rfr[w] |= 1 << r
         self.fr = [0] * n
         for r, w in self.rf.items(): self.fr[r] = self.mo[w] & ~(1 << r)
-        self.eco = closure([self.rfr[i] | self.mo[i] | self.fr[i] for i in range(n)])
-        if self.eco is None:  # cannot happen with a total mo and rf from writes; keep going
-            self.eco = [0] * n
+        eco = [self.rfr[i] | self.mo[i] | self.fr[i] for i in range(n)]
+        self.eco = closure(eco)
+        if self.eco is None:  # an RMW reads its own write or a later one
+            self.problem("coherence", "reads-from, modification order and from-reads form a cycle", find_cycle(eco))
+            self.eco = eco
 
         self.sw = self.synchronizes_with(by_tid)
         base = [self.po[i] | self.sw[i] for i in range(n)]

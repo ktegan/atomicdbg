@@ -19,7 +19,8 @@ OUTDIR gets the report (report.json, updated as it goes), the tests that
 differed and a log. Generated programs use what the analysis must follow:
 loops, branches, helper functions, function pointers, pthread argument
 structs, lambdas capturing by reference, struct fields, heap objects, struct
-copies, and threads that do or do not pass results on.
+copies, threads that do or do not pass results on, and dependencies through a
+join.
 """
 import argparse, concurrent.futures, json, os, pathlib, random, re, subprocess, sys, tempfile, threading, time
 
@@ -158,9 +159,35 @@ class Gen:
         regs = sorted(set(ctx["regs"]), key=lambda s: int(s[1:]))
         return "".join(f"int {x} = 0; " for x in regs), body, regs
 
+    def join_chain(self):
+        """Threads and main's code in which a read's value can leave its thread
+        only through a join: R reads b and ends; once R is joined, main or a
+        third thread stores a; W reads a, then stores b."""
+        r = self.r
+        self.features.add("join_chain")
+        a, b = (self.loc_main(i) for i in r.sample(range(self.nloc), 2))
+        weak = lambda kind: self.order(kind) if r.random() < 0.3 else "memory_order_relaxed"
+        def read(x):
+            return r.choice([f"{x}.load({weak('load')})"] * 3 + [f"{x}.fetch_add(0, {weak('rmw')})"])
+        value = r.choice(["1", "1", "1", "x + 1"])
+        extra = self.loc_main(r.randrange(self.nloc))
+        noise = lambda: r.choice([""] * 4 + [f"{extra}.load(memory_order_relaxed); ", f"atomic_thread_fence({self.order('fence')}); "])
+        pthread = r.random() < 0.5 and self.storage == "global"
+        def spawn(t, body):
+            if not pthread: return f"thread {t}([&] {{ {body} }});"
+            self.entries.append(f"static void *run_{t}(void *) {{ {body} return nullptr; }}")
+            return f"pthread_t {t}; pthread_create(&{t}, nullptr, run_{t}, nullptr);"
+        join = lambda t: f"pthread_join({t}, nullptr);" if pthread else f"{t}.join();"
+        reader = spawn("R", f'{noise()}int x = {read(b)}; ADBG_OBSERVE("b", x);')
+        writer = spawn("W", f'int x = {read(a)}; ADBG_OBSERVE("a", x); {noise()}{b}.store({value}, {weak("store")});')
+        joiner = f"{reader} {join('R')} {noise()}{a}.store(1, {weak('store')});"
+        if r.random() < 0.5: return [writer, joiner, join("W")]
+        return [spawn("J", joiner), writer, join("J"), join("W")]
+
     def program(self):
         r = self.r
         n = self.nloc
+        chain = r.random() < 0.15
         out = ["#include <atomicdbg.h>", "#include <atomic>", "#include <thread>", "#include <pthread.h>",
                "#include <cstring>", "using namespace std;"]
         fields = " ".join(f"atomic<int> a{i}{{0}};" for i in range(n))
@@ -174,8 +201,9 @@ class Gen:
         if self.storage == "heap": test.append("Shared *sh = new Shared();")
         if self.storage == "global": test += [f"{self.loc_main(i)}.store(0, memory_order_relaxed);" for i in range(n)]
         entries, spawns, joins, observe = [], [], [], []
+        self.entries = entries
         prev = None
-        for t in range(1, self.nthreads):
+        for t in range(1, 1 if chain else self.nthreads):
             # A thread may run the code of the one before it, at the same time.
             same = prev is not None and r.random() < 0.6
             if same:
@@ -217,11 +245,16 @@ class Gen:
                 spawns.append(f"pthread_t t{t}; pthread_create(&t{t}, nullptr, entry{t}, {arg});")
                 joins.append(f"pthread_join(t{t}, nullptr);")
             if reports: observe += [f'ADBG_OBSERVE("t{t}_{k}", res{t}[{k}]);' for k in range(4)]
-        decl, body, regs = self.thread_code(0, self.loc_main, "res0") if r.random() < 0.6 else ("", [], [])
+        decl, body, regs = self.thread_code(0, self.loc_main, "res0") if not chain and r.random() < 0.6 else ("", [], [])
         test.insert(0, "int res0[4] = {0, 0, 0, 0};")
         test += spawns
         test += [decl] + body
-        test += joins
+        if chain: test += self.join_chain()
+        for j in joins:  # what follows a join may depend on the joined thread's reads
+            test.append(j)
+            if r.random() < 0.25:
+                self.features.add("store_after_join")
+                test.append(f"{self.loc_main(r.randrange(n))}.store({r.choice([1, 2])}, {self.order('store')});")
         observe += [f'ADBG_OBSERVE("t0_{k}", res0[{k}]);' for k in range(4)]
         if r.random() < 0.35:
             self.features.add("final_values")
@@ -239,7 +272,7 @@ def parse(out):
     """{test: dict(status, execs, how, outcomes, analysis)} from adbg check's output."""
     res, cur = {}, None
     for l in out.splitlines():
-        if m := re.match(r"PASS  (\S+)  (\d+) executions \((.*?)\)", l):
+        if m := re.match(r"PASS  (\S+)  (\d+) executions \((.*)\)", l):
             cur = res[m[1]] = dict(status="ok", execs=int(m[2]), how=m[3], outcomes=[], analysis=None)
         elif m := re.match(r"(FAIL|INCOMPLETE)  (\S+)  \((\w+)", l):
             cur = res[m[2]] = dict(status=m[3] if m[1] == "FAIL" else "incomplete", detail="", outcomes=[])
@@ -546,7 +579,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--phases", default="mutants,base,fuzz")
-    ap.add_argument("--mutants", default="1,2,3,4,5,6,7,8", help="planted bugs to search for")
+    ap.add_argument("--mutants", default="1,2,3,4,5,6,7,8,9", help="planted bugs to search for")
     ap.add_argument("--mutant-tests", type=int, default=300, help="generated tests per planted bug at most")
     ap.add_argument("--print", type=int, metavar="SEED", help="print the program generated for SEED and exit")
     ap.add_argument("--summary", action="store_true", help="print the report for OUTDIR's run and exit")
@@ -567,7 +600,8 @@ def main():
     z.save()
     (z.out / "report.md").write_text(summary(z.rep))
     print(summary(z.rep), end="")
-    return 1 if z.rep["differences"] else 0
+    missed = [m for m, v in z.rep.get("mutants", {}).items() if not v.get("caught")] if "mutants" in a.phases else []
+    return 1 if z.rep["differences"] or missed else 0
 
 
 if __name__ == "__main__":

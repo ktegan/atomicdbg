@@ -66,3 +66,20 @@ ADBG_TEST(atomic_struct24_stale) {
   t.join();
   ADBG_REACHABLE(r == 0, "stale after seeing y");
 }
+
+struct alignas(16) Wide { long a, b; };
+
+// Each round constructs a 16-byte atomic over the last one's location.
+ADBG_TEST(wide_atomic_reconstructed) {
+  for (long i = 0; i < 3; ++i) {
+    atomic<Wide> w{Wide{i, i}};
+    Wide v = w.load();
+    ADBG_ASSERT(v.a == i && v.b == i, "value of an earlier round");
+  }
+}
+
+// expect half_float_add_unsupported: error
+ADBG_TEST(half_float_add_unsupported) {
+  static _Float16 f;
+  __atomic_fetch_add(&f, (_Float16)2, __ATOMIC_RELAXED);
+}

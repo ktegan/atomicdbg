@@ -11,7 +11,7 @@
 The core commands print text and can write JSON (--json). Graphical views are
 produced separately from that JSON by ui/render.py.
 """
-import argparse, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
+import argparse, collections, hashlib, json, os, pathlib, platform, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent
 BUILD = ROOT / "build"
@@ -169,6 +169,8 @@ def cmd_explain(args):
             if not report.exists(): sys.exit("adbg: no report was written")
             g = json.loads(report.read_text())
     if args.files[0].endswith(".json"): g = json.loads(report.read_text())
+    if g.get("tests", 1) > 1: sys.exit(f"adbg: explain needs one test: choose one of the {g['tests']} with --test")
+    if g.get("result") == "incomplete": sys.exit(f"adbg: nothing to explain: every execution was cut off ({g.get('message', '')})")
     if g.get("status", "ok") == "ok":
         explain.claim(g)
         return 0
@@ -240,6 +242,35 @@ def weaker_than(kind, cur):
     return [o for o in WEAKER.get(kind, []) if ok(o)]
 
 
+# Instructions that order memory, on x86-64, AArch64, RISC-V and POWER.
+BARRIER = re.compile(r"\t(lock|mfence|xchg\w*|dmb|ldap?r[bh]?|stlr[bh]?|ldaxr[bh]?|stlxr[bh]?|fence\S*|\S+\.(aq|rl|aqrl)|l?w?sync|isync)\s")
+
+
+def machine_code(files, args, out_dir):
+    """This machine's assembly lines for the test sources at -O2."""
+    code, asm = [], out_dir / "cost.s"
+    for f in files:
+        if (suffix := pathlib.Path(f).suffix) not in SOURCE: continue
+        c = suffix == ".c"
+        # Racy scopes are marks for the checker: here they do nothing.
+        unit = out_dir / f"cost{suffix}"
+        unit.write_text(f'#include "{f}"\n' + ("" if c else 'extern "C" ') + "void __adbg_racy(int enter) { (void)enter; }\n")
+        run([CC if c else CXX, *([] if c else ["-std=" + args.std]), "-DATOMICDBG", "-I", str(ROOT / "include"),
+             *(f"-I{i}" for i in args.include), *(f"-D{d}" for d in args.define), *args.cxxflags,
+             "-w", "-O2", "-S", str(unit), "-o", str(asm)], quiet=True)
+        code += asm.read_text().splitlines()
+    return code
+
+
+def code_change(a, b):
+    """How the instructions of b differ from those of a; "" if the code is the same."""
+    if a == b: return ""
+    count = lambda code: collections.Counter(w[0] for l in code if l[:1] == "\t" and (w := l.split()) and w[0][0] not in ".#/@")
+    x, y = count(a), count(b)
+    parts = [f"{n:+} {op}" for op in sorted(x | y) if (n := y[op] - x[op])]
+    return ", ".join(parts[:6]) + (", ..." if len(parts) > 6 else "") if parts else "same instructions in another order"
+
+
 def cmd_weaken(args):
     build_tool()
     files = [pathlib.Path(f).resolve() for f in args.files]
@@ -269,7 +300,7 @@ def cmd_weaken(args):
         for t in set(files) | set(targets):
             data = texts.get(t) or t.read_bytes()
             edits = sorted(((s["offset"], s["length"], current[i]) for i, s in enumerate(sites)
-                            if pathlib.Path(s["file"]).resolve() == t), reverse=True)
+                            if current[i] != s["order"] and pathlib.Path(s["file"]).resolve() == t), reverse=True)
             for off, ln, order in edits:  # byte offsets
                 data = data[:off] + b"std::memory_order_" + order.encode() + data[off + ln:]
             copy(t).parent.mkdir(parents=True, exist_ok=True)
@@ -305,10 +336,23 @@ def cmd_weaken(args):
         f, line, col = c.rsplit(":", 2)
         covered.add((pathlib.Path(f).resolve(), int(line), int(col)))
     print(f"{len(sites)} memory_order arguments; tests pass with the original orders\n")
-    unexercised = 0
+    code = lambda: machine_code(materialize(), inc_args, work)
+    barriers = lambda c: sum(bool(BARRIER.match(l)) for l in c)
+
+    # The search is greedy, so orders that cost most come first: the barriers that go with the weakest order.
+    base, gain = barriers(code()), {}
     for i, s in enumerate(sites):
+        if weaker := weaker_than(s["kind"], s["order"]):
+            current[i] = weaker[0]
+            gain[i] = base - barriers(code())
+            current[i] = s["order"]
+
+    unexercised = 0
+    place = lambda s: f"{pathlib.Path(s['file']).name}:{s['line']}"
+    for i in sorted(range(len(sites)), key=lambda i: -gain.get(i, 0)):
+        s = sites[i]
         orig = current[i]
-        where = f"{pathlib.Path(s['file']).name}:{s['line']}"
+        where = place(s)
         if (copy(pathlib.Path(s["file"]).resolve()), s["call_line"], s["call_col"]) not in covered:
             unexercised += 1
             print(f"  {where:<22} {s['kind']:<6} {orig:<8}    {'':<8}  not executed by the tests")
@@ -324,12 +368,33 @@ def cmd_weaken(args):
     changed = [(s, current[i]) for i, s in enumerate(sites) if current[i] != s["order"]]
     print(f"\n{len(changed)} of {len(sites) - unexercised} executed orders can be weakened "
           "(tests still pass under the same bounds).")
+    # A weaker order that changes nothing here is a remark, not a change. So the result has the code of the weakest orders.
+    remarks = []
+    if changed:
+        here = platform.machine()
+        print(f"\nCompiled code on this machine ({here}, clang -O2):")
+        now = code()
+        for i, s in enumerate(sites):
+            if (weak := current[i]) == s["order"]: continue
+            current[i] = s["order"]
+            if diff := code_change(code(), now):
+                current[i] = weak
+                gone = " (does nothing: the fence can go)" if (s["kind"], weak) == ("fence", "relaxed") else ""
+                print(f"  {place(s):<22} {s['order']} -> {weak}{gone}: {diff}")
+            else:
+                remarks.append(s)
+                print(f"  {place(s):<22} {s['order']} could be {weak}, but on {here} it makes no difference; left as it is")
+        changed = [(s, current[i]) for i, s in enumerate(sites) if current[i] != s["order"]]
+        if remarks and not passes()[0]:
+            print("the tests do not pass with the stricter orders left in place; nothing is written")
+            return 1
     if implicit:
         print(f"{len(implicit)} operations use the implicit seq_cst default; pass an explicit order to weaken them:")
         for s in implicit:
             print(f"  {pathlib.Path(s['file']).name}:{s['line']}  {s['text'].strip()[:70]}")
     if changed:
-        print("\nNote: only behaviour exercised by the tests is checked. Re-run with a larger --bound to gain confidence.")
+        print("\nNote: only behaviour exercised by the tests is checked. Re-run with a larger --bound to gain confidence.\n"
+              "The search changes one order at a time, so other combinations may be cheaper.")
     if args.write and changed:
         materialize()
         for t in targets:
@@ -414,7 +479,8 @@ def main():
     p = sub.add_parser("weaken", help="find the weakest memory orders that keep the tests passing")
     p.add_argument("files", nargs="+", help="test file(s)")
     p.add_argument("--target", action="append", help="file whose orders to weaken (default: the test files)")
-    p.add_argument("--write", action="store_true", help="apply the result to the sources")
+    p.add_argument("--write", action="store_true",
+                   help="apply the result to the sources, except changes that make no difference on this machine")
     add_run(p)
 
     p = sub.add_parser("explain", help="explain a failing execution (or a report from check --json)")

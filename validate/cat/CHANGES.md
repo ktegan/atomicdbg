@@ -133,8 +133,8 @@ compilers can remove acquire loads: `lb_acquire_both`, `lb_acquire_copy`,
 
 ## Where `--model c++` differs from PS
 
-atomicdbg allows more than PS in these four tests. The C++20 axioms allow all
-four.
+atomicdbg allows more than PS in these three tests. The C++20 axioms allow all
+three.
 
 - **`lb_release_same_location`**: a thread does `y.rel = 1; y.rlx = 2`. PS does
   not let it promise the second store. The IMM paper has the same rule, and
@@ -150,18 +150,18 @@ four.
 - **`imm_psc`**: a cycle of seq_cst fences and a dependency. The C++20 axioms
   do not combine the two, and neither does RC11. No promise is involved, and
   `--model rc11` allows it too. AArch64 forbids it.
+
+## What certification forbids beyond the axioms
+
+The C++20 axioms allow these tests. PS and `--model c++` forbid them.
+
 - **`imm_detour`**: PS certifies a promise in every future memory. Other
   threads may by then have filled the places before their existing stores. So
   the certification cannot put its own new store before one of those and then
-  read the newer one. atomicdbg certifies only in the current memory, and
-  allows this. AArch64 and POWER forbid the outcome.
-- **`lb_needs_help`**: PS also certifies again after every step. atomicdbg
-  certifies once, at the first read of the promised value. Here the thread
+  read the newer one. AArch64 and POWER forbid the outcome.
+- **`lb_needs_help`**: PS certifies again after every step. Here the thread
   can write the value alone at first, but later only with another thread's
   help.
-
-The last two are known inaccuracies: `--model c++` could report a failure
-there that no machine shows.
 
 PS has no seq_cst accesses. atomicdbg uses the C++20 axioms for them.
 

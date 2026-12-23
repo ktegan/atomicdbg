@@ -1,5 +1,6 @@
 // Data shared between the exploring parent process and each forked execution.
 #pragma once
+#include "abi.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -16,7 +17,7 @@ constexpr int kMaxObs = 32;          // ADBG_OBSERVE values per execution
 constexpr uint32_t kMaxOutcomes = 4096;
 constexpr int kMaxJobs = 64;            // --jobs
 
-enum Order : uint8_t { Relaxed = 0, Consume = 1, Acquire = 2, Release = 3, AcqRel = 4, SeqCst = 5 };
+using namespace adbg;
 inline bool isAcq(int o) { return o == Acquire || o == Consume || o == AcqRel || o == SeqCst; }
 inline bool isRel(int o) { return o == Release || o == AcqRel || o == SeqCst; }
 
@@ -29,6 +30,8 @@ enum Cap : uint8_t { CapStale = 1, CapSpurious = 2, CapSpin = 4, CapFuture = 8, 
                      CapUnconfirmed = 128 };
 enum Status : int32_t { StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang, StBound, StError, StRedundant,
                        StCert }; // StCert: stopped for a certification (Shared::certReq)
+
+enum Go : int { GoWait, GoFork, GoRun }; // GoRun: be the run itself
 
 enum ChoiceKind : uint8_t { ChSched, ChRead, ChMo, ChWake, ChNt, ChStr };
 
@@ -85,6 +88,8 @@ struct FutureSet {
   uint64_t vals[kMaxFutureVals];
   uint32_t tids[kMaxFutureVals]; // mask of threads that wrote each value
 };
+// A location with loads that take promised values, and the threads that could still write it at one of them.
+struct Asked { uint64_t addr; uint32_t size, tids; };
 
 // --model c++: the bytes of offered values of 9 to 16 bytes, by their hash
 // (toVal). An execution may read such a value before anything writes it.
@@ -94,68 +99,104 @@ struct WideVal { uint64_t key; uint8_t bytes[kMaxPromised]; }; // key 0: empty
 // --model c++: a promised value is certified if the thread that writes it can
 // write it running alone, from where it was at the promise's first read. The
 // parent checks this by replaying the choices before that read (n0). The
-// reading thread then stops at its event index nev. Only ktid and the threads
-// it spawns run on.
+// reading thread rtid then stops at its event index nev. Only the threads in
+// mask and those they spawn run on. If rtid is one of them, it is about to
+// make its next step, and does not stop (see recertify). The writer has
+// lineage lin; if it does not exist yet, it runs alone once it is spawned.
 struct CertReq {
   uint64_t key;
   uint32_t n0, nev;
-  int32_t rtid, ktid;
-  uint64_t addr, val;
+  int32_t rtid;
+  uint32_t mask;
+  uint64_t lin, addr, val;
   uint32_t size;
 };
+// A store placed before another thread's older store, `next` (a write id). In
+// some future memory that place is taken, unless the thread promised this
+// store too. So the thread must really make it.
+struct EarlyStore { uint64_t addr, val; uint32_t size, next; };
+constexpr uint32_t kMaxEarly = 2, kMaxEarlySets = 2;
+struct EarlySet { uint32_t n; EarlyStore s[kMaxEarly]; }; // n > kMaxEarly: did not fit
 constexpr uint32_t kMaxCerts = 1 << 16;
-struct CertEntry { uint64_t key; uint8_t res; }; // res: 0 empty, 1 fails, 2 holds
+// res: 0 empty, 1 fails, 2 holds, 3 holds if the thread makes one of the sets.
+struct CertEntry { uint64_t key; uint8_t res, nsets; EarlySet sets[kMaxEarlySets]; };
 
 // --model c++: an atomic read executed, with the promise analysis's verdict
-// bits (NoPromises, NotAnalysed in runtime.cpp).
+// bits (ReadBits).
 constexpr uint32_t kMaxAnalysed = 1024;
 struct AnalysedRead { const char *src; uint8_t bits; };
 
-struct Shared {
-  // Choices to replay (prefix) and choices made by the last execution.
-  uint32_t prefixLen, nchoices;
-  bool random;
-  uint64_t seed;
+// What one execution reports. Reset before each.
+struct ExecOut {
+  uint32_t nchoices = 0;
+  int32_t status = StError;
+  char msg[1024] = {};
+  const char *failSrc = nullptr;
+  int32_t failEvent = -1;        // event that triggered the failure (-1 none)
+  int32_t raceTid = -1;          // data race: thread and source of the earlier access
+  const char *raceSrc = nullptr;
+  char raceWhat[32] = {};
+  uint32_t nevents = 0, nlocs = 0;
+  uint64_t steps = 0;
+  uint32_t checkedAt = 0;        // number of events when pickNext last checked the state
+  bool promisesOpen = false;     // after the last operation, some promise was not yet kept
+  Outcome obs = {};              // ADBG_OBSERVE values
+  uint32_t ignoredNow = 0;       // --ignore specs matched
+  bool ignoredDrop = false;      // it was dropped by --ignore
+  bool certOk = false;           // certifying: it succeeded
+  EarlySet early = {};           // ... with these early stores
+};
+
+// What the executions of one test add up to. Zeroed before each test.
+struct TestOut {
   bool nondeterministic;
-
-  int32_t status;
-  char msg[1024];
-  const char *failSrc;
-  int32_t failEvent;            // event that triggered the failure (-1 none)
-  int32_t raceTid;              // data race: thread and source of the earlier access
-  const char *raceSrc;
-  char raceWhat[32];
-  uint64_t hbChecks;            // happens-before query: B events checked, all executions
-  bool boundHit;                // the preemption bound cut off some schedule
-  uint8_t capped;               // Cap* limits that cut off some choice
-  bool promisesOpen;            // after the last operation, some promise was not yet kept
-
-  uint32_t nevents, nlocs;
-  uint64_t steps;
-  Event events[kMaxEvents];
-  LocInfo locs[kMaxLocs];
-  Choice choices[kMaxChoices];
-
+  uint8_t capped;                // Cap* limits that cut off some choice
+  uint64_t hbChecks;             // happens-before query: B events checked
+  uint64_t ignored[kMaxIgnore];  // executions each --ignore spec matched
   int nreach;
   Reach reach[kMaxReach];
   const char *covered[kMaxLocs]; // hash set of src strings of executed atomics
-
-  FutureSet futures[kMaxFutureSets];    // offered to loads in this round of the search
-  FutureSet newFutures[kMaxFutureSets]; // found in this round, offered in the next
-  WideVal wide[kMaxWide];               // hash set by key
-  uint32_t spawners[kMaxThreads];       // per thread id, mask of threads that spawned it
-  CertReq certReq;
-  bool certifying, certOk;              // this execution runs certReq; it succeeded
-  CertEntry certs[kMaxCerts];
-  uint64_t ignored[kMaxIgnore];         // executions each --ignore spec matched
-  uint32_t ignoredNow;                  // specs matched in this execution
-  bool ignoredDrop;                     // this execution was dropped by --ignore
-
   AnalysedRead analysed[kMaxAnalysed];  // hash set by src
-  Outcome obs;                          // this execution's ADBG_OBSERVE values
   uint32_t noutcomes;
   bool outcomesFull;                    // more than kMaxOutcomes distinct outcomes
   Outcome outcomes[kMaxOutcomes];
+  FutureSet futures[kMaxFutureSets];    // offered to loads in this round of the search
+  FutureSet newFutures[kMaxFutureSets]; // found in this round, offered in the next
+  Asked asked[kMaxFutureSets];          // hash set by addr and size
+  bool askedFull;
+  WideVal wide[kMaxWide];               // hash set by key
+  uint32_t spawners[kMaxThreads];       // per thread id, mask of threads that spawned it
+  CertEntry certs[kMaxCerts];
+};
+
+// A stopped copy of an execution, taken at choice `depth` after `nevents` events. Runs start from it.
+struct Snap { int pid; uint32_t depth, nevents, slot; };
+constexpr uint32_t kMaxSnaps = 64;
+
+// Memory shared by the explorer and the executions it forks.
+struct Shared : ExecOut, TestOut {
+  // Set by the explorer: choices to replay (the first prefixLen), or a seed.
+  uint32_t prefixLen;
+  bool random;
+  uint64_t seed;
+  int explorer;      // its process id
+  uint32_t checkedTo; // for a run resumed after a certification: checkedAt when it stopped, else 0
+  bool boundHit;     // the preemption bound cut off some schedule of this search
+  CertReq certReq;
+  bool certifying;   // this execution runs certReq
+  bool certEarly;    // ... and may make early stores
+  bool earlySkipped; // an execution without them could have made one
+
+  Snap snaps[kMaxSnaps]; // of the current path, shallowest first
+  uint32_t nsnaps;
+  int go[kMaxSnaps];     // by Snap::slot, what the copy is to do: Go*
+  int runner;            // the run it forked, or -1
+  int dead[kMaxSnaps];   // copies an execution killed, for the explorer to wait for
+  uint32_t ndead;
+
+  Event events[kMaxEvents];
+  LocInfo locs[kMaxLocs];
+  Choice choices[kMaxChoices];
 };
 
 struct Options {
@@ -181,6 +222,7 @@ struct Options {
   std::string graphs;        // append each kept execution's graph here, one JSON object per line
   std::string coverage;      // write source lines of executed atomic operations here
   std::string test;          // only run this test
+  int ntests = 0;            // tests this run checks
   std::string model = "rc11"; // --model as given
   bool quiet = false;
   bool stats = false; // --stats: count runs by what became of them

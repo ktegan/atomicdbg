@@ -160,7 +160,7 @@ def main():
             n["racy"] += 1
             if herd7 and (r["status"] != "data_race" or not up.get("undef")): bad.append(f"{name}: only one of herd7 and atomicdbg finds a data race")
             continue
-        if r["status"] != "ok" or "exhaustive" not in r["how"]:
+        if r["status"] != "ok" or r["how"] != "exhaustive":
             bad.append(f"{name}: atomicdbg gives no complete answer: {r['status']} {r.get('how') or r.get('detail', '')}")
             continue
         n["compared"] += 1
@@ -176,6 +176,9 @@ def main():
             if i["outside"] is None: bad.append(f"{name}: no answer from GenMC")
             elif i["outside"]: bad.append(f"{name}: IMM allows a state atomicdbg does not")
             for s, ok in i["beyond"].items():
+                if ok is None:
+                    bad.append(f"{name}: no answer from GenMC for {herd_diff.fmt(s)}")
+                    continue
                 n["states beyond RC11 that IMM allows" if ok else "states beyond RC11 that IMM forbids"] += 1
         got = {"c++": holds(t, states)}
         if t["expect"]:

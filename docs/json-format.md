@@ -11,6 +11,7 @@ report, so pass `--test` to choose one.
 
 | field | meaning |
 |---|---|
+| `tests` | number of tests in the run; the report is on the last one checked |
 | `test`, `result` (`pass`/`fail`/`incomplete`), `status`, `message` | outcome. `incomplete` means every execution was cut off (status `bound`), so nothing was checked. `status` is one of `ok assertion data_race deadlock livelock happens_before signal hang bound error` |
 | `model` | `--model` as given: `rc11`, `c++`, `mca` or a hardware name (`x86`, `aarch64`, `arm64`, `riscv`, `power`, `armv7`) |
 | `base_model` | the model it means: `rc11`, `c++` or `mca` |

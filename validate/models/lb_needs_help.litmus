@@ -1,7 +1,7 @@
 C lb_needs_help
 Source=this project
-Why=P0 can write y alone while z is 0. After it reads z = 1 it needs P2. The promising semantics certifies again after that step and forbids the outcome. atomicdbg certifies a promise only once, and allows it. This is a known inaccuracy.
-Expect=rc11.cat=F rc11=F cpp20=A promising=A imm=F c++=A
+Why=P0 can write y alone while z is 0. After it reads z = 1 it needs P2. The promising semantics certifies again after that step and forbids the outcome.
+Expect=rc11.cat=F rc11=F cpp20=A promising=A imm=F c++=F
 
 { }
 

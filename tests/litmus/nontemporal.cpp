@@ -2,6 +2,7 @@
 // locked instructions. A release store does not publish them.
 #include <atomic>
 #include <atomicdbg.h>
+#include <cstdlib>
 #include <immintrin.h>
 #include <thread>
 
@@ -86,3 +87,26 @@ static void seqlock() {
 
 ADBG_TEST(seqlock_release) { seqlock<false>(); }
 ADBG_TEST(seqlock_sfence) { seqlock<true>(); }
+
+alignas(16) static int buf[4];
+
+// Overlapping stores land in program order, whichever is performed first.
+ADBG_TEST(overlapping_in_order) {
+  _mm_stream_si32(buf, 1);
+  _mm_stream_si128((__m128i *)buf, _mm_set1_epi32(2));
+  _mm_stream_si32(buf + 1, 3);
+  _mm_sfence();
+  ADBG_ASSERT(buf[0] == 2 && buf[1] == 3 && buf[2] == 2, "order of overlapping stores");
+}
+
+// A store lands before its memory is freed.
+ADBG_TEST(performed_before_free) {
+  atomic<int> x{0};
+  int *p = (int *)malloc(64);
+  _mm_stream_si32(p, 1);
+  free(p);
+  x.store(1);
+  void *q = malloc(64);
+  ADBG_ASSERT(q, "malloc");
+  free(q);
+}

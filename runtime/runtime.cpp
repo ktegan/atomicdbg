@@ -3,9 +3,10 @@
 // c++ it is the C++ standard's model, which also allows load buffering.
 //
 // Each execution runs in a forked child. Threads are real pthreads, but only
-// one runs at a time. The runtime picks which thread performs the next atomic
+// one runs at a time, all on one kernel thread (see switchTo). The runtime picks which thread performs the next atomic
 // operation, and which write each atomic load reads from. It records every
-// choice, so the parent can enumerate alternatives depth-first.
+// choice, so the parent can enumerate alternatives depth-first. A run starts
+// from a stopped copy of an earlier one where it can (see snapshot).
 //
 // Model summary:
 //  * Each location has a modification order (mo) of writes. A load may read
@@ -29,6 +30,7 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +50,7 @@
 #include <semaphore.h>
 #include <signal.h>
 #include <string>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/prctl.h>
@@ -86,7 +89,6 @@ struct WriteRec {
   int relEv = -1;     // event providing the release (for sw edges)
   bool rmwTaken = false;
   int ev = -1;
-  bool init = false;
 };
 
 struct ReadRec {
@@ -96,7 +98,6 @@ struct ReadRec {
 };
 
 struct Loc {
-  int id;                     // index in LocById
   int uid;                    // index in AllLocs, for events
   uintptr_t addr;
   uint64_t key;               // identity in execution graphs (heapKey)
@@ -122,34 +123,111 @@ bool anySc, anyScFence;
 enum TState { Runnable, Blocked, Finished };
 enum WaitKind { WNone, WJoin, WAll, WMutex, WCond, WFutex, WParked };
 
+constexpr int kSpinLimit = 2; // idle rounds before a livelock is reported
+constexpr int kSpinCap = 8;   // with --bound -1, continued spins in a row
+constexpr int kSpinRun = 64;  // spin reads one continue pays for
+
+uint64_t mix(uint64_t x);
+uint64_t mix(uint64_t a, uint64_t b);
+
+// Recognises a thread that only waits for another thread's write: it rereads
+// the newest value at the same place and has changed nothing in between.
+struct Spin {
+  // Pure: the stack is unchanged too, so another iteration does nothing new.
+  // Yield: the stack changed (a loop counter, say).
+  enum Kind { None, Yield, Pure } kind = None;
+
+  // The thread's own state at an operation. writes is a sum of hashes of what
+  // its writes changed: writing v over u at a adds h(a, v) - h(a, u), so
+  // setting a guard and clearing it again leaves the sum as it was.
+  struct At {
+    uint64_t stack = 0, writes = 0;
+    bool operator==(const At &) const = default;
+  } now;
+  uint64_t earlier[8] = {}; // last values of now.writes
+  uint8_t nearlier = 0;
+
+  struct Read {
+    uint64_t val = 0;
+    const char *src = nullptr;
+    int stale = 0; // stale or promised reads in a row
+    int w = 0;     // write read, -1: promised
+    At at;
+    uint64_t nstale = 0;
+  };
+  std::unordered_map<uintptr_t, Read> last; // the last read of each location
+  uint64_t nstale = 0; // stale and promised reads of any location
+
+  struct Retry { int n = 0; At at; }; // spurious failures or wakeups in a row
+  std::unordered_map<const void *, Retry> spurious; // by weak CAS site or object waited on
+
+  uintptr_t addr = 0;          // location of the last pure spin read
+  std::vector<uintptr_t> idle; // locations spun on in idle rounds since the last progress
+  int continued = 0;           // times in a row it was continued while spinning
+  int freeReads = 0;           // spin reads left before it yields again
+
+  void read(uintptr_t a, uint64_t val, const char *src, int w, bool stale) {
+    Read &r = last[a];
+    // With a stale read since the last read of a, the loop still has newer values to see.
+    if (r.src == src && r.val == val && r.at.writes == now.writes && !stale) {
+      if (r.at.stack == now.stack && r.nstale == nstale) kind = Pure, addr = a;
+      else if (freeReads > 0) --freeReads;
+      else kind = Yield;
+    }
+    nstale += stale;
+    r = {val, src, stale ? r.stale + 1 : 0, w, now, nstale};
+  }
+  void readPromised(uintptr_t a, uint64_t val, const char *src) {
+    Read &r = last[a];
+    r = {val, src, r.stale + 1, -1, now, ++nstale};
+  }
+  // Whether the thread may read another stale or promised value of a.
+  bool mayReadStale(uintptr_t a) const {
+    auto r = last.find(a);
+    return r == last.end() || r->second.stale < O.staleRepeat;
+  }
+  // The newest value of a changed from u to v. Returns whether that restores
+  // an earlier state of the thread.
+  bool wrote(uintptr_t a, uint64_t v, uint64_t u) {
+    now.writes += mix(a, v) - mix(a, u);
+    bool restored = std::count(earlier, earlier + 8, now.writes);
+    earlier[nearlier++ % 8] = now.writes;
+    return restored;
+  }
+  // An idle round lets the thread go round again. Returns whether it spun on
+  // a location it had not spun on since the last progress.
+  bool idleRound() {
+    bool fresh = kind == Pure && std::find(idle.begin(), idle.end(), addr) == idle.end();
+    if (fresh) idle.push_back(addr);
+    kind = None;
+    return fresh;
+  }
+  // Continued although it spins.
+  void resume() { ++continued, kind = None, freeReads = kSpinRun; }
+  // Another thread changed something it may wait for.
+  void reset() { kind = None, continued = freeReads = 0, idle.clear(); }
+  // The budgets left, which the thread's events do not show.
+  uint64_t hash() const {
+    uint64_t h = 0;
+    for (uintptr_t a : idle) h += mix(a, 3);
+    for (auto &[a, r] : last)
+      if (r.stale) h += mix(a, r.stale);
+    for (auto &[site, r] : spurious)
+      if (r.n) h += mix((uintptr_t)site, r.n + 100);
+    return h;
+  }
+};
+
 struct Thread {
   int id;
   TState st = Runnable;
+  bool started = false; // it has reached its first operation
   VC vc;
   VC pendAcq;          // clocks from relaxed reads, joined by an acquire fence
   int pendRelEv = -1;
-  VC fenceRel;         // clock at the last release fence
-  bool hasFenceRel = false;
+  VC fenceRel;         // clock at the last release fence, zero before one
   int fenceRelEv = -1;
-  // The thread's last read of a location, to detect spin loops. stk, nw and ns
-  // are the thread's stack hash, write signature and stale read count at that
-  // read.
-  struct LastRead { uint64_t val; const char *src; int stale; int w; uint64_t stk, nw, ns; }; // stale: in a row
-  std::unordered_map<uintptr_t, LastRead> lastRead; // by location address
-  struct Spurious { int n; uint64_t stk, nw; };
-  std::unordered_map<const char *, Spurious> spurious; // weak CAS site -> spurious failures in a row
-  int spinning = 0;    // SpinYield or SpinPure after rereading a value
-  uintptr_t spinAddr = 0;            // location of the last pure spin read
-  std::vector<uintptr_t> idleSeen;   // locations pure-read in idle rounds since the last progress
-  int spins = 0;       // times in a row a spinning thread was continued
-  int freeSpins = 0;   // spin reads left before it yields again
-  uint64_t nstale = 0;     // stale and promised reads
-  // Sum of hashes of what the thread's writes changed. A write of v over u at
-  // L adds h(L, v) - h(L, u). So setting a guard and clearing it again leaves
-  // the sum as it was. sigs: its last values.
-  uint64_t wsig = 0, curStk = 0;
-  uint64_t sigs[8] = {};
-  uint8_t nsig = 0;
+  Spin spin;
   char *frame = nullptr, *stackTop = nullptr; // instrumented code's stack: [frame, stackTop)
   int racy = 0;
   WaitKind wait = WNone;
@@ -163,6 +241,9 @@ struct Thread {
   int joining = -1;                     // at the scheduling point of a join of this thread
   bool joined = false;
   pthread_t handle{};
+  void *ret = nullptr;                  // for pthread_join
+  void *sp = nullptr;                   // its saved stack pointer while another thread runs (see switchTo)
+  int saved = 0;                        // 1 once sp is set for the first time
   // Non-temporal stores not yet performed, oldest first (ntPerform).
   struct NtStore { uintptr_t a; std::vector<uint8_t> bytes; const char *src; bool racy; };
   std::vector<NtStore> nt;
@@ -174,14 +255,19 @@ struct Thread {
   void *(*fn)(void *) = nullptr;
   void *arg = nullptr;
   int spawnEv = -1, endEv = -1;
+  uint64_t lin = 1;    // lineage: the same in every execution, unlike id
+  uint32_t nspawned = 0;
   int inEv = -1;       // last event that may have brought in other threads' values (a read, lock, join...)
-  int prunedEv = -1;   // first read the promise analysis cleared: no later write of this thread is read by others
+  int prunedEv = -1;   // first read the promise analysis cleared, or join of a thread with one: no other
+                       // thread reads what this thread writes later
   uint32_t nallocs = 0; // heap blocks allocated so far (see heapKey)
   VC dep;              // per thread j, 1 + last event of j this thread's events may depend on through
                        // sb and rf (promised reads aside); locks and waits count as depending on all
   const char *lastSrc = nullptr;
   uint32_t opChoice = 0, opNev = 0; // choices made and own events at the start of its current operation
   uint64_t opHash = 0;              // ... and the hash of those choices
+  bool branched = false;            // made a choice since it was last certified (see recertify)
+  uint32_t certEv = 0;              // ... S->nevents then
   uint64_t h = 0;      // hash of this thread's events so far
   uint32_t nev = 0;    // events so far
 };
@@ -210,6 +296,11 @@ struct Promise {
   std::vector<std::pair<int, bool>> before; // (id, strict)
   bool lowEq = false, highEq = false; // while a write is kept: it may be low or high itself
   bool tried = false;     // considered for the write being kept
+  uint32_t cannot = 0;    // threads whose certification failed (see certified)
+  uint64_t base = 0;      // if a thread not yet spawned may keep it: hash of what ran before its first read
+  // Thread k may keep it only after making the early stores of one of the sets.
+  struct Need { int k; std::vector<std::vector<EarlyStore>> sets; };
+  std::vector<Need> needs;
 };
 std::vector<Promise> Promises; // open ones
 int nextPromise;
@@ -234,8 +325,8 @@ bool parked;      // a thread stopped at a deferred failure
 bool allKept;     // the last open promise was kept in the current operation
 uint64_t choiceHash;
 int soloMask;     // certifying: the threads that may run (0: not started)
+int soloWrites;   // ... and W.size() when they started
 std::map<uintptr_t, Loc *> Locs; // live locations by address
-std::vector<Loc *> LocById;      // live locations
 std::vector<Loc *> AllLocs;      // including freed ones
 Thread *T[kMaxThreads];
 int nthreads;
@@ -243,13 +334,6 @@ thread_local Thread *self;
 std::atomic<int> g_turn;
 int preemptions;
 int idleRounds;              // scheduling rounds in which every thread was spinning
-constexpr int kSpinLimit = 2;
-constexpr int kSpinCap = 8;  // with --bound -1, continued spins in a row
-constexpr int kSpinRun = 64; // spin reads one continue pays for
-// A spinning thread reread the newest value at the same place with no write
-// in between. Pure: its stack is unchanged too, so another iteration does
-// nothing new. Yield: the stack changed (a loop counter, say).
-enum { SpinNone, SpinYield, SpinPure };
 std::mt19937_64 rng;
 
 // Per-byte race detection state: the last plain write, and the last plain
@@ -275,40 +359,20 @@ std::unordered_map<const void *, MutexState> Mx;
 
 // ---------------------------------------------------------------- real pthreads
 
-using create_t = int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
-using join_t = int (*)(pthread_t, void **);
-using mfn_t = int (*)(pthread_mutex_t *);
-using cwait_t = int (*)(pthread_cond_t *, pthread_mutex_t *);
-using ctwait_t = int (*)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
-using csig_t = int (*)(pthread_cond_t *);
-create_t real_create;
-join_t real_join;
-mfn_t real_lock, real_unlock, real_trylock;
-cwait_t real_cwait;
-ctwait_t real_ctwait;
-csig_t real_csignal, real_cbroadcast;
-long (*real_syscall)(long, ...);
-using clock_t_ = int (*)(clockid_t, struct timespec *);
-clock_t_ real_clock_gettime;
-
-void *sym(const char *name, const char *ver = nullptr) {
-  void *p = ver ? dlvsym(RTLD_NEXT, name, ver) : nullptr;
-  return p ? p : dlsym(RTLD_NEXT, name);
+// The definition of F that the runtime's own hides, looked up on first use:
+// global constructors call these functions before main.
+template <auto *F> decltype(F) realFn(const char *name, const char *ver = nullptr) {
+  static std::atomic<decltype(F)> fn; // constant-initialized: a guard would call __cxa_guard_acquire
+  auto f = fn.load(std::memory_order_relaxed);
+  if (!f) {
+    void *p = ver ? dlvsym(RTLD_NEXT, name, ver) : nullptr;
+    f = (decltype(F))(p ? p : dlsym(RTLD_NEXT, name));
+    fn.store(f, std::memory_order_relaxed);
+  }
+  return f;
 }
-
-void initReal() {
-  real_create = (create_t)sym("pthread_create");
-  real_join = (join_t)sym("pthread_join");
-  real_lock = (mfn_t)sym("pthread_mutex_lock");
-  real_unlock = (mfn_t)sym("pthread_mutex_unlock");
-  real_trylock = (mfn_t)sym("pthread_mutex_trylock");
-  real_cwait = (cwait_t)sym("pthread_cond_wait", "GLIBC_2.3.2");
-  real_ctwait = (ctwait_t)sym("pthread_cond_timedwait", "GLIBC_2.3.2");
-  real_csignal = (csig_t)sym("pthread_cond_signal", "GLIBC_2.3.2");
-  real_cbroadcast = (csig_t)sym("pthread_cond_broadcast", "GLIBC_2.3.2");
-  real_syscall = (long (*)(long, ...))sym("syscall");
-  real_clock_gettime = (clock_t_)sym("clock_gettime");
-}
+#define REAL(f) realFn<&f>(#f)
+#define REAL_COND(f) realFn<&f>(#f, "GLIBC_2.3.2") // dlsym may find the older condition variables
 
 // ---------------------------------------------------------------- symbols
 
@@ -435,7 +499,7 @@ void finalize() {
   }
 }
 
-void pickNext(bool countSteps);
+void pickNext(bool countSteps, bool commutes = false);
 
 void deferFailure(int st, const char *src, const char *msg, uint32_t raceClk = 0, int raceEv = 0) {
   deferred.push_back({st, src, msg, S->raceWhat, S->failEvent, S->raceTid, S->raceSrc, self->id,
@@ -539,8 +603,8 @@ void writeGraph() {
 // go on while the kernel tears the child down.
 int doneFd[2] = {-1, -1};
 void signalDone() {
-  pid_t me = (pid_t)real_syscall(SYS_getpid);
-  if (doneFd[1] >= 0) real_syscall(SYS_write, doneFd[1], &me, sizeof me);
+  pid_t me = (pid_t)REAL(syscall)(SYS_getpid);
+  if (doneFd[1] >= 0) REAL(syscall)(SYS_write, doneFd[1], &me, sizeof me);
 }
 
 bool foundBefore();
@@ -590,25 +654,195 @@ bool foundBefore();
 
 // ---------------------------------------------------------------- scheduling
 
+// Switching threads. pthread_create gives each test thread its stack and its
+// thread-local storage. On x86-64 the first thread's kernel thread then runs
+// them all: a switch changes the stack pointer and the FS register, which
+// points to the thread-local storage. The new kernel threads stop at once and
+// never run again. Elsewhere each thread keeps its kernel thread and waits for
+// g_turn.
+#ifdef __x86_64__
+extern "C" {
+// Saves the current thread, its stack pointer in *sp, and continues the thread saved as `to`.
+void adbgSwitch(void **sp, void *to);
+// Saves the current thread the same way, sets *saved, and stops the kernel
+// thread. It no longer uses the stack once *saved is set.
+void adbgPark(void **sp, int *saved);
+}
+asm(R"(
+.pushsection .text
+.macro ADBG_SAVE
+  push %rbx
+  push %rbp
+  push %r12
+  push %r13
+  push %r14
+  push %r15
+  sub $8, %rsp
+  stmxcsr (%rsp)
+  fnstcw 4(%rsp)
+  rdfsbase %rax
+  push %rax
+  mov %rsp, (%rdi)
+.endm
+.globl adbgSwitch
+.hidden adbgSwitch
+.type adbgSwitch, @function
+adbgSwitch:
+  ADBG_SAVE
+  mov %rsi, %rsp
+  pop %rax
+  wrfsbase %rax
+  ldmxcsr (%rsp)
+  fldcw 4(%rsp)
+  add $8, %rsp
+  pop %r15
+  pop %r14
+  pop %r13
+  pop %r12
+  pop %rbp
+  pop %rbx
+  ret
+.size adbgSwitch, . - adbgSwitch
+.globl adbgPark
+.hidden adbgPark
+.type adbgPark, @function
+adbgPark:
+  ADBG_SAVE
+  movl $1, (%rsi)
+  mov %rsi, %rdi       # futex(saved, FUTEX_WAKE, 1)
+  mov $1, %esi
+  mov $1, %edx
+  mov $202, %eax
+  syscall
+1:
+  mov $34, %eax        # pause()
+  syscall
+  jmp 1b
+.size adbgPark, . - adbgPark
+.popsection
+)");
+// HWCAP2_FSGSBASE: the kernel allows wrfsbase. ADBG_KERNEL_THREADS is for testing the other way.
+const bool oneKernelThread = getauxval(AT_HWCAP2) & 2 && !getenv("ADBG_KERNEL_THREADS");
+#else
+constexpr bool oneKernelThread = false;
+void adbgSwitch(void **, void *) {}
+void adbgPark(void **, int *) {}
+#endif
+
+long rawCall(long nr, long a = 0, long b = 0, long c = 0, long d = 0) { return REAL(syscall)(nr, a, b, c, d, 0L, 0L); }
+void waitWhile(int *f, int v) {
+  while (__atomic_load_n(f, __ATOMIC_ACQUIRE) == v) rawCall(SYS_futex, (long)f, FUTEX_WAIT, v);
+}
+
 void futexWait(int v) {
-  real_syscall(SYS_futex, (int *)&g_turn, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+  REAL(syscall)(SYS_futex, (int *)&g_turn, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
 }
 
 void giveTurn(int id) {
   g_turn.store(id, std::memory_order_release);
-  real_syscall(SYS_futex, (int *)&g_turn, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+  REAL(syscall)(SYS_futex, (int *)&g_turn, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
 }
 
 void waitTurn(int id) {
   for (int v; (v = g_turn.load(std::memory_order_acquire)) != id;) futexWait(v);
 }
 
-uint64_t mix(uint64_t a, uint64_t b);
+void switchTo(Thread *next) {
+  Thread *t = self;
+  if (oneKernelThread) return adbgSwitch(&t->sp, next->sp);
+  giveTurn(next->id);
+  if (t->st != Finished) waitTurn(t->id);
+}
+
+// A new thread waits here to be switched to for the first time.
+void waitFirstTurn() {
+  if (!oneKernelThread) return waitTurn(self->id);
+  uint64_t all = ~0ull; // signals go to the kernel thread that runs
+  rawCall(SYS_rt_sigprocmask, SIG_BLOCK, (long)&all, 0, sizeof all);
+  adbgPark(&self->sp, &self->saved);
+}
+
+
+void setFlag(int *f, int v) {
+  __atomic_store_n(f, v, __ATOMIC_RELEASE);
+  rawCall(SYS_futex, (long)f, FUTEX_WAKE, 1);
+}
+
+// Ends this process when the explorer ends, or now if it has.
+void endWithExplorer() {
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+  if (rawCall(SYS_getppid) != S->explorer) rawCall(SYS_exit_group, 3);
+}
+
+// Makes room for a snapshot: drops the one whose loss costs least, close to
+// its neighbours and far from here.
+bool thinSnaps() {
+  if (S->ndead == kMaxSnaps) return false;
+  uint32_t best = 0;
+  double least = HUGE_VAL;
+  for (uint32_t i = 0; i + 1 < S->nsnaps; ++i) {
+    double cost = double(S->snaps[i + 1].nevents - (i ? S->snaps[i - 1].nevents : 0)) / (S->nevents - S->snaps[i].nevents + 1);
+    if (cost < least) least = cost, best = i;
+  }
+  rawCall(SYS_kill, S->snaps[best].pid, SIGKILL);
+  S->dead[S->ndead++] = S->snaps[best].pid;
+  std::copy(S->snaps + best + 1, S->snaps + S->nsnaps--, S->snaps + best);
+  return true;
+}
+
+// Leaves a stopped copy of this process, so that later runs need not replay
+// the choices before `depth`. Returns in this execution, and in each run that
+// starts from the copy. It needs all threads on this kernel thread.
+void snapshot(uint32_t depth) {
+  // What the execution has put in shared memory and in its output.
+  static ExecOut out;
+  static Event events[kMaxEvents];
+  static LocInfo locs[kMaxLocs];
+  static char text[1 << 14];
+  if (S->nsnaps == kMaxSnaps && !thinSnaps()) return;
+  long len = rawCall(SYS_lseek, 1, 0, SEEK_END);
+  if (len < 0 || len > (long)sizeof text || rawCall(SYS_pread64, 1, (long)text, len, 0) != len) return;
+  out = *S;
+  std::copy(S->events, S->events + S->nevents, events);
+  std::copy(S->locs, S->locs + S->nlocs, locs);
+  uint64_t used = 0;
+  for (uint32_t i = 0; i < S->nsnaps; ++i) used |= 1ull << S->snaps[i].slot;
+  uint32_t slot = __builtin_ctzll(~used);
+  int *go = &S->go[slot];
+  *go = GoWait;
+  // The copies are the explorer's children. fork() would free the other threads' stacks.
+  auto copy = [] {
+    long pid = rawCall(SYS_clone, CLONE_PARENT | SIGCHLD);
+    if (!pid) endWithExplorer();
+    return (int)pid;
+  };
+  if (int pid = copy()) {
+    if (pid > 0) S->snaps[S->nsnaps++] = {pid, depth, out.nevents, slot};
+    return;
+  }
+  for (;;) {
+    waitWhile(go, GoWait);
+    if (*go == GoRun) break;
+    *go = GoWait;
+    int pid = copy();
+    if (!pid) break;
+    setFlag(&S->runner, pid);
+  }
+  static_cast<ExecOut &>(*S) = out;
+  std::copy(events, events + out.nevents, S->events);
+  std::copy(locs, locs + out.nlocs, S->locs);
+  rawCall(SYS_ftruncate, 1, 0);
+  rawCall(SYS_pwrite64, 1, (long)text, len, 0);
+  rawCall(SYS_lseek, 1, len, SEEK_SET);
+  alarm(O.timeoutSec);
+}
 
 uint32_t choose(uint32_t n, uint8_t kind) {
   if (n <= 1) return 0;
   uint32_t i = S->nchoices;
   if (i >= kMaxChoices) finish(StBound, nullptr, "too many choices in one execution");
+  // Later runs differ here if this choice is new, or replayed with alternatives left.
+  if (oneKernelThread && !S->random && !S->certifying && (i >= S->prefixLen || S->choices[i].idx + 1 < S->choices[i].count)) snapshot(i);
   uint32_t idx;
   if (i < S->prefixLen) {
     idx = S->choices[i].idx;
@@ -622,6 +856,7 @@ uint32_t choose(uint32_t n, uint8_t kind) {
   S->choices[i] = {idx, n, kind};
   S->nchoices = i + 1;
   choiceHash = mix(choiceHash, idx | (uint64_t)n << 32 | (uint64_t)kind << 60);
+  if (kind != ChSched && self) self->branched = true;
   return idx;
 }
 
@@ -699,17 +934,19 @@ uint64_t moHash(const Loc &L, uint64_t m, bool initVals = true, uint64_t (*id)(i
   return m;
 }
 
+int64_t vclock; // ns the test's clocks have advanced (see clockNow)
+
 uint64_t stateHash() {
   foldEvents();
-  uint64_t h = mix(self->id + 1000 * idleRounds);
+  // Which thread ran last matters to a preemption bound, and to a thread with spin reads left: a switch ends them.
+  bool last = O.bound >= 0;
+  for (int i = 0; i < nthreads; ++i) last |= T[i]->spin.freeReads != 0;
+  uint64_t h = mix(mix((last ? self->id : 0) + 1000 * idleRounds), vclock);
   for (int i = 0; i < nthreads; ++i) {
     Thread &t = *T[i];
-    uint64_t th = mix(t.h, i | t.st << 4 | t.spinning << 6 | t.wait << 8 | (uint64_t)t.spins << 16 | (uint64_t)t.freeSpins << 32);
+    uint64_t th = mix(t.h, i | t.st << 4 | t.spin.kind << 6 | t.wait << 8 | (uint64_t)t.spin.continued << 16 | (uint64_t)t.spin.freeReads << 32);
     if (t.wait == WFutex) th += mix((uintptr_t)t.waitObj, 5); // a requeue may have moved it
-    for (uintptr_t a : t.idleSeen) th += mix(a, 3);
-    for (auto &[a, r] : t.lastRead)
-      if (r.stale) th += mix(a, r.stale); // budgets left for stale reads
-    h += mix(th);
+    h += mix(th + t.spin.hash());
   }
   auto wid = [](int w) { return w < 0 || W[w].ev < 0 ? (uint64_t)w : ident(W[w].ev); };
   for (const Promise &p : Promises) {
@@ -717,10 +954,20 @@ uint64_t stateHash() {
     for (auto [b, strict] : p.before)
       for (const Promise &q : Promises)
         if (q.id == b) ph += mix(ident(q.rd[0].ev), strict);
+    ph += mix(p.cannot, 11) + p.base;
+    for (const Promise::Need &n : p.needs) {
+      uint64_t nh = 0;
+      for (auto &set : n.sets) {
+        uint64_t sh = 0;
+        for (const EarlyStore &e : set) sh += mix(mix(e.addr, e.val), wid(e.next));
+        nh += mix(sh);
+      }
+      ph += mix(nh, n.k);
+    }
     h += mix(ph);
   }
   for (const Deferred &d : deferred) h = mix(h, d.st | (uint64_t)d.failEvent << 8);
-  for (Loc *L : LocById) h += moHash(*L, L->addr);
+  for (auto &[a, L] : Locs) h += moHash(*L, a);
   return h;
 }
 
@@ -820,6 +1067,11 @@ bool mayWrite(int u, int tid, uint32_t clk) {
          !(x.st == Blocked && (x.wait == WParked || (x.wait == WJoin && after(*T[x.waitTid]))));
 }
 
+// Whether thread u spawned, in some execution, a thread that does not exist yet.
+bool maySpawn(int u) {
+  return std::any_of(S->spawners + nthreads, S->spawners + kMaxThreads, [&](uint32_t s) { return s >> u & 1; });
+}
+
 bool mayDepend(int u, const Promise &p);
 int pos(const Loc &L, int w);
 int lowBound(const Loc &L, const Thread &t);
@@ -828,7 +1080,6 @@ int lowBound(const Loc &L, const Thread &t);
 // atomic read's order. Either no later write may depend on the read, or the
 // analysis does not cover it (unanalysedWhy has the reason). The verdict holds
 // only for a whole program in one instrumented module.
-enum { NoPromises = 1, NotAnalysed = 2 };
 int analysedModules;
 std::map<const char *, const char *> &unanalysedWhy() { // filled by constructors
   static std::map<const char *, const char *> m;
@@ -854,7 +1105,7 @@ void noteRead(const char *src, int bits) {
 void analysedRead(int bits, const char *src) {
   if (analysedModules != 1) bits = NotAnalysed;
   readNoPromises = O.cxx && O.promiseAnalysis && bits & NoPromises;
-  if (bits & NoPromises && self->prunedEv < 0) self->prunedEv = S->nevents;
+  if (O.promiseAnalysis && bits & NoPromises && self->prunedEv < 0) self->prunedEv = S->nevents;
   if (!O.cxx || S->certifying) return;
   noteRead(src, bits);
   if (bits & NotAnalysed && O.failIfNotSafe && O.promiseAnalysis)
@@ -867,7 +1118,7 @@ void analysedRead(int bits, const char *src) {
 void checkAnalysis(int u, int wev, const char *src, const char *what) {
   int pe = T[u]->prunedEv;
   if (pe >= 0 && wev >= pe)
-    finish(StError, src, "the promise analysis is wrong: it found that nothing thread %d does after its read at %s reaches another thread, but %s",
+    finish(StError, src, "the promise analysis is wrong: it found that nothing thread %d does after the read or join at %s reaches another thread, but %s",
            u, pe < (int)S->nevents && S->events[pe].src ? S->events[pe].src : "?", what);
 }
 
@@ -890,22 +1141,28 @@ void checkKeepable() {
     for (int u = 0; u < nthreads && !live; ++u) live = (T[u]->st != Finished || !T[u]->joined) && mayDepend(u, p);
     // A thread that has seen p's upper bound, or a later write, writes after it (coherence).
     for (int u = 0; u < nthreads && live && !can; ++u)
-      can = mayWrite(u, p.rd[0].tid, p.rd[0].clk) && !(p.high >= 0 && lowBound(*p.L, *T[u]) >= pos(*p.L, p.high));
+      can = mayWrite(u, p.rd[0].tid, p.rd[0].clk) && (!(p.cannot >> u & 1) || maySpawn(u)) &&
+            !(p.high >= 0 && lowBound(*p.L, *T[u]) >= pos(*p.L, p.high));
     if (!can) finish(StRedundant, nullptr, "a promised value can no longer be written");
   }
 }
 
-void pickNext(bool countSteps) {
+// commutes: the current thread's next step gives the same graph before or
+// after any step of the others, up to thread numbers. So it needs no choice.
+void pickNext(bool countSteps, bool commutes) {
   Thread *t = self;
   if (!Promises.empty()) checkKeepable();
   if (countSteps && ++S->steps > O.maxSteps)
     finish(StBound, nullptr, "execution exceeded %lu steps", (unsigned long)O.maxSteps);
+  // With a preemption bound it stays a choice: the order decides what the bound cuts off.
+  if (commutes && O.bound < 0 && t->st == Runnable && !t->spin.kind) return;
   // The state is checked once per new event: without one it is the state
-  // already recorded at the previous scheduling point of this execution.
-  static uint32_t checkedAt = ~0u;
-  if (!S->random && !S->certifying && S->nchoices >= S->prefixLen && S->nevents != checkedAt) {
-    checkedAt = S->nevents;
-    if (seenState()) finish(StRedundant, nullptr, "reached an already explored state");
+  // already recorded at the previous scheduling point of this execution, or
+  // of the one whose choices it replays.
+  if (S->nevents != S->checkedAt) {
+    S->checkedAt = S->nevents;
+    if (!S->random && !S->certifying && S->nchoices >= S->prefixLen && S->nevents > S->checkedTo && seenState())
+      finish(StRedundant, nullptr, "reached an already explored state");
   }
   // Spinning threads yield. A yield spinner may also continue, at the cost of
   // a preemption; a pure spinner would only repeat itself.
@@ -913,7 +1170,7 @@ void pickNext(bool countSteps) {
   // thread can run, otherwise at the cost of a preemption.
   int alts[kMaxThreads], n = 0, spin[kMaxThreads], ns = 0, tmo[kMaxThreads], nt = 0;
   auto may = [](int i) { return !soloMask || soloMask >> i & 1; };
-  bool cur = t->st == Runnable && !t->spinning && may(t->id);
+  bool cur = t->st == Runnable && !t->spin.kind && may(t->id);
   if (cur) alts[n++] = t->id;
   bool canPreempt = !cur || O.bound < 0 || preemptions < O.bound;
   for (int i = 0; i < nthreads; ++i) {
@@ -921,12 +1178,12 @@ void pickNext(bool countSteps) {
     if (!may(i)) continue;
     if (u.st == Blocked && u.timed) { tmo[nt++] = i; continue; }
     if (u.st != Runnable) continue;
-    if (!u.spinning) {
+    if (!u.spin.kind) {
       if (i == t->id) continue;
       if (canPreempt) alts[n++] = i;
       else S->boundHit = true;
-    } else if (u.spinning == SpinYield) {
-      if (O.bound < 0 ? u.spins < kSpinCap : preemptions < O.bound) spin[ns++] = i;
+    } else if (u.spin.kind == Spin::Yield) {
+      if (O.bound < 0 ? u.spin.continued < kSpinCap : preemptions < O.bound) spin[ns++] = i;
       else if (O.bound < 0) S->capped |= CapSpin;
       else S->boundHit = true;
     }
@@ -943,13 +1200,10 @@ void pickNext(bool countSteps) {
     // they keep the promises: yield spinners get kSpinCap rounds.
     bool anySpin = false, pure = true, fresh = false;
     for (int i = 0; i < nthreads; ++i)
-      if (T[i]->st == Runnable && T[i]->spinning && may(i)) {
-        Thread &u = *T[i];
+      if (Spin &sp = T[i]->spin; T[i]->st == Runnable && sp.kind && may(i)) {
         anySpin = true;
-        pure &= u.spinning == SpinPure;
-        if (u.spinning == SpinPure && std::find(u.idleSeen.begin(), u.idleSeen.end(), u.spinAddr) == u.idleSeen.end())
-          u.idleSeen.push_back(u.spinAddr), fresh = true;
-        u.spinning = SpinNone;
+        pure &= sp.kind == Spin::Pure;
+        fresh |= sp.idleRound();
       }
     if (anySpin && !pure && parked && ++idleRounds > kSpinCap) {
       S->capped |= CapSpin;
@@ -970,15 +1224,12 @@ void pickNext(bool countSteps) {
   else if (pick >= n) {
     // Others stall while it runs: one preemption covers a run of spin reads.
     ++preemptions;
-    ++T[next]->spins;
-    T[next]->spinning = SpinNone;
-    T[next]->freeSpins = kSpinRun;
+    T[next]->spin.resume();
   } else if (cur && next != t->id) ++preemptions;
-  if (next != t->id) t->freeSpins = 0;
+  if (next != t->id) t->spin.freeReads = 0;
   if (T[next]->st == Blocked) timeOut(T[next]);
   if (next == t->id) return;
-  giveTurn(next);
-  if (t->st != Finished) waitTurn(t->id);
+  switchTo(T[next]);
 }
 
 // Inlined into the entry points: the instrumented caller's frame starts above
@@ -991,7 +1242,8 @@ void opStart() {
   t.opChoice = S->nchoices;
   t.opNev = t.nev;
   t.opHash = choiceHash;
-  if (S->certifying && !soloMask && t.id == S->certReq.rtid && t.nev == S->certReq.nev) startSolo();
+  const CertReq &q = S->certReq;
+  if (S->certifying && !soloMask && !(q.mask >> t.id & 1) && t.id == q.rtid && t.nev == q.nev) startSolo();
 }
 
 int futexTid = -1; // this thread holds the kernel's futex locks: no other thread runs
@@ -1000,12 +1252,17 @@ std::unordered_map<uintptr_t, int> futexSeen; // per futex word: newest write a 
 
 void ntDrain();
 void strRepeat();
+void recertify();
 // A scheduling point. Unless `drain` is false, the thread's non-temporal
 // stores land first (fences, RMWs and synchronisation calls drain them).
-[[gnu::always_inline]] inline void sched(bool drain = true) {
+// commutes: see pickNext. A thread's start commutes too, so its first
+// operation needs no choice of its own.
+[[gnu::always_inline]] inline void sched(bool drain = true, bool commutes = false) {
   if (drain && self && !self->nt.empty()) ntDrain();
   if (self) self->frame = (char *)__builtin_frame_address(0) + 2 * sizeof(void *);
-  if (!self || self->id != futexTid) pickNext(true);
+  if (self && !Promises.empty() && !soloMask) recertify();
+  if (self && !self->started) self->started = commutes = true;
+  if (!self || self->id != futexTid) pickNext(true, commutes);
   if (self && !self->str.empty()) strRepeat();
   if (self) opStart();
 }
@@ -1032,14 +1289,13 @@ void wake(Thread *t) {
 // polling a clock end.
 constexpr int kClocks = 12;
 int64_t clockBase[kClocks];
-int64_t vclock;
 int64_t ns(const timespec &ts) { return ts.tv_sec * 1000000000ll + ts.tv_nsec; }
 int64_t clockNow(clockid_t c) { return (c >= 0 && c < kClocks ? clockBase[c] : 0) + vclock; }
 
 void initClocks() {
   for (int c = 0; c < kClocks; ++c) {
     timespec ts{};
-    if (real_clock_gettime(c, &ts) == 0) clockBase[c] = ns(ts);
+    if (REAL(clock_gettime)(c, &ts) == 0) clockBase[c] = ns(ts);
   }
 }
 
@@ -1060,20 +1316,23 @@ bool blockUntil(WaitKind k, const void *obj, const timespec *abs, clockid_t clk)
     self->deadline = ns(*abs);
   }
   block(k, obj, -1);
+  if (self->timedOut) { // the thread can tell a timeout from a wakeup
+    foldEvents();
+    self->h = mix(self->h, 1);
+  }
   return self->timedOut;
 }
 
-// Something changed that spinning threads may be waiting for. A `restorer`
-// write only restores the writer's earlier state, such as a guard cleared
-// after a poll. It leaves the writer spinning. It counts toward a livelock
-// unless another thread may be waiting for the value in between.
+// Something changed that spinning threads may be waiting for. If the change only
+// restored the writer's earlier state, such as a guard cleared after a poll,
+// pass the writer: it keeps spinning. Such a change delays a livelock report
+// only if another thread can run, as that one may wait for the value in between.
 void progress(const Thread *restorer = nullptr) {
   for (int i = 0; i < nthreads; ++i) {
     Thread &x = *T[i];
     if (&x == restorer) continue;
     if (!restorer || x.st == Runnable) idleRounds = 0;
-    x.spinning = SpinNone, x.spins = 0, x.freeSpins = 0;
-    x.idleSeen.clear();
+    x.spin.reset();
   }
 }
 
@@ -1289,14 +1548,11 @@ Loc &newLoc(uintptr_t a, int n, bool racy) {
   Loc &L = *(Locs[a] = new Loc);
   L.uid = AllLocs.size();
   AllLocs.push_back(&L);
-  L.id = LocById.size();
   L.addr = a;
   L.key = heapKey(a);
   L.size = n;
   L.racy = racy;
-  LocById.push_back(&L);
   WriteRec w;
-  w.init = true;
   w.val = toVal((void *)a, n);
   W.push_back(w);
   L.mo.push_back(W.size() - 1);
@@ -1344,7 +1600,7 @@ int pos(const Loc &L, int w) {
   return 0;
 }
 
-bool hbW(const WriteRec &w, const Thread &t) { return w.init || t.vc.c[w.tid] >= w.clk; }
+bool hbW(const WriteRec &w, const Thread &t) { return w.tid < 0 || t.vc.c[w.tid] >= w.clk; }
 
 // Oldest mo position thread t may still read (or must write after).
 int lowBound(const Loc &L, const Thread &t) {
@@ -1372,7 +1628,7 @@ uint64_t stackHash() {
 template <class F>
 std::vector<int> candidates(const Loc &L, const char *src, F keep) {
   Thread &t = *self;
-  t.curStk = stackHash();
+  t.spin.now.stack = stackHash();
   std::vector<int> c;
   int lo = lowBound(L, t);
   if (t.id == futexTid && futexInWait)
@@ -1382,10 +1638,9 @@ std::vector<int> candidates(const Loc &L, const char *src, F keep) {
   // Bound how often a thread reads stale values of L in a row, so spin loops
   // eventually observe newer writes.
   // Rereading the last write read is no loss if nothing else changed.
-  auto lr = t.lastRead.find(L.addr);
-  if (lr != t.lastRead.end() && lr->second.stale >= O.staleRepeat && c.size() > 1) {
-    const auto &r = lr->second;
-    bool repeat = r.src == src && r.stk == t.curStk && r.nw == t.wsig;
+  if (c.size() > 1 && !t.spin.mayReadStale(L.addr)) {
+    const Spin::Read &r = t.spin.last[L.addr];
+    bool repeat = r.src == src && r.at == t.spin.now;
     for (size_t i = 1; i < c.size(); ++i)
       if (!repeat || c[i] != r.w) S->capped |= CapStale;
     c.resize(1);
@@ -1412,18 +1667,7 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
   uint32_t clk = t.vc.c[t.id];
   if (!L.reads.empty() && L.reads.back().tid == t.id && L.reads.back().clk == clk) L.reads.back().w = w;
   else L.reads.push_back({t.id, clk, w});
-  auto &lr = t.lastRead[L.addr];
-  // Rereading the newest value at the same place with no write in between
-  // means the thread waits for another thread; let others run first. With a
-  // stale read since the last read of the location, the loop still has newer
-  // values to see.
-  if (lr.src == src && lr.val == wr.val && lr.nw == t.wsig && !e.stale) {
-    if (lr.stk == t.curStk && lr.ns == t.nstale) t.spinning = SpinPure, t.spinAddr = L.addr;
-    else if (t.freeSpins > 0) --t.freeSpins;
-    else t.spinning = SpinYield;
-  }
-  t.nstale += e.stale;
-  lr = {wr.val, src, e.stale ? lr.stale + 1 : 0, w, t.curStk, t.wsig, t.nstale};
+  t.spin.read(L.addr, wr.val, src, w, e.stale);
 }
 
 // ---------------------------------------------------------------- load buffering
@@ -1447,7 +1691,7 @@ void applyRead(Loc &L, int w, int order, int ev, const char *src) {
 //    first (mayDepend).
 //  * The values offered for a location are those written to it in earlier
 //    executions (S->futures), by threads that had read something. The search
-//    repeats while it finds new ones.
+//    repeats while it finds new ones that some load could take (S->asked).
 //  * Each promised write has bounds on its place in modification order
 //    (Promise::low, high, adj, before). They stop accesses after a promised
 //    read from reading or writing what coherence would reject at the end.
@@ -1545,20 +1789,36 @@ void boundBy(const Loc &L, const std::vector<int> &H, int w) {
 // Promise reads count as stale reads: a thread reads at most O.staleRepeat
 // stale or promised values of a location in a row (see candidates).
 bool promiseBudget(const Loc &L) {
-  auto lr = self->lastRead.find(L.addr);
-  return lr == self->lastRead.end() || lr->second.stale < O.staleRepeat;
+  return self->spin.mayReadStale(L.addr);
 }
+
+bool unpromisedLoad; // this execution loaded a location that takes no promises
 
 // Values a new promise may give: offered ones that no candidate or joinable
 // promise J has, written by a thread that may still write. An access after
 // the open promises H starts one only if fewer than --stale-repeat.
-bool unpromisedLoad; // this execution loaded a location that takes no promises
+Asked *findAsked(uint64_t a, uint32_t n) { // its slot, or a free one
+  for (size_t i = mix(a, n) % kMaxFutureSets, k = 0; k < kMaxFutureSets; ++k, i = (i + 1) % kMaxFutureSets)
+    if (Asked &x = S->asked[i]; !x.addr || (x.addr == a && x.size == n)) return &x;
+  return nullptr;
+}
+void noteAsked(uint64_t a, uint32_t n, uint32_t tids) {
+  if (Asked *x = findAsked(a, n)) *x = {a, n, x->tids | tids};
+  else S->askedFull = true;
+}
+bool isAsked(uint64_t a, uint32_t n, uint32_t tids) {
+  Asked *x = findAsked(a, n);
+  return S->askedFull || !x || x->tids & tids;
+}
 
 std::vector<uint64_t> futureVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
                                  const std::vector<int> &J) {
   std::vector<uint64_t> r;
   if (O.cxx && (L.racy || L.size > (int)kMaxPromised)) unpromisedLoad = true;
   if (!O.cxx || readNoPromises || soloMask || L.racy || L.size > (int)kMaxPromised) return r;
+  uint32_t may = 0; // threads not started yet all count: S->spawners may not know yet who starts them
+  for (int u = 0; u < kMaxThreads; ++u) may |= (uint32_t)(u >= nthreads || mayWrite(u, self->id, self->vc.c[self->id])) << u;
+  noteAsked(L.addr, L.size, may);
   if (!promiseBudget(L) || (int)H.size() >= O.staleRepeat) {
     if (findSet(S->futures, L.addr, L.size, false)) S->capped |= CapStale;
     return r;
@@ -1603,16 +1863,81 @@ std::vector<int> joinable(const Loc &L, const std::vector<int> &H, F rmw) {
   return J;
 }
 
-bool certified(const Promise &p, int k);
+const CertEntry &certified(const Promise &p, int k);
+const CertEntry &certified(const Promise &p, uint64_t hash, uint32_t nch, uint32_t nev, int rtid, uint32_t ks, uint64_t lin);
 
-// A new promise that no thread can certify can never be kept, so the
-// execution is discarded now rather than at its end. A thread spawned later
-// is certified as its ancestor that exists now (see certified).
-void checkCertifiable(const Promise &p) {
+// Whether a is thread k, or spawned it (or an ancestor of it) after event ev.
+bool descends(int k, int a, int ev) {
+  while (k != a && k && T[k]->spawnEv > ev) k = S->events[T[k]->spawnEv].tid;
+  return k == a;
+}
+
+// Whether write id on L is the last early store that n still needs.
+bool meets(const Promise &p, Promise::Need &n, const Loc &L, int id) {
+  int u = W[id].tid, ev = p.rd[0].ev;
+  if (!descends(u, n.k, ev) && !descends(n.k, u, ev)) return false;
+  bool done = false;
+  for (auto &set : n.sets) {
+    std::erase_if(set, [&](const EarlyStore &e) {
+      return e.addr == L.addr && (int)e.size == L.size && e.val == W[id].val && pos(L, id) < pos(L, e.next);
+    });
+    done |= set.empty();
+  }
+  return done;
+}
+
+// Notes the result of certifying p for thread k, as of event ev.
+void addCert(Promise &p, int k, const CertEntry &c, int ev) {
+  if (c.res == 1) p.cannot |= 1u << k;
+  if (c.res != 3) return;
+  Promise::Need n{k, {}};
+  for (uint32_t i = 0; i < c.nsets; ++i) n.sets.emplace_back(c.sets[i].s, c.sets[i].s + c.sets[i].n);
+  for (auto &[a, L] : Locs)
+    for (int w : L->mo)
+      if (W[w].ev > ev && meets(p, n, *L, w)) return;
+  p.needs.push_back(std::move(n));
+}
+
+// The threads that wrote p's value in some execution, by id. All threads if
+// ids may differ between executions.
+uint32_t wroteIt(const Promise &p) {
+  uint32_t by = 0;
+  for (uint32_t s : S->spawners) by |= s;
+  return by & (by - 1) ? ~0u : writers(S->futures, p.L->addr, p.L->size, p.val);
+}
+
+// Certifies p for thread u.
+void certifyFor(Promise &p, int u) {
   const Reader &r = p.rd[0];
-  for (int u = 0; u < nthreads; ++u)
-    if (u != r.tid && mayWrite(u, r.tid, r.clk) && certified(p, u)) return;
-  finish(StRedundant, nullptr, "a promised value cannot be certified");
+  if (u != r.tid && wroteIt(p) >> u & 1 && mayWrite(u, r.tid, r.clk)) addCert(p, u, certified(p, u), r.ev);
+  else p.cannot |= 1u << u;
+}
+
+// Certifies a new promise for every thread that could keep it. Threads
+// spawned later are certified then. The state hash covers the results, so
+// states that differ in them stay apart. If no thread can keep it, the
+// execution is discarded now rather than at its end.
+void certifyNew(Promise &p) {
+  const Reader &r = p.rd[0];
+  bool any = false, later = false;
+  for (int u = 0; u < nthreads; ++u) {
+    certifyFor(p, u);
+    any |= !(p.cannot >> u & 1);
+  }
+  for (int u = nthreads; u < kMaxThreads; ++u) later |= wroteIt(p) >> u & 1 && mayWrite(u, r.tid, r.clk);
+  if (later)
+    for (int u = 0; u < nthreads; ++u) p.base += mix(T[u]->lin, u == r.tid ? r.nev : T[u]->nev);
+  if (!any && !later) finish(StRedundant, nullptr, "a promised value cannot be certified");
+}
+
+bool mayKeep(const Promise &p, int k) {
+  return !(p.cannot >> k & 1) && std::none_of(p.needs.begin(), p.needs.end(), [&](const Promise::Need &n) { return n.k == k; });
+}
+
+// The current thread made write id: it may be an early store that promises need.
+void madeEarly(const Loc &L, int id) {
+  for (Promise &p : Promises)
+    std::erase_if(p.needs, [&](Promise::Need &n) { return meets(p, n, L, id); });
 }
 
 // The current access reads v from promise k, or from a new promise if k < 0.
@@ -1632,9 +1957,8 @@ int readPromise(Loc &L, const std::vector<int> &H, int k, uint64_t v, int order,
   }
   for (int j : H)
     if (j != k) Promises[k].before.push_back({Promises[j].id, fresh});
-  auto &lr = t.lastRead[L.addr];
-  lr = {v, S->events[ev].src, lr.stale + 1, -1, t.curStk, t.wsig, ++t.nstale};
-  if (fresh) checkCertifiable(Promises[k]);
+  t.spin.readPromised(L.addr, v, S->events[ev].src);
+  if (fresh) certifyNew(Promises[k]);
   return k;
 }
 
@@ -1763,31 +2087,72 @@ bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
 // No out-of-thin-air values, as in the promising semantics. The thread that
 // writes p's value must have been able to promise it at p's first read. So it
 // must write the value when it runs alone from there, with the threads it
-// spawns. A thread spawned after that read counts through its ancestor that
-// existed. The parent finds out by replaying to the read (see certify), and
-// caches the answer.
-bool certified(const Promise &p, int k) {
+// spawns. If it was spawned after that read, its ancestor that existed runs
+// until it spawns it. The parent finds out by replaying to the read (see
+// certify), and caches the answer.
+//
+// The promising semantics asks for this in every memory that other threads
+// could leave behind. They may have taken every place before an existing
+// store. So the thread makes its stores after all existing ones. It may make
+// one earlier only if it could promise that store too (see EarlyStore).
+const CertEntry &certified(const Promise &p, int k) {
+  static const CertEntry fails{0, 1, 0, {}};
   const Reader &r = p.rd[0];
+  uint64_t lin = T[k]->lin;
   while (k && T[k]->spawnEv > r.ev) k = S->events[T[k]->spawnEv].tid;
-  if (k == r.tid) return false;
-  uint64_t key = mix(mix(r.h, r.tid | (uint64_t)r.nev << 8 | (uint64_t)k << 40), mix(mix(p.L->addr, p.L->size), p.val)) | 1;
+  return k == r.tid ? fails : certified(p, r.h, r.nch, r.nev, r.tid, 1u << k, lin);
+}
+
+const CertEntry &certified(const Promise &p, uint64_t hash, uint32_t nch, uint32_t nev, int rtid, uint32_t ks, uint64_t lin) {
+  uint64_t key = mix(mix(mix(hash, lin), rtid | (uint64_t)nev << 8 | (uint64_t)ks << 40), mix(mix(p.L->addr, p.L->size), p.val)) | 1;
   for (uint32_t i = key % kMaxCerts, n = 0; n < kMaxCerts && S->certs[i].key; ++n, i = (i + 1) % kMaxCerts)
-    if (S->certs[i].key == key) return S->certs[i].res == 2;
-  S->certReq = {key, r.nch, r.nev, r.tid, k, p.L->addr, p.val, (uint32_t)p.L->size};
+    if (S->certs[i].key == key) return S->certs[i];
+  S->certReq = {key, nch, nev, rtid, ks, lin, p.L->addr, p.val, (uint32_t)p.L->size};
   finish(StCert, nullptr, "a promise needs certification");
 }
 
-// Certifying, at the promise's first read. The reading thread stops. Only the
-// writing thread and the threads it spawns run on, without promises.
-[[noreturn]] void startSolo() {
+// Certifying: only the writing thread and the threads it spawns run on,
+// without promises.
+void runSolo() {
   Promises.clear();
   heldVals.clear();
   heldReach.clear();
   deferred.clear();
-  soloMask = 1 << S->certReq.ktid;
+  soloMask = S->certReq.mask;
+  soloWrites = W.size();
+}
+
+// At the promise's first read, the reading thread stops.
+[[noreturn]] void startSolo() {
+  runSolo();
   self->st = Blocked;
   self->wait = WParked;
   for (;;) pickNext(false);
+}
+
+// The promising semantics certifies a thread's promises again after each of
+// its steps, before other threads run. Called before the current thread's next
+// step. A step without a choice that reads nothing new cannot matter: the
+// earlier certification ran through it.
+void recertify() {
+  Thread &t = *self;
+  const CertReq &q = S->certReq;
+  if (S->certifying && q.mask >> t.id & 1 && t.id == q.rtid && t.nev == q.nev && S->nchoices == q.n0) return runSolo();
+  for (Promise &p : Promises) {
+    int ev = p.rd[0].ev;
+    if (p.cannot >> t.id & 1 || !mayWrite(t.id, p.rd[0].tid, p.rd[0].clk)) continue;
+    bool check = t.branched;
+    auto news = [&](int from) { return from >= ev && S->events[from].tid != t.id; };
+    for (uint32_t e = std::max<uint32_t>(t.certEv, ev); e < S->nevents && !check; ++e)
+      check = S->events[e].tid == t.id && (news(S->events[e].rf) || news(S->events[e].sync));
+    if (!check) continue;
+    uint32_t ks = 0;
+    for (int u = 0; u < nthreads; ++u)
+      if (descends(u, t.id, ev)) ks |= 1u << u;
+    addCert(p, t.id, certified(p, choiceHash, S->nchoices, t.nev, t.id, ks, t.lin), S->nevents);
+  }
+  t.branched = false;
+  t.certEv = S->nevents;
 }
 
 // Write id provides the value of the open promises on L it fits; keeping
@@ -1838,7 +2203,7 @@ void fulfill(Loc &L, int id) {
       readers(p);
       fits = syncs(false);
     }
-    if (!fits || !certified(p, w.tid) || choose(2, ChMo)) { ++i; continue; }
+    if (!fits || !mayKeep(p, w.tid) || choose(2, ChMo)) { ++i; continue; }
     if (p.adj) W[id].rmwTaken = true;
     if (w.relEv >= 0) {
       syncs(true);
@@ -1875,7 +2240,7 @@ void fulfill(Loc &L, int id) {
 int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = false, int rp = -1) {
   Thread &t = *self;
   const CertReq &q = S->certReq;
-  if (soloMask && L.addr == q.addr && L.size == (int)q.size && mask(v, L.size) == q.val) {
+  if (soloMask && t.lin == q.lin && L.addr == q.addr && L.size == (int)q.size && mask(v, L.size) == q.val) {
     S->certOk = true;
     finish(StOk, nullptr, "certified");
   }
@@ -1888,7 +2253,7 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = f
   w.dep = t.dep;
   w.dep.c[t.id] = ev + 1;
   if (isRel(order)) { w.msg = t.vc; w.relEv = ev; }
-  else if (t.hasFenceRel) { w.msg = t.fenceRel; w.relEv = t.fenceRelEv; }
+  else { w.msg = t.fenceRel; w.relEv = t.fenceRelEv; }
   if (rmwOf >= 0) {
     // Release sequence: an RMW passes on what the write it read released.
     w.msg.join(W[rmwOf].msg);
@@ -1899,12 +2264,7 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = f
   // Writes that change the newest value end a spin, unless they restore the
   // writer's earlier state. Plain writes count only through a later atomic
   // write or unlock, which others must see first.
-  bool restored = false;
-  if (w.val != prevNewest) {
-    t.wsig += mix(L.addr, w.val) - mix(L.addr, prevNewest);
-    restored = std::count(t.sigs, t.sigs + 8, t.wsig);
-    t.sigs[t.nsig++ % 8] = t.wsig;
-  }
+  bool restored = w.val != prevNewest && t.spin.wrote(L.addr, w.val, prevNewest);
   W.push_back(w);
   int id = W.size() - 1;
   int n = L.mo.size(), p = rmwOf >= 0 ? pos(L, rmwOf) + 1 : n;
@@ -1914,11 +2274,19 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = f
     for (int q = hi; q > lo; --q)
       if ((q == n || !W[L.mo[q - 1]].rmwTaken) && writeFits(L, H, q)) ps.push_back(q);
     if (ps.empty()) finish(StRedundant, nullptr, "no place in modification order fits the promises");
+    auto next = [&](int q) { return std::find_if(L.mo.begin() + q, L.mo.end(), [](int w) { return w < soloWrites; }); };
+    if (soloMask && !S->certEarly && std::erase_if(ps, [&](int q) { return next(q) != L.mo.end(); })) S->earlySkipped = true;
     p = ps[choose(ps.size(), ChMo)];
+    if (soloMask && next(p) != L.mo.end()) {
+      EarlySet &e = S->early;
+      if (e.n < kMaxEarly) e.s[e.n] = {L.addr, W[id].val, (uint32_t)L.size, (uint32_t)*next(p)};
+      ++e.n;
+    }
   }
   L.mo.insert(L.mo.begin() + p, id);
   Ops.back().ww = id;
   boundBy(L, H, id);
+  madeEarly(L, id);
   if (rp >= 0) Promises[rp].adj = true;
   // A promise needs a writer that may depend on its read, and not a release (ownRelease).
   if (t.inEv >= 0 && !isRel(order)) noteValue(L, W[id].val, t.id);
@@ -2227,12 +2595,10 @@ void plainWriteLocs(uintptr_t a, uint64_t n, int ev) {
   for (; it != Locs.end() && it->first < a + n; ++it) {
     Loc &L = *it->second;
     if (L.addr + L.size <= a) continue;
-    uint64_t v = 0;
-    memcpy(&v, (void *)L.addr, L.size); // real memory already holds the new bytes
     WriteRec w;
     w.tid = self->id;
     w.clk = self->vc.c[self->id];
-    w.val = v;
+    w.val = toVal((void *)L.addr, L.size); // real memory already holds the new bytes
     w.ev = ev;
     W.push_back(w);
     L.mo.push_back(W.size() - 1);
@@ -2242,12 +2608,7 @@ void plainWriteLocs(uintptr_t a, uint64_t n, int ev) {
 
 void eraseLocs(uintptr_t a, uint64_t n) {
   auto it = Locs.lower_bound(a);
-  while (it != Locs.end() && it->first < a + n) {
-    LocById[it->second->id] = nullptr;
-    it = Locs.erase(it);
-  }
-  LocById.erase(std::remove(LocById.begin(), LocById.end(), nullptr), LocById.end());
-  for (size_t i = 0; i < LocById.size(); ++i) LocById[i]->id = i;
+  while (it != Locs.end() && it->first < a + n) it = Locs.erase(it);
 }
 
 void eraseRange(uintptr_t a, uint64_t n) {
@@ -2270,7 +2631,7 @@ bool mixedLoad(uintptr_t a, uint64_t n, int order, void *out, const char *src) {
   Loc *o = findOverlap(a, n);
   if (!o || o->racy) return false;
   access(a, n, false, true, src);
-  self->curStk = stackHash();
+  self->spin.now.stack = stackHash();
   for (it = Locs.lower_bound(overlapFrom(a)); it != Locs.end() && it->first < a + n; ++it) {
     Loc &L = *it->second;
     if (L.addr + L.size <= a || L.racy) continue;
@@ -2377,7 +2738,11 @@ void ntPerform(size_t i) {
   Thread &t = *self;
   auto hits = [](const Thread::NtStore &x, uintptr_t a, uint64_t n) { return x.a < a + n && a < x.a + x.bytes.size(); };
   for (size_t j = 0; j < i; ++j)
-    if (hits(t.nt[j], t.nt[i].a, t.nt[i].bytes.size())) { ntPerform(j); return ntPerform(i - 1); }
+    if (hits(t.nt[j], t.nt[i].a, t.nt[i].bytes.size())) { // first the older ones to the same bytes, all before i
+      size_t n = t.nt.size();
+      ntPerform(j);
+      return ntPerform(i - (n - t.nt.size()));
+    }
   Thread::NtStore x = std::move(t.nt[i]);
   t.nt.erase(t.nt.begin() + i);
   int racy = t.racy;
@@ -2398,7 +2763,7 @@ void ntBefore(uintptr_t a, uint64_t n, uintptr_t a2 = 0, uint64_t n2 = 0) {
   for (size_t i = 0; i < t.nt.size();) {
     const auto &x = t.nt[i];
     uintptr_t e = x.a + x.bytes.size();
-    if ((x.a < a + n && a < e) || (x.a < a2 + n2 && a2 < e)) ntPerform(i);
+    if ((x.a < a + n && a < e) || (x.a < a2 + n2 && a2 < e)) ntPerform(i), i = 0; // may perform older ones too
     else ++i;
   }
   for (uint32_t k; !t.nt.empty() && (k = choose(t.nt.size() + 1, ChNt));) ntPerform(k - 1);
@@ -2477,7 +2842,7 @@ void *trampoline(void *p) {
   Thread *t = (Thread *)p;
   self = t;
   t->stackTop = (char *)__builtin_frame_address(0);
-  waitTurn(t->id);
+  waitFirstTurn();
   // glibc reuses the stacks (with their static TLS) of threads that have
   // ended, after they have exited: to this thread they are new memory.
   pthread_attr_t at;
@@ -2490,9 +2855,10 @@ void *trampoline(void *p) {
   int ev = logEv(EvStart, Relaxed, nullptr, 0, 0, 0, nullptr);
   S->events[ev].sync = t->spawnEv;
   // Registered first, so it runs last of the thread's thread_local
-  // destructors: their effects come before the thread ends.
+  // destructors: their effects come before the thread ends. With one kernel
+  // thread it does not return.
   __cxa_thread_atexit_impl([](void *) { threadExit(); }, nullptr, &__dso_handle);
-  return t->fn(t->arg);
+  return t->ret = t->fn(t->arg);
 }
 
 // Newest first: handles of joined threads are reused.
@@ -2522,16 +2888,21 @@ int mutexLock(const void *m, const char *src, bool recursive = false, bool tryOn
   return 0;
 }
 
+// obj was unlocked, posted or initialized: the threads waiting for it try again.
+void wakeWaiters(const void *obj) {
+  for (int i = 0; i < nthreads; ++i)
+    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == obj) wake(T[i]);
+  progress();
+}
+
 void mutexUnlock(const void *m, const char *src) {
   MutexState &M = Mx[m];
   if (M.owner == self->id && --M.count > 0) return;
   M.relEv = logEv(EvUnlock, Release, nullptr, (uintptr_t)m, sizeof(pthread_mutex_t), 0, src);
   M.rel = self->vc;
-  self->vc.c[self->id]++;
   M.owner = -1;
-  for (int i = 0; i < nthreads; ++i)
-    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == m) wake(T[i]);
-  progress();
+  self->vc.c[self->id]++;
+  wakeWaiters(m);
 }
 
 struct Test { const char *name; void (*fn)(); };
@@ -2554,6 +2925,7 @@ void onSignal(int sig) {
 }
 
 [[noreturn]] void runChild(const Test &t, int outFd) {
+  endWithExplorer();
   curTest = t.name;
   dup2(outFd, 1);
   dup2(outFd, 2);
@@ -2722,11 +3094,13 @@ double now() {
 }
 
 // --model c++: merges the values found in this round into those offered;
-// true if any are new.
+// true if some load could take a new one. If none could, another round would
+// only repeat this one.
 bool mergeFutures() {
   bool grew = false;
   for (const FutureSet &f : S->newFutures)
-    for (uint32_t i = 0; f.addr && i < f.n; ++i) grew |= addValue(S->futures, f.addr, f.size, f.vals[i], f.tids[i]);
+    for (uint32_t i = 0; f.addr && i < f.n; ++i)
+      grew |= addValue(S->futures, f.addr, f.size, f.vals[i], f.tids[i]) && isAsked(f.addr, f.size, f.tids[i]);
   memset(S->newFutures, 0, sizeof S->newFutures);
   return grew;
 }
@@ -2764,30 +3138,61 @@ void unconfirmed() {
 char *runBase;
 constexpr size_t kRunDepth = 1 << 20; // below main's frame
 
+// Children that ended, or will at once, for runOne to wait for. Not on the
+// heap (see certify).
+pid_t exiting[64];
+int nexiting;
+void reapLater(pid_t p) {
+  if (nexiting < 64) exiting[nexiting++] = p;
+  else waitpid(p, nullptr, 0);
+}
+
+void dropSnaps(uint32_t depth) { // those taken at choice `depth` or later
+  for (; S->nsnaps && S->snaps[S->nsnaps - 1].depth >= depth; --S->nsnaps) {
+    kill(S->snaps[S->nsnaps - 1].pid, SIGKILL);
+    reapLater(S->snaps[S->nsnaps - 1].pid);
+  }
+}
+
+// Starts the next run from the deepest snapshot on its path. -1: there is none.
+pid_t startFromSnap() {
+  for (; S->ndead; --S->ndead) waitpid(S->dead[S->ndead - 1], nullptr, 0);
+  uint32_t end = S->certifying ? S->certReq.n0 : S->prefixLen, k = S->nsnaps;
+  if (!S->certifying) dropSnaps(end), k = S->nsnaps;
+  while (k && S->snaps[k - 1].depth >= end) --k;
+  // Something else, such as the kernel when memory runs out, may have killed a copy.
+  auto gone = [&] {
+    if (waitpid(S->snaps[k - 1].pid, nullptr, WNOHANG) == 0) return false;
+    std::copy(S->snaps + k, S->snaps + S->nsnaps--, S->snaps + k - 1);
+    return true;
+  };
+  while (k && gone()) --k;
+  if (!k) return -1;
+  Snap s = S->snaps[k - 1];
+  const Choice &c = S->choices[s.depth];
+  if (!S->certifying && s.depth + 1 == end && c.idx + 1 == c.count) { // the last run that needs it
+    --S->nsnaps;
+    setFlag(&S->go[s.slot], GoRun);
+    return s.pid;
+  }
+  S->runner = 0;
+  setFlag(&S->go[s.slot], GoFork);
+  while (!__atomic_load_n(&S->runner, __ATOMIC_ACQUIRE)) {
+    timespec second{1, 0};
+    rawCall(SYS_futex, (long)&S->runner, FUTEX_WAIT, 0, (long)&second);
+    if (!S->runner && gone()) return -1;
+  }
+  return S->runner;
+}
+
 void runOne(const Test &t, int outFd) {
-  S->nchoices = 0;
-  S->status = StError;
-  S->msg[0] = 0;
-  S->failSrc = nullptr;
-  S->failEvent = -1;
-  S->raceTid = -1;
-  S->raceSrc = nullptr;
-  S->nevents = S->nlocs = 0;
-  S->steps = 0;
-  S->certOk = false;
-  S->ignoredNow = 0;
-  S->ignoredDrop = false;
-  S->obs.n = 0;
-  S->promisesOpen = false;
+  static_cast<ExecOut &>(*S) = {};
+  S->explorer = getpid();
   ftruncate(outFd, 0);
   fflush(stdout);
-  // Children that signalled done and may still be exiting. Not on the heap
-  // (see certify).
-  static pid_t exiting[64];
-  static int nexiting;
   if (doneFd[0] < 0 && pipe2(doneFd, O_NONBLOCK) != 0) doneFd[0] = doneFd[1] = -1;
   for (int i = 0; i < nexiting;)
-    if (waitpid(exiting[i], nullptr, nexiting == 64 ? 0 : WNOHANG) != 0) exiting[i] = exiting[--nexiting];
+    if (waitpid(exiting[i], nullptr, WNOHANG) != 0) exiting[i] = exiting[--nexiting];
     else ++i;
   char *frame = (char *)__builtin_frame_address(0);
   if (frame <= runBase) {
@@ -2797,8 +3202,8 @@ void runOne(const Test &t, int outFd) {
   }
   volatile char *pad = (char *)alloca(frame - runBase);
   pad[0] = 0;
-  pid_t pid = fork();
-  if (pid == 0) runChild(t, outFd);
+  pid_t pid = startFromSnap();
+  if (pid < 0 && (pid = fork()) == 0) runChild(t, outFd);
   // Pids from other children (one killed just after it wrote) are skipped.
   auto doneNow = [&] {
     bool mine = false;
@@ -2825,7 +3230,7 @@ void runOne(const Test &t, int outFd) {
       return;
     }
     if (done) {
-      exiting[nexiting++] = pid;
+      reapLater(pid);
       if (S->status == StError && S->msg[0] == 0) snprintf(S->msg, sizeof S->msg, "execution signalled its end without a result");
       return;
     }
@@ -2840,11 +3245,28 @@ void runOne(const Test &t, int outFd) {
   }
 }
 
+// Adds a set of early stores with which a certification succeeded. False if
+// it succeeded without any, or if the set does not fit.
+bool addEarlySet(CertEntry &c, const EarlySet &a) {
+  if (!a.n || a.n > kMaxEarly) return false;
+  auto has = [](const EarlySet &s, const EarlyStore &x) {
+    return std::any_of(s.s, s.s + s.n, [&](const EarlyStore &y) { return !memcmp(&x, &y, sizeof x); });
+  };
+  for (uint32_t i = 0; i < c.nsets; ++i)
+    if (std::all_of(c.sets[i].s, c.sets[i].s + c.sets[i].n, [&](const EarlyStore &x) { return has(a, x); })) return true;
+  if (c.nsets == kMaxEarlySets) return false;
+  c.sets[c.nsets++] = a;
+  return true;
+}
+
 // Decides the certification an execution stopped for after `stopped`
 // choices (see certified): replays the choices before the promise's first
 // read, then searches the writing thread's own choices.
+// The stopped execution then runs again. The states it recorded do not count
+// as explored.
 void certify(const Test &t, int outFd, uint32_t stopped) {
   const CertReq q = S->certReq;
+  S->checkedTo = S->checkedAt;
   // Not on the heap: children inherit the explorer's heap layout, and
   // addresses identify locations across executions.
   static Choice saved[kMaxChoices];
@@ -2852,22 +3274,33 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
   uint8_t capped = S->capped;
   bool boundHit = S->boundHit, nondet = S->nondeterministic;
   uint64_t hbChecks = S->hbChecks;
-  bool ok = false;
+  CertEntry e{q.key, 1, 0, {}};
   S->certifying = true;
   S->random = false;
-  S->prefixLen = q.n0;
+  S->earlySkipped = false;
   ++certifications;
-  for (int runs = 0;; ++runs) {
-    if (runs == kCertRuns) { capped |= CapCert; break; }
-    runOne(t, outFd);
-    ++certRuns;
-    if ((ok = S->certOk)) break;
-    int i = (int)S->nchoices - 1;
-    while (i >= (int)q.n0 && S->choices[i].idx + 1 >= S->choices[i].count) --i;
-    if (i < (int)q.n0) break;
-    S->choices[i].idx++;
-    S->prefixLen = i + 1;
+  // First without early stores. If that fails, with them: every set that
+  // works, or no condition if there are too many.
+  for (int early = 0; early < 2 && e.res == 1 && (!early || S->earlySkipped); ++early) {
+    S->certEarly = early;
+    S->prefixLen = q.n0;
+    for (int runs = 0;; ++runs) {
+      if (runs == kCertRuns) {
+        if (e.nsets) e.res = 2;
+        else if (early || !S->earlySkipped) capped |= CapCert;
+        break;
+      }
+      runOne(t, outFd);
+      ++certRuns;
+      if (S->certOk && !addEarlySet(e, S->early)) { e.res = 2; break; }
+      int i = (int)S->nchoices - 1;
+      while (i >= (int)q.n0 && S->choices[i].idx + 1 >= S->choices[i].count) --i;
+      if (i < (int)q.n0) break;
+      S->choices[i].idx++;
+      S->prefixLen = i + 1;
+    }
   }
+  if (e.res == 1 && e.nsets) e.res = 3;
   S->certifying = false;
   S->capped = capped;
   S->boundHit = boundHit;
@@ -2876,7 +3309,7 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
   std::copy(saved, saved + (stopped - q.n0), S->choices + q.n0);
   for (uint32_t i = q.key % kMaxCerts, n = 0;; ++n, i = (i + 1) % kMaxCerts) {
     if (n == kMaxCerts) { memset(S->certs, 0, sizeof S->certs); n = 0; }
-    if (!S->certs[i].key) { S->certs[i] = {q.key, (uint8_t)(ok ? 2 : 1)}; break; }
+    if (!S->certs[i].key) { S->certs[i] = e; break; }
   }
 }
 
@@ -2999,6 +3432,7 @@ void donate(uint32_t &floor) {
   memset(discarded, 0, sizeof discarded);
   uint32_t floor;
   while (takeItem(floor)) {
+    dropSnaps(0);
     S->prefixLen = floor;
     for (;;) {
       for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= C->spawners[k].load(std::memory_order_relaxed);
@@ -3010,6 +3444,7 @@ void donate(uint32_t &floor) {
         S->prefixLen = stopped;
         continue;
       }
+      S->checkedTo = 0;
       ++C->runs;
       if (S->status != StRedundant || S->ignoredDrop)
         for (size_t k = 0; k < O.ignore.size(); ++k) S->ignored[k] += S->ignoredNow >> k & 1;
@@ -3093,6 +3528,9 @@ void mergeWorker(const Shared &w) {
     }
   for (const FutureSet &f : w.newFutures)
     for (uint32_t i = 0; f.addr && i < f.n; ++i) addValue(S->newFutures, f.addr, f.size, f.vals[i], f.tids[i]);
+  for (const Asked &x : w.asked)
+    if (x.addr) noteAsked(x.addr, x.size, x.tids);
+  S->askedFull |= w.askedFull;
   for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= w.spawners[k];
 }
 
@@ -3109,7 +3547,7 @@ struct Checkpoint {
   uint64_t certRuns, certifications;
   uint32_t nitems, poolUsed;
 };
-constexpr char kMagic[8] = "adbgck1";
+constexpr char kMagic[8] = "adbgck3";
 int ckDone = -2;
 bool ckHit = true;
 bool resuming;
@@ -3263,9 +3701,11 @@ void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
       return;
     }
     if (failed >= 0) {
-      uint64_t hb = S->hbChecks;
+      uint64_t hb = S->hbChecks, ignored[kMaxIgnore];
+      memcpy(ignored, S->ignored, sizeof ignored);
       memcpy(S, Sw[failed], sizeof(Shared));
       S->hbChecks = hb;
+      memcpy(S->ignored, ignored, sizeof ignored);
       ftruncate(outFd, 0);
       pwrite(outFd, C->out[failed].out, C->out[failed].outLen, 0);
       r.failed = true;
@@ -3306,7 +3746,7 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
   if ((O.jobs > 1 || !O.checkpoint.empty()) && !S->random) return searchParallel(t, outFd, r, deadline);
   for (;;) {
     S->random = O.randomRuns > 0;
-    S->seed = O.seed * 1000003 + r.execs;
+    S->seed = O.seed * 1000003 + r.execs + r.redundant;
     runOne(t, outFd);
     if (S->status == StCert) { // certify, then run the same choices again
       uint32_t stopped = S->nchoices;
@@ -3314,6 +3754,7 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
       S->prefixLen = stopped;
       continue;
     }
+    S->checkedTo = 0;
     if (S->status != StRedundant || S->ignoredDrop) // count executions each --ignore spec matched
       for (size_t k = 0; k < O.ignore.size(); ++k) S->ignored[k] += S->ignoredNow >> k & 1;
     if (S->status == StRedundant) { // explored before, or no valid seq_cst order
@@ -3324,7 +3765,8 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
     else if (S->status != StOk && S->status != StRedundant) { r.failed = true; return; }
     if (S->random) {
       if (O.cxx) mergeFutures();
-      if (r.execs >= O.randomRuns) return;
+      if (r.execs >= O.randomRuns || r.execs + r.redundant >= O.maxExecs) return;
+      S->prefixLen = 0;
       continue;
     }
     int i = (int)S->nchoices - 1;
@@ -3343,20 +3785,9 @@ void search(const Test &t, int outFd, Search &r, double deadline) {
 
 // Returns true if the test passed.
 bool explore(const Test &t, int outFd) {
-  memset(S->covered, 0, sizeof S->covered);
-  memset(S->analysed, 0, sizeof S->analysed);
-  S->nreach = 0;
-  S->hbChecks = 0;
-  S->nondeterministic = false;
-  S->capped = 0;
-  memset(S->futures, 0, sizeof S->futures);
-  memset(S->wide, 0, sizeof S->wide);
-  memset(S->newFutures, 0, sizeof S->newFutures);
-  memset(S->spawners, 0, sizeof S->spawners);
-  memset(S->certs, 0, sizeof S->certs);
-  memset(S->ignored, 0, sizeof S->ignored);
-  S->noutcomes = 0;
-  S->outcomesFull = false;
+  memset(static_cast<TestOut *>(S), 0, sizeof(TestOut));
+  certRuns = certifications = 0;
+  memset(discarded, 0, sizeof discarded);
   // With --time, search with bound 0, 1, 2, ... until the budget is spent.
   double deadline = O.timeSec > 0 ? now() + O.timeSec : 0;
   if (deadline) O.bound = 0;
@@ -3414,6 +3845,7 @@ bool explore(const Test &t, int outFd) {
     if (on) lim += (lim.empty() ? "" : ", ") + s, limits.push_back(s);
   };
   add(hit, std::to_string(done) + " preemptions");
+  add(r.pruned, std::to_string(O.maxSteps) + " operations per execution (--max-steps)");
   add(S->capped & CapStale, std::to_string(O.staleRepeat) + " stale reads in a row (--stale-repeat)");
   add(S->capped & CapSpurious, std::to_string(O.spurious) + " spurious CAS failures or wakeups in a row (--spurious)");
   add(S->capped & CapSpin, std::to_string(kSpinCap) + " continued spin loop iterations");
@@ -3514,8 +3946,62 @@ void __adbg_racy(int enter) {
   if (self) self->racy += enter ? 1 : -1;
 }
 
+} // extern "C"
+
+// What an atomic access does with the value it reads.
+struct ReadUse {
+  enum { Load, Rmw, Cas } kind;
+  uint64_t expected = 0;             // of a CAS
+  const Spin::Retry *weak = nullptr; // of a weak CAS: its spurious failures so far
+  bool writes(uint64_t v) const { return kind == Rmw || (kind == Cas && v == expected); }
+};
+
+struct ReadChoice {
+  int w;       // the write read, -1: a promised value
+  uint64_t val;
+  int promise; // the open promise that gives val, -1: a new one
+  bool writes; // an RMW, or a CAS that succeeds
+};
+
+// Chooses what the current access reads, after the promises H on L. A write
+// that an RMW has read is not read by another.
+static ReadChoice chooseRead(Loc &L, const std::vector<int> &H, const ReadUse &use, const char *src) {
+  std::vector<ReadChoice> r;
+  bool maySpurious = use.weak && use.weak->n < O.spurious;
+  auto add = [&](int w, uint64_t v, int promise, bool taken) {
+    bool writes = use.writes(v);
+    if (writes && !taken) r.push_back({w, v, promise, true});
+    if (!writes || maySpurious) r.push_back({w, v, promise, false});
+  };
+  auto c = candidates(L, src, [&](int w) { return use.kind != ReadUse::Rmw || !W[w].rmwTaken; });
+  std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
+  // candidates has updated spin.now. A retry with nothing changed loses nothing.
+  bool repeat = use.weak && use.weak->n && use.weak->at == self->spin.now;
+  for (int w : c) {
+    if (use.weak && !maySpurious && !repeat && W[w].val == use.expected) S->capped |= CapSpurious;
+    add(w, W[w].val, -1, W[w].rmwTaken);
+  }
+  auto J = joinable(L, H, [&](int k) { return use.writes(Promises[k].val); });
+  // A taken write can only be read without writing: a promise may still give its value.
+  std::erase_if(c, [&](int w) { return use.writes(W[w].val) && W[w].rmwTaken; });
+  for (uint64_t v : futureVals(L, H, c, J)) add(-1, v, -1, false);
+  for (int j : J) add(-1, Promises[j].val, j, false);
+  if (r.empty()) finish(StRedundant, nullptr, "no write fits the promises");
+  return r[choose(r.size(), ChRead)];
+}
+
+// Performs the chosen read as event ev. Returns the promise read, or -1.
+static int performRead(Loc &L, const std::vector<int> &H, const ReadChoice &c, int order, int ev, const char *src) {
+  if (c.w < 0) return readPromise(L, H, c.promise, c.val, order, ev);
+  boundBy(L, H, c.w);
+  applyRead(L, c.w, order, ev, src);
+  return -1;
+}
+
+extern "C" {
+
 void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
-  int bits = order >> 8;
+  int bits = order >> kReadBitsShift;
   order &= 0xff;
   if (!active()) { memcpy(out, p, n); return; }
   ntBefore((uintptr_t)p, n);
@@ -3526,29 +4012,11 @@ void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
   Loc &L = atomicLoc((uintptr_t)p, n, src);
   access((uintptr_t)p, n, false, true, src);
   auto H = promisesBefore(L);
-  auto c = candidates(L, src, [](int) { return true; });
-  std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
-  auto J = joinable(L, H, [](int) { return false; });
-  auto fut = futureVals(L, H, c, J);
-  uint32_t m = c.size() + fut.size() + J.size();
-  if (!m) finish(StRedundant, nullptr, "no write fits the promises");
-  uint32_t k = choose(m, ChRead);
-  if (k >= c.size()) {
-    bool fresh = k < c.size() + fut.size();
-    int j = fresh ? -1 : J[k - c.size() - fut.size()];
-    uint64_t v = fresh ? fut[k - c.size()] : Promises[j].val;
-    int ev = logEv(EvLoad, order, &L, (uintptr_t)p, n, v, src);
-    readPromise(L, H, j, v, order, ev);
-    opDone();
-    fromVal(out, v, n);
-    return hbPost(src);
-  }
-  int w = c[k];
-  boundBy(L, H, w);
-  int ev = logEv(EvLoad, order, &L, (uintptr_t)p, n, W[w].val, src);
-  applyRead(L, w, order, ev, src);
+  auto c = chooseRead(L, H, {ReadUse::Load}, src);
+  int ev = logEv(EvLoad, order, &L, (uintptr_t)p, n, c.val, src);
+  performRead(L, H, c, order, ev, src);
   opDone();
-  fromVal(out, W[w].val, n);
+  fromVal(out, c.val, n);
   hbPost(src);
 }
 
@@ -3570,32 +4038,33 @@ static uint64_t rmwApply(int op, uint64_t old, uint64_t v, int n) {
   auto sx = [n](uint64_t x) { int s = 64 - 8 * n; return (int64_t)(x << s) >> s; };
   auto fp = [&](auto f) -> uint64_t {
     if (n == 4) { float a, b; uint32_t o = old, w = v; memcpy(&a, &o, 4); memcpy(&b, &w, 4); float r = f(a, b); uint32_t x; memcpy(&x, &r, 4); return x; }
+    if (n != 8) finish(StError, nullptr, "unsupported atomic arithmetic on a %d-byte floating-point type", n);
     double a, b, r; memcpy(&a, &old, 8); memcpy(&b, &v, 8); r = f(a, b); uint64_t x; memcpy(&x, &r, 8); return x;
   };
-  switch (op) { // llvm::AtomicRMWInst::BinOp
-  case 0: return v;
-  case 1: return old + v;
-  case 2: return old - v;
-  case 3: return old & v;
-  case 4: return ~(old & v);
-  case 5: return old | v;
-  case 6: return old ^ v;
-  case 7: return sx(old) > sx(v) ? old : v;
-  case 8: return sx(old) < sx(v) ? old : v;
-  case 9: return mask(old, n) > mask(v, n) ? old : v;
-  case 10: return mask(old, n) < mask(v, n) ? old : v;
-  case 11: return fp([](auto a, auto b) { return a + b; });
-  case 12: return fp([](auto a, auto b) { return a - b; });
-  case 13: return fp([](auto a, auto b) { return a > b ? a : b; });
-  case 14: return fp([](auto a, auto b) { return a < b ? a : b; });
+  switch (op) {
+  case RmwXchg: return v;
+  case RmwAdd: return old + v;
+  case RmwSub: return old - v;
+  case RmwAnd: return old & v;
+  case RmwNand: return ~(old & v);
+  case RmwOr: return old | v;
+  case RmwXor: return old ^ v;
+  case RmwMax: return sx(old) > sx(v) ? old : v;
+  case RmwMin: return sx(old) < sx(v) ? old : v;
+  case RmwUMax: return mask(old, n) > mask(v, n) ? old : v;
+  case RmwUMin: return mask(old, n) < mask(v, n) ? old : v;
+  case RmwFAdd: return fp([](auto a, auto b) { return a + b; });
+  case RmwFSub: return fp([](auto a, auto b) { return a - b; });
+  case RmwFMax: return fp([](auto a, auto b) { return a > b ? a : b; });
+  case RmwFMin: return fp([](auto a, auto b) { return a < b ? a : b; });
   }
   finish(StError, nullptr, "unsupported atomic read-modify-write operation %d", op);
 }
 
 void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, const char *src) {
-  int bits = order >> 8;
+  int bits = order >> kReadBitsShift;
   order &= 0xff;
-  if (n > 8 && op != 0) finish(StError, src, "unsupported %lu-byte atomic read-modify-write", (unsigned long)n);
+  if (n > 8 && op != RmwXchg) finish(StError, src, "unsupported %lu-byte atomic read-modify-write", (unsigned long)n);
   if (!active()) {
     if (n > 8) { memcpy(out, p, n); memcpy(p, in, n); return; }
     uint64_t v = 0, old = 0;
@@ -3606,41 +4075,26 @@ void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, con
     memcpy(out, &old, n);
     return;
   }
-  uint64_t v = toVal(in, n), old;
+  uint64_t v = toVal(in, n);
   sched();
   analysedRead(bits, src);
   hbPre(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
   access((uintptr_t)p, n, true, true, src);
-  // An RMW reads any write no other RMW has read, and is placed after it.
   auto H = promisesBefore(L);
-  auto c = candidates(L, src, [](int w) { return !W[w].rmwTaken; });
-  std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
-  auto J = joinable(L, H, [](int) { return true; });
-  auto fut = futureVals(L, H, c, J);
-  uint32_t m = c.size() + fut.size() + J.size();
-  if (!m) finish(StRedundant, nullptr, "no write fits the promises");
-  uint32_t k = choose(m, ChRead);
-  bool fresh = k < c.size() + fut.size();
-  int j = k < c.size() || fresh ? -1 : J[k - c.size() - fut.size()];
-  old = k < c.size() ? W[c[k]].val : fresh ? fut[k - c.size()] : Promises[j].val;
-  uint64_t nv = mask(rmwApply(op, old, v, n), n);
+  auto c = chooseRead(L, H, {ReadUse::Rmw}, src);
+  uint64_t nv = mask(rmwApply(op, c.val, v, n), n);
   int ev = logEv(EvRmw, order, &L, (uintptr_t)p, n, nv, src);
-  S->events[ev].old = old;
-  if (k < c.size()) {
-    boundBy(L, H, c[k]);
-    applyRead(L, c[k], order, ev, src);
-    insertWrite(L, nv, order, ev, c[k]);
-  } else {
-    insertWrite(L, nv, order, ev, -1, false, readPromise(L, H, j, old, order, ev));
-  }
+  S->events[ev].old = c.val;
+  int promise = performRead(L, H, c, order, ev, src);
+  insertWrite(L, nv, order, ev, c.w, false, promise);
   opDone();
-  fromVal(out, old, n);
+  fromVal(out, c.val, n);
   hbPost(src);
 }
 
 int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, void *desp, void *out, const char *src) {
-  int bits = succ >> 8;
+  int bits = succ >> kReadBitsShift;
   succ &= 0xff;
   if (!active()) {
     bool ok = !memcmp(p, expp, n);
@@ -3653,61 +4107,20 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   analysedRead(bits, src);
   hbPre(src);
   Loc &L = atomicLoc((uintptr_t)p, n, src);
-  // A matching write no other RMW has read: success, or for a weak CAS a
-  // spurious failure (bounded per site). Any other write: failure.
-  std::vector<std::pair<int, bool>> opts; // (write, success)
+  auto &sp = self->spin.spurious[src];
   auto H = promisesBefore(L);
-  auto c = candidates(L, src, [](int) { return true; });
-  std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
-  auto &sp = self->spurious[src];
-  bool repeat = sp.n && sp.stk == self->curStk && sp.nw == self->wsig; // retry with nothing changed
-  for (int w : c) {
-    bool match = W[w].val == e;
-    if (match && !W[w].rmwTaken) opts.push_back({w, true});
-    if (!match || (weak && sp.n < O.spurious)) opts.push_back({w, false});
-    else if (weak && !repeat) S->capped |= CapSpurious;
-  }
-  // Promised values: (value, promise to join or -1 for a new one, success).
-  // A write the CAS reads with another outcome does not stand in for one.
-  std::vector<std::tuple<uint64_t, int, bool>> pv;
-  auto J = joinable(L, H, [&](int k) { return Promises[k].val == e; });
-  auto same = c;
-  std::erase_if(same, [&](int w) { return W[w].val == e && W[w].rmwTaken; });
-  auto addPv = [&](uint64_t v, int j) {
-    if (v == e) pv.push_back({v, j, true});
-    if (v != e || (weak && sp.n < O.spurious)) pv.push_back({v, j, false});
-  };
-  for (uint64_t v : futureVals(L, H, same, J)) addPv(v, -1);
-  for (int j : J) addPv(Promises[j].val, j);
-  if (opts.empty() && pv.empty()) finish(StRedundant, nullptr, "no write fits the promises");
-  uint32_t k = choose(opts.size() + pv.size(), ChRead);
-  if (k >= opts.size()) {
-    auto [v, j, ok] = pv[k - opts.size()];
-    sp = {ok || v != e ? 0 : sp.n + 1, self->curStk, self->wsig};
-    if (sp.n) idleRounds = 0, self->idleSeen.clear(); // a spurious failure is progress: the retry may succeed
-    access((uintptr_t)p, n, ok, true, src);
-    int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : v, src);
-    S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
-    S->events[ev].old = v;
-    int pi = readPromise(L, H, j, v, ok ? succ : fail, ev);
-    if (ok) insertWrite(L, d, succ, ev, -1, false, pi);
-    opDone();
-    fromVal(out, v, n);
-    hbPost(src);
-    return ok;
-  }
-  auto [w, ok] = opts[k];
-  boundBy(L, H, w);
-  sp = {ok || W[w].val != e ? 0 : sp.n + 1, self->curStk, self->wsig};
-  if (sp.n) idleRounds = 0, self->idleSeen.clear(); // a spurious failure is progress: the retry may succeed
+  auto c = chooseRead(L, H, {ReadUse::Cas, e, weak ? &sp : nullptr}, src);
+  bool ok = c.writes;
+  sp = {!ok && c.val == e ? sp.n + 1 : 0, self->spin.now};
+  if (sp.n) idleRounds = 0, self->spin.idle.clear(); // the retry may succeed: progress
   access((uintptr_t)p, n, ok, true, src);
-  int ev = logEv(ok ? EvRmw : EvCasFail, ok ? succ : fail, &L, (uintptr_t)p, n, ok ? d : W[w].val, src);
+  int order = ok ? succ : fail, ev = logEv(ok ? EvRmw : EvCasFail, order, &L, (uintptr_t)p, n, ok ? d : c.val, src);
   S->events[ev].pair |= ok && O.mca && O.rmwPairs == RmwPairsCas;
-  S->events[ev].old = W[w].val;
-  applyRead(L, w, ok ? succ : fail, ev, src);
-  if (ok) insertWrite(L, d, succ, ev, w);
+  S->events[ev].old = c.val;
+  int promise = performRead(L, H, c, order, ev, src);
+  if (ok) insertWrite(L, d, succ, ev, c.w, false, promise);
   opDone();
-  fromVal(out, W[w].val, n);
+  fromVal(out, c.val, n);
   hbPost(src);
   return ok;
 }
@@ -3728,7 +4141,6 @@ void __adbg_fence(int order, const char *src) {
   }
   if (isRel(order)) {
     t.fenceRel = t.vc;
-    t.hasFenceRel = true;
     t.fenceRelEv = ev;
     t.vc.c[t.id]++;
   }
@@ -3766,10 +4178,10 @@ void __adbg_memcpy(void *dst, void *srcp, uint64_t n, int shared, const char *sr
   if (!active() || n == 0) { memmove(dst, srcp, n); return; }
   ntBefore((uintptr_t)srcp, n, (uintptr_t)dst, n);
   std::vector<uint8_t> buf(n);
-  if (!(shared & 2)) memcpy(buf.data(), srcp, n);
+  if (!(shared & SharedSrc)) memcpy(buf.data(), srcp, n);
   else if (self->racy) racyRead((uintptr_t)srcp, n, buf.data(), src);
   else plainRead((uintptr_t)srcp, n, buf.data(), src);
-  if (!(shared & 1)) memcpy(dst, buf.data(), n);
+  if (!(shared & SharedDst)) memcpy(dst, buf.data(), n);
   else if (self->racy) racyWrite((uintptr_t)dst, n, buf.data(), src, true);
   else plainWrite((uintptr_t)dst, n, buf.data(), src);
 }
@@ -3805,6 +4217,7 @@ void __adbg_free(void *p) {
   // The bytes allocated; malloc's usable size for blocks from elsewhere.
   auto it = Blocks.find((uintptr_t)p);
   size_t n = it != Blocks.end() ? it->second.end - it->first : malloc_usable_size(p);
+  ntBefore((uintptr_t)p, n);
   access((uintptr_t)p, n, true, false, self->lastSrc);
   // --graphs: the storage ends here, and a later allocation of it is a new
   // object ([new.delete.dataraces]).
@@ -3815,8 +4228,8 @@ void __adbg_free(void *p) {
 // ---------------------------------------------------------------- pthread interposition
 
 int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
-  if (!active()) return real_create(th, attr, fn, arg);
-  sched();
+  if (!active()) return REAL(pthread_create)(th, attr, fn, arg);
+  sched(true, true);
   if (nthreads >= kMaxThreads) finish(StError, self->lastSrc, "more than %d threads", kMaxThreads);
   checkAnalysis(self->id, S->nevents, self->lastSrc, "it starts a thread");
   Thread *n = new Thread;
@@ -3832,85 +4245,91 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
   S->events[n->spawnEv].other = n->id;
   T[nthreads++] = n;
   S->spawners[n->id] |= 1u << self->id;
-  if (soloMask >> self->id & 1) soloMask |= 1 << n->id;
+  n->lin = mix(self->lin, ++self->nspawned);
+  if (soloMask >> self->id & 1) soloMask = n->lin == S->certReq.lin ? 1 << n->id : soloMask | 1 << n->id;
+  n->branched = true;
+  for (Promise &p : Promises) certifyFor(p, n->id);
   self->vc.c[self->id]++;
-  int r = real_create(&n->handle, attr, trampoline, n);
+  int r = REAL(pthread_create)(&n->handle, attr, trampoline, n);
   *th = n->handle;
+  if (oneKernelThread && !r) waitWhile(&n->saved, 0);
   return r;
 }
 
 int pthread_key_create(pthread_key_t *key, void (*dtor)(void *)) {
-  using fn = int (*)(pthread_key_t *, void (*)(void *));
-  static fn real; // not a guarded static: __cxa_guard_acquire is interposed
-  if (!real) real = (fn)sym("pthread_key_create");
-  int r = real(key, dtor);
+  int r = REAL(pthread_key_create)(key, dtor);
   if (r == 0 && *key < PTHREAD_KEYS_MAX) keyDtors[*key].store(dtor, std::memory_order_release);
   return r;
 }
 
 int pthread_key_delete(pthread_key_t key) {
-  using fn = int (*)(pthread_key_t);
-  static fn real;
-  if (!real) real = (fn)sym("pthread_key_delete");
   if (key < PTHREAD_KEYS_MAX) keyDtors[key].store(nullptr, std::memory_order_release);
-  return real(key);
+  return REAL(pthread_key_delete)(key);
 }
 
 int pthread_join(pthread_t th, void **ret) {
   Thread *t = active() ? byHandle(th) : nullptr;
-  if (!t) return real_join(th, ret);
+  if (!t) return REAL(pthread_join)(th, ret);
   self->joining = t->id;
-  sched();
+  sched(true, true);
   self->joining = -1;
   while (t->st != Finished) block(WJoin, nullptr, t->id);
   self->vc.join(t->vc);
   self->dep.join(t->dep);
   self->dep.c[t->id] = t->endEv + 1;
   t->joined = true;
+  if (t->prunedEv >= 0 && self->prunedEv < 0) self->prunedEv = S->nevents;
   int ev = logEv(EvJoin, Acquire, nullptr, 0, 0, 0, self->lastSrc);
   S->events[ev].sync = t->endEv;
   S->events[ev].other = t->id;
-  return real_join(th, ret);
+  if (ret) *ret = t->ret;
+  return 0;
+}
+
+void pthread_exit(void *ret) {
+  if (active()) self->ret = ret;
+  ((void (*)(void *))dlsym(RTLD_NEXT, "pthread_exit"))(ret);
+  __builtin_unreachable();
 }
 
 int pthread_mutex_lock(pthread_mutex_t *m) {
-  if (!active()) return real_lock(m);
+  if (!active()) return REAL(pthread_mutex_lock)(m);
   sched();
   return mutexLock(m, self->lastSrc, isRecursive(m));
 }
 
 int pthread_mutex_trylock(pthread_mutex_t *m) {
-  if (!active()) return real_trylock(m);
+  if (!active()) return REAL(pthread_mutex_trylock)(m);
   sched();
   return mutexLock(m, self->lastSrc, isRecursive(m), true);
 }
 
 int pthread_mutex_clocklock(pthread_mutex_t *m, clockid_t clk, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_mutex_t *, clockid_t, const timespec *))sym("pthread_mutex_clocklock"))(m, clk, abs);
+  if (!active()) return REAL(pthread_mutex_clocklock)(m, clk, abs);
   sched();
   return mutexLock(m, self->lastSrc, isRecursive(m), false, abs, clk);
 }
 
 int pthread_mutex_timedlock(pthread_mutex_t *m, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_mutex_t *, const timespec *))sym("pthread_mutex_timedlock"))(m, abs);
+  if (!active()) return REAL(pthread_mutex_timedlock)(m, abs);
   sched();
   return mutexLock(m, self->lastSrc, isRecursive(m), false, abs, CLOCK_REALTIME);
 }
 
 int pthread_spin_lock(pthread_spinlock_t *l) {
-  if (!active()) return ((int (*)(pthread_spinlock_t *))sym("pthread_spin_lock"))(l);
+  if (!active()) return REAL(pthread_spin_lock)(l);
   sched();
   return mutexLock((const void *)l, self->lastSrc);
 }
 
 int pthread_spin_trylock(pthread_spinlock_t *l) {
-  if (!active()) return ((int (*)(pthread_spinlock_t *))sym("pthread_spin_trylock"))(l);
+  if (!active()) return REAL(pthread_spin_trylock)(l);
   sched();
   return mutexLock((const void *)l, self->lastSrc, false, true);
 }
 
 int pthread_spin_unlock(pthread_spinlock_t *l) {
-  if (!active()) return ((int (*)(pthread_spinlock_t *))sym("pthread_spin_unlock"))(l);
+  if (!active()) return REAL(pthread_spin_unlock)(l);
   sched();
   mutexUnlock((const void *)l, self->lastSrc);
   return 0;
@@ -3946,7 +4365,7 @@ static int rwLock(pthread_rwlock_t *l, bool write, bool tryOnly, const timespec 
 
 #define RWLOCK(name, ...) \
   int pthread_rwlock_##name(pthread_rwlock_t *l) { \
-    if (!active()) return ((int (*)(pthread_rwlock_t *))sym("pthread_rwlock_" #name))(l); \
+    if (!active()) return REAL(pthread_rwlock_##name)(l); \
     return rwLock(l, __VA_ARGS__); \
   }
 RWLOCK(rdlock, false, false)
@@ -3956,24 +4375,24 @@ RWLOCK(trywrlock, true, true)
 #undef RWLOCK
 
 int pthread_rwlock_timedrdlock(pthread_rwlock_t *l, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_rwlock_t *, const timespec *))sym("pthread_rwlock_timedrdlock"))(l, abs);
+  if (!active()) return REAL(pthread_rwlock_timedrdlock)(l, abs);
   return rwLock(l, false, false, abs);
 }
 int pthread_rwlock_timedwrlock(pthread_rwlock_t *l, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_rwlock_t *, const timespec *))sym("pthread_rwlock_timedwrlock"))(l, abs);
+  if (!active()) return REAL(pthread_rwlock_timedwrlock)(l, abs);
   return rwLock(l, true, false, abs);
 }
 int pthread_rwlock_clockrdlock(pthread_rwlock_t *l, clockid_t clk, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_rwlock_t *, clockid_t, const timespec *))sym("pthread_rwlock_clockrdlock"))(l, clk, abs);
+  if (!active()) return REAL(pthread_rwlock_clockrdlock)(l, clk, abs);
   return rwLock(l, false, false, abs, clk);
 }
 int pthread_rwlock_clockwrlock(pthread_rwlock_t *l, clockid_t clk, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_rwlock_t *, clockid_t, const timespec *))sym("pthread_rwlock_clockwrlock"))(l, clk, abs);
+  if (!active()) return REAL(pthread_rwlock_clockwrlock)(l, clk, abs);
   return rwLock(l, true, false, abs, clk);
 }
 
 int pthread_rwlock_unlock(pthread_rwlock_t *l) {
-  if (!active()) return ((int (*)(pthread_rwlock_t *))sym("pthread_rwlock_unlock"))(l);
+  if (!active()) return REAL(pthread_rwlock_unlock)(l);
   sched();
   RwState &R = Rw[l];
   int ev = logEv(EvUnlock, Release, nullptr, (uintptr_t)l, sizeof *l, 0, self->lastSrc);
@@ -3986,9 +4405,7 @@ int pthread_rwlock_unlock(pthread_rwlock_t *l) {
     R.rrel.join(self->vc);
   }
   self->vc.c[self->id]++;
-  for (int i = 0; i < nthreads; ++i)
-    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == l) wake(T[i]);
-  progress();
+  wakeWaiters(l);
   return 0;
 }
 
@@ -4029,16 +4446,20 @@ static void onceEnd(const void *o, bool done, const char *src) {
     Ob.rel = self->vc;
     self->vc.c[self->id]++;
   }
-  for (int i = 0; i < nthreads; ++i)
-    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == o) wake(T[i]);
-  progress();
+  wakeWaiters(o);
 }
 
 int pthread_once(pthread_once_t *o, void (*fn)()) {
-  if (!active()) return ((int (*)(pthread_once_t *, void (*)()))sym("pthread_once"))(o, fn);
+  if (!active()) return REAL(pthread_once)(o, fn);
+  // *o is as in glibc: 0 for a new object, 2 once done. Done without a record
+  // here: it ran before the test.
+  constexpr int kDone = 2;
+  if (*o == 0) { if (auto it = Once.find(o); it != Once.end() && it->second.state == 2) Once.erase(it); }
+  else if (*o == kDone && !Once.count(o)) return 0;
   const char *src = self->lastSrc;
   if (onceBegin(o, src)) {
-    fn();
+    try { fn(); } catch (...) { onceEnd(o, false, src); throw; }
+    *o = kDone;
     onceEnd(o, true, src);
   }
   return 0;
@@ -4047,19 +4468,19 @@ int pthread_once(pthread_once_t *o, void (*fn)()) {
 // The compiler's inline check of a static's guard byte is an instrumented
 // acquire load; the release below makes it see the static as initialized.
 int __cxa_guard_acquire(int64_t *g) {
-  if (!active()) return ((int (*)(int64_t *))sym("__cxa_guard_acquire"))(g);
+  if (!active()) return REAL(__cxa_guard_acquire)(g);
   return onceBegin(g, self->lastSrc);
 }
 
 void __cxa_guard_release(int64_t *g) {
-  if (!active()) return ((void (*)(int64_t *))sym("__cxa_guard_release"))(g);
+  if (!active()) return REAL(__cxa_guard_release)(g);
   uint8_t one = 1;
   __adbg_store(g, 1, Release, &one, self->lastSrc);
   onceEnd(g, true, self->lastSrc);
 }
 
 void __cxa_guard_abort(int64_t *g) {
-  if (!active()) return ((void (*)(int64_t *))sym("__cxa_guard_abort"))(g);
+  if (!active()) return REAL(__cxa_guard_abort)(g);
   onceEnd(g, false, self->lastSrc);
 }
 
@@ -4075,29 +4496,27 @@ static SemState &semOf(sem_t *s) {
   auto it = Sem.find(s);
   if (it == Sem.end()) {
     int v = 0;
-    ((int (*)(sem_t *, int *))sym("sem_getvalue"))(s, &v);
+    REAL(sem_getvalue)(s, &v);
     it = Sem.emplace(s, SemState{v, {}, -1}).first;
   }
   return it->second;
 }
 
 int sem_init(sem_t *s, int pshared, unsigned v) {
-  int r = ((int (*)(sem_t *, int, unsigned))sym("sem_init"))(s, pshared, v);
+  int r = REAL(sem_init)(s, pshared, v);
   if (active()) Sem[s] = SemState{v, {}, -1};
   return r;
 }
 
 int sem_post(sem_t *s) {
-  if (!active()) return ((int (*)(sem_t *))sym("sem_post"))(s);
+  if (!active()) return REAL(sem_post)(s);
   sched();
   SemState &X = semOf(s);
   ++X.value;
   X.relEv = logEv(EvUnlock, Release, nullptr, (uintptr_t)s, sizeof *s, X.value, self->lastSrc);
   X.rel.join(self->vc);
   self->vc.c[self->id]++;
-  for (int i = 0; i < nthreads; ++i)
-    if (T[i]->st == Blocked && T[i]->wait == WMutex && T[i]->waitObj == s) wake(T[i]);
-  progress();
+  wakeWaiters(s);
   return 0;
 }
 
@@ -4116,30 +4535,30 @@ static int semWait(sem_t *s, bool tryOnly, const timespec *abs, clockid_t clk) {
 }
 
 int sem_wait(sem_t *s) {
-  if (!active()) return ((int (*)(sem_t *))sym("sem_wait"))(s);
+  if (!active()) return REAL(sem_wait)(s);
   return semWait(s, false, nullptr, CLOCK_REALTIME);
 }
 int sem_trywait(sem_t *s) {
-  if (!active()) return ((int (*)(sem_t *))sym("sem_trywait"))(s);
+  if (!active()) return REAL(sem_trywait)(s);
   return semWait(s, true, nullptr, CLOCK_REALTIME);
 }
 int sem_timedwait(sem_t *s, const struct timespec *abs) {
-  if (!active()) return ((int (*)(sem_t *, const timespec *))sym("sem_timedwait"))(s, abs);
+  if (!active()) return REAL(sem_timedwait)(s, abs);
   return semWait(s, false, abs, CLOCK_REALTIME);
 }
 int sem_clockwait(sem_t *s, clockid_t clk, const struct timespec *abs) {
-  if (!active()) return ((int (*)(sem_t *, clockid_t, const timespec *))sym("sem_clockwait"))(s, clk, abs);
+  if (!active()) return REAL(sem_clockwait)(s, clk, abs);
   return semWait(s, false, abs, clk);
 }
 int sem_getvalue(sem_t *s, int *v) {
-  if (!active()) return ((int (*)(sem_t *, int *))sym("sem_getvalue"))(s, v);
+  if (!active()) return REAL(sem_getvalue)(s, v);
   *v = semOf(s).value;
   return 0;
 }
 
 int clock_gettime(clockid_t c, struct timespec *ts) {
   if (!active() || c < 0 || c >= kClocks || c == CLOCK_PROCESS_CPUTIME_ID || c == CLOCK_THREAD_CPUTIME_ID)
-    return real_clock_gettime(c, ts);
+    return REAL(clock_gettime)(c, ts);
   static thread_local uint32_t lastEv = ~0u;
   if (lastEv == S->nevents) vclock += 1000000;
   lastEv = S->nevents;
@@ -4150,43 +4569,49 @@ int clock_gettime(clockid_t c, struct timespec *ts) {
 }
 
 int pthread_mutex_unlock(pthread_mutex_t *m) {
-  if (!active()) return real_unlock(m);
+  if (!active()) return REAL(pthread_mutex_unlock)(m);
   sched();
   mutexUnlock(m, self->lastSrc);
   return 0;
 }
 
-// A wait may also return spuriously, up to --spurious times in a row.
+// Whether the current wait on obj returns spuriously: up to --spurious times in a row.
+static bool spuriousWake(const void *obj) {
+  auto &sp = self->spin.spurious[obj];
+  bool spurious = false;
+  if (sp.n < O.spurious) spurious = choose(2, ChWake) == 1;
+  else if (sp.at != self->spin.now) S->capped |= CapSpurious;
+  sp = {spurious ? sp.n + 1 : 0, self->spin.now};
+  return spurious;
+}
+
 static int condWait(pthread_cond_t *c, pthread_mutex_t *m, const timespec *abs, clockid_t clk) {
   sched();
   const char *src = self->lastSrc;
   Thread &t = *self;
-  t.curStk = stackHash();
+  t.spin.now.stack = stackHash();
   mutexUnlock(m, src);
-  logEv(EvWait, Relaxed, nullptr, (uintptr_t)c, 0, 0, src);
-  auto &sp = t.spurious[(const char *)c];
-  bool spurious = false;
-  if (sp.n < O.spurious) spurious = choose(2, ChWake) == 1;
-  else if (sp.stk != t.curStk || sp.nw != t.wsig) S->capped |= CapSpurious;
-  sp = {spurious ? sp.n + 1 : 0, t.curStk, t.wsig};
+  int ev = logEv(EvWait, Relaxed, nullptr, (uintptr_t)c, 0, 0, src);
+  bool spurious = spuriousWake(c);
   bool timeout = !spurious && blockUntil(WCond, c, abs, clk);
+  S->events[ev].old = timeout;
   mutexLock(m, src, isRecursive(m));
   return timeout ? ETIMEDOUT : 0;
 }
 
 int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
-  if (!active()) return real_cwait(c, m);
+  if (!active()) return REAL_COND(pthread_cond_wait)(c, m);
   return condWait(c, m, nullptr, CLOCK_REALTIME);
 }
 
 int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts) {
-  if (!active()) return real_ctwait(c, m, ts);
+  if (!active()) return REAL_COND(pthread_cond_timedwait)(c, m, ts);
   return condWait(c, m, ts, c->__data.__wrefs & 2 ? CLOCK_MONOTONIC : CLOCK_REALTIME);
 }
 
 int pthread_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clk, const struct timespec *ts) {
   if (!active())
-    return ((int (*)(pthread_cond_t *, pthread_mutex_t *, clockid_t, const timespec *))sym("pthread_cond_clockwait"))(c, m, clk, ts);
+    return REAL(pthread_cond_clockwait)(c, m, clk, ts);
   return condWait(c, m, ts, clk);
 }
 
@@ -4203,13 +4628,13 @@ static void condNotify(pthread_cond_t *c, bool all) {
 }
 
 int pthread_cond_signal(pthread_cond_t *c) {
-  if (!active()) return real_csignal(c);
+  if (!active()) return REAL_COND(pthread_cond_signal)(c);
   condNotify(c, false);
   return 0;
 }
 
 int pthread_cond_broadcast(pthread_cond_t *c) {
-  if (!active()) return real_cbroadcast(c);
+  if (!active()) return REAL_COND(pthread_cond_broadcast)(c);
   condNotify(c, true);
   return 0;
 }
@@ -4237,17 +4662,12 @@ static long futexWait(int *addr, int val, const timespec *abs, clockid_t clk, ui
   futexTid = t.id, futexInWait = true;
   __adbg_load(addr, 4, Relaxed, &cur, src);
   futexTid = -1, futexInWait = false;
-  logEv(EvWait, Relaxed, nullptr, (uintptr_t)addr, 4, val, src);
+  int ev = logEv(EvWait, Relaxed, nullptr, (uintptr_t)addr, 4, val, src);
   if (cur != val) { errno = EAGAIN; return -1; }
-  t.curStk = stackHash();
-  auto &sp = t.spurious[(const char *)addr];
-  bool spurious = false;
-  if (sp.n < O.spurious) spurious = choose(2, ChWake) == 1;
-  else if (sp.stk != t.curStk || sp.nw != t.wsig) S->capped |= CapSpurious;
-  sp = {spurious ? sp.n + 1 : 0, t.curStk, t.wsig};
-  if (spurious) return 0;
+  t.spin.now.stack = stackHash();
+  if (spuriousWake(addr)) return 0;
   t.futexBits = bits, t.futexPrivate = priv;
-  if (blockUntil(WFutex, addr, abs, clk)) { errno = ETIMEDOUT; return -1; }
+  if (blockUntil(WFutex, addr, abs, clk)) { S->events[ev].old = 1; errno = ETIMEDOUT; return -1; }
   return 0;
 }
 
@@ -4380,7 +4800,7 @@ long syscall(long nr, ...) {
     // futex_waitv, futex_wake, futex_wait, futex_requeue: the same on all architectures
     if (nr == 449 || (nr >= 454 && nr <= 456)) finish(StError, self->lastSrc, "futex2 system call %ld is not supported", nr);
   }
-  return real_syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+  return REAL(syscall)(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
 } // extern "C"
@@ -4408,7 +4828,6 @@ int main(int argc, char **argv) {
   // 64 KB aligned: the same for command lines of slightly different length.
   runBase = (char *)(((uintptr_t)__builtin_frame_address(0) - kRunDepth) & ~(uintptr_t)0xffff);
   if (!parseArgs(argc, argv)) return 2;
-  initReal();
   initClocks();
   loadSymbols();
   S = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -4417,6 +4836,7 @@ int main(int argc, char **argv) {
   F = (Found *)mmap(nullptr, sizeof(Found) * kFound, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (S == MAP_FAILED || V == MAP_FAILED || F == MAP_FAILED) { perror("mmap"); return 2; }
   int outFd = memfd_create("adbg-output", 0);
+  for (const Test &t : tests()) O.ntests += O.test.empty() || O.test == t.name;
   int failed = 0, ran = 0;
   for (const Test &t : tests()) {
     if (!O.test.empty() && O.test != t.name) continue;

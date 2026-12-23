@@ -197,7 +197,7 @@ void writeJson(const Shared &S, const Options &O, const char *test, uint64_t exe
     return "{\"file\":" + jsonStr(s.file) + ",\"line\":" + std::to_string(s.line) + ",\"col\":" +
            std::to_string(s.col) + ",\"text\":" + jsonStr(sourceLine(s)) + "}";
   };
-  fprintf(f, "{\"tool\":\"atomicdbg\",\"kind\":\"check\",\"version\":1,\n");
+  fprintf(f, "{\"tool\":\"atomicdbg\",\"kind\":\"check\",\"version\":1,\"tests\":%d,\n", O.ntests);
   fprintf(f, "\"test\":%s,\"result\":\"%s\",\"status\":\"%s\",\"message\":%s,\n", jsonStr(test).c_str(),
           S.status == StOk ? "pass" : S.status == StBound ? "incomplete" : "fail", statusName(S.status), jsonStr(S.msg).c_str());
   fprintf(f, "\"model\":\"%s\",\"base_model\":\"%s\",", O.model.c_str(), O.mca ? "mca" : O.cxx ? "c++" : "rc11");

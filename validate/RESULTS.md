@@ -15,10 +15,21 @@ because without RMWs the aarch64 model is the same as x86. Every test had the
 same verdict, states and execution count. This run did not check the
 executions with `axioms.py`.
 
+The same four runs were repeated at commit 69d6c44 (2026-12-23), which has the
+faster search. All 22,436 tests had the same verdict, states and execution
+count. This time `axioms.py` checked every execution. None broke an axiom of
+its model. All 33 axiom tests passed. riscv was not run again.
+
+`fuzz.py` was run at the same commit. It generated 1,986 programs with 3,972
+tests, and ran each test with and without the promise analysis. 3,872 tests
+were compared, with no difference. The other 100 reached the limit on
+executions. All 9 planted analysis bugs were caught.
+
 ## atomicdbg against herd7
 
-The main corpus is diyone7's classic shapes with every combination of
-memory orders and fences, plus herdtools7's own C tests. The RMW corpus
+The main corpus is diyone7's classic shapes, plus herdtools7's own C tests.
+Each shape has every combination of memory orders. It also has each kind of
+fence, one kind per test, between relaxed accesses. The RMW corpus
 (`gen_corpus.py --rmw`) adds exchanges placed before other accesses, as in a
 seqlock writer.
 
@@ -72,7 +83,7 @@ rule.
 - `validate/models` has a test for each kind of difference.
   `cat/CHANGES.md` explains them.
 - The atomicdbg results for the two corpora are from commit 63767f7. They are
-  the same at 8c8bc70.
+  the same at 8c8bc70 and 69d6c44.
 - On the dependency tests, `--model c++` also has the same states as
   `cpp20-promising-ctrl.cat` in all 119.
 

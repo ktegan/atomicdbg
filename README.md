@@ -166,7 +166,11 @@ Each test prints one line:
 - `INCOMPLETE`: every execution was cut off, so nothing was checked.
 - `FAIL`: a bug, with the execution that shows it.
 
-Exit status is 0 if every test passes and 1 otherwise.
+Exit status:
+- 0: every test passed.
+- 1: a test did not pass, or the code did not compile.
+- 2: an option is wrong, or no test matches.
+- 3: a `--checkpoint` run was stopped by a signal. The same command resumes it.
 
 `explain` explains a failing execution by the standard's rules. It runs a
 test, with the same options as `check`, or reads a report from `check --json`.
@@ -181,7 +185,20 @@ tries two such changes in different threads.
 
 `weaken` accepts a result only when the search is exhaustive (within the
 preemption bound); a search cut off by `--max-execs` or `--max-steps`
-weakens nothing.
+weakens nothing. It changes one order at a time and starts with those that
+cost a barrier. So the result is a local optimum: another combination of
+orders may be cheaper.
+
+It then compares the machine code before and after each change, on the machine
+it runs on. A weaker order that changes nothing there is only a remark, and
+`--write` leaves that order alone:
+
+```
+  spsc_ring.h:17         seq_cst could be acquire, but on x86_64 it makes no difference; left as it is
+  spsc_ring.h:19         seq_cst -> release: +3 movq, -3 xchgq
+```
+
+Such an order may still make a difference on another machine.
 
 ## Example: the "When Nanoseconds Matter" queue
 
@@ -227,8 +244,8 @@ programming language memory models?":
 `validate/README.md` for how to run each check and for the latest results.
 - herd7 (herdtools7) on about 4,700 litmus tests. Most are generated with
   diyone7: the classic shapes with two to four threads, with every combination
-  of memory orders and fences. The rest are herdtools7's own C tests. Both
-  tools must allow the same outcomes.
+  of memory orders, and with each kind of fence between relaxed accesses. The
+  rest are herdtools7's own C tests. Both tools must allow the same outcomes.
 - `validate/bounds.py` checks `--model c++` against two models. The C++20
   axioms must allow every outcome it finds. It must find every outcome of the
   IMM hardware model.
@@ -429,8 +446,14 @@ AArch64 or RISC-V as compiled.
     The execution is a livelock when no thread can make progress and every
     waiting thread has gone around its loop once more.
   - **Search:** every scheduling and read-value choice is a branch in a
-    depth-first search. Each execution runs in a forked child process
-    (about 1 ms each); `--max-execs` counts discarded executions too.
+    depth-first search. Each execution runs in a child process.
+    `--max-execs` counts discarded executions too.
+    - On x86-64, an execution leaves stopped copies of itself at its choices,
+      at most 64. A later one starts from the last copy on its path, so it
+      repeats little of what came before.
+    - Without a preemption bound, a thread's start, `pthread_create` and
+      `pthread_join` are not choices: their order against other threads'
+      steps changes nothing.
   - **Pruning:** the search skips an interleaving if it reaches an execution
     graph already explored with at least as many preemptions left.
     - An execution graph is each thread's events, what each read read from,
@@ -483,12 +506,12 @@ AArch64 or RISC-V as compiled.
   `--model c++`:
   - Loads of racy scopes, and of atomics over 16 bytes, never read later
     writes. If a search may have needed that, it says it is not complete.
-  - Certification differs from the promising semantics in two ways. It tries
-    at most 64 executions, and the output says if that cut anything off. It
-    runs once, at the first read of the value, in the memory at that point.
-    The promising semantics repeats it after every step, for every memory
-    that could follow.
-    `validate/cat/CHANGES.md` lists the effects.
+  - Certification follows the promising semantics. The thread that writes the
+    value must be able to write it alone, at the first read of the value and
+    after each later step. Its stores go after those of other threads. It may
+    place one earlier only if it really makes that store. Each certification
+    tries at most 64 executions, and the output says if that cut anything
+    off. `validate/cat/CHANGES.md` lists the remaining differences.
   - The C++ axioms allow more, because the standard only recommends against
     out-of-thin-air values. One example is a cycle closed only by a release
     write. Another is a cycle through release/acquire or a mutex whose

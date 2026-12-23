@@ -52,6 +52,19 @@ ADBG_TEST(lb_release_cxx) {
   ADBG_ASSERT(!(r1 == 1 && r2 == 1), "load buffering through releases");
 }
 
+// A cycle of three threads. Here only one order of the threads finds it, and
+// the execution stops for a certification when one thread is left to run.
+// args lb_three_cxx: --model c++ --bound 0
+ADBG_TEST(lb_three_cxx) {
+  atomic<int> x{0}, y{0}, z{0};
+  int r1 = 0, r2 = 0, r3 = 0;
+  thread a([&] { r1 = x.load(); y.store(1, RLX); });
+  thread b([&] { r2 = y.load(RLX); z.store(1); });
+  thread c([&] { r3 = z.load(RLX); x.store(1); });
+  a.join(); b.join(); c.join();
+  ADBG_REACHABLE(r1 == 1 && r2 == 1 && r3 == 1, "(1,1,1)");
+}
+
 // args lb_one_release_cxx: --model c++
 ADBG_TEST(lb_one_release_cxx) {
   atomic<int> x{0}, y{0};
@@ -381,6 +394,21 @@ ADBG_TEST(oota_ctrl_cxx) {
   thread t4([&] { f.store(1, RLX); });
   t1.join(); t2.join(); t3.join(); t4.join();
   ADBG_ASSERT(!(r1 == 1 && r2 == 1 && g == 0), "1 out of thin air");
+}
+
+// T1 reads x before T2 to T4 exist. T3 could write 42, but T2 writes it, and
+// T2 can only copy it. So T2 cannot promise it.
+// args oota_spawn_cxx: --model c++
+ADBG_TEST(oota_spawn_cxx) {
+  atomic<int> x{0}, y{0}, f{0}, s{0};
+  int r1 = 0, r2 = 0, g = -1;
+  thread t1([&] { r1 = x.load(RLX); s.store(1, RLX); y.store(r1, RLX); });
+  int seen = s.load(RLX);
+  thread t2([&] { r2 = y.load(RLX); x.store(r2, RLX); });
+  thread t3([&] { g = f.load(RLX); if (g) x.store(42, RLX); });
+  thread t4([&] { f.store(1, RLX); });
+  t1.join(); t2.join(); t3.join(); t4.join();
+  ADBG_ASSERT(!(seen && r1 == 42 && r2 == 42 && g == 0), "42 out of thin air");
 }
 
 // One side without a dependency is plain load buffering (LB+po+data).

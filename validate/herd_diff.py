@@ -103,7 +103,7 @@ def run_adbg(tests, model, work, check):
         return res
     res, cur = {}, None
     for l in r.stdout.splitlines():
-        if m := re.match(r"PASS  (\S+)  (\d+) executions \((.*?)\)", l):
+        if m := re.match(r"PASS  (\S+)  (\d+) executions \((.*)\)", l):
             cur = res[m[1]] = dict(status="ok", states=set(), how=m[3], execs=int(m[2]))
         elif m := re.match(r"FAIL  (\S+)  \((\w+),", l):
             cur = res[m[1]] = dict(status=m[2])
@@ -134,9 +134,9 @@ class Cache:
         self.path, self.lock, self.d = path and pathlib.Path(path), threading.Lock(), {}
         rev = subprocess.run(["git", "-C", str(ROOT), "describe", "--always", "--dirty"], capture_output=True, text=True).stdout.strip()
         tr = [(ROOT / "validate" / f).read_bytes() for f in ("asm.py", "litmus.py")]  # the translation to herd7's input
-        if cat:  # and the model itself
-            c = pathlib.Path(cat)
-            tr.append((c if c.exists() else ROOT / "validate" / "cat" / cat).read_bytes())
+        if cat:  # and the model with the files it includes
+            tr += [p.read_bytes() for p in sorted((ROOT / "validate" / "cat").glob("*.cat"))]
+            if pathlib.Path(cat).exists(): tr.append(pathlib.Path(cat).read_bytes())
         self.ctx = {"herd": repr((model, cat, tr)), "adbg": repr((model, check, rev)) if rev and "dirty" not in rev else None}
         if self.path and self.path.exists():
             for l in self.path.read_text().splitlines():
@@ -188,7 +188,7 @@ def main():
     if exp_file.exists():
         for l in exp_file.read_text().splitlines():
             l = l.split("#")[0].strip()
-            if l: name, _, why = l.partition(" "); expected[name] = why.strip()
+            if l: name, kind, _ = l.split(None, 2); expected[name] = kind
 
     tests, unsupported = {}, {}
     for f in files:
@@ -248,10 +248,10 @@ def main():
             else:
                 kind = "unsound" if extra else "incomplete" if missing else "match"
             info = "; ".join([f"atomicdbg only: {fmt(s)}" for s in extra] + [f"herd only: {fmt(s)}" for s in missing])
-            if kind == "match" and "exhaustive" not in d.get("how", "exhaustive").split(" (")[0]: kind, info = "not_exhaustive", d["how"]
+            if d.get("how", "exhaustive") != "exhaustive": kind, info = "not_exhaustive", d["how"]
             if kind == "match" and not a.arch and None not in (d.get("execs"), h.get("execs")) and d["execs"] != h["execs"]:
                 kind, info = "count_differs", f"atomicdbg {d['execs']} executions, herd7 {h['execs']}"
-        if d.get("inconsistent") and kind == "match": kind, info = "inconsistent_graph", d["inconsistent"][0]
+        if d.get("inconsistent"): kind, info = "inconsistent_graph", d["inconsistent"][0]
         counts[kind] = counts.get(kind, 0) + 1
         if kind != "match": diffs.append(dict(test=name, file=str(f), kind=kind, info=info, expected=expected.get(name)))
 
@@ -260,15 +260,16 @@ def main():
     if adbg.get("_unreadable"): print(f"  execution graphs cut off and not checked: {adbg['_unreadable']}")
     benign = {"not_translated", "allows_more_than_hardware"}
     if a.arch: benign.add("race_extra")  # a C++ data race stays undefined behaviour; hardware models have no races
-    new = [x for x in diffs if not x["expected"] and x["kind"] not in benign]
+    new = [x for x in diffs if x["expected"] != x["kind"] and x["kind"] not in benign]
     for x in new[:40]: print(f"  NEW {x['kind']}  {x['test']}  {x['info'][:300]}")
     if len(new) > 40: print(f"  ... {len(new) - 40} more")
-    gone = sorted(set(expected) - {x["test"] for x in diffs})
+    gone = sorted(set(expected) & set(results) - {x["test"] for x in diffs})
     for g in gone: print(f"  expected difference no longer seen: {g}")
     if a.report:
         pathlib.Path(a.report).write_text(json.dumps(dict(cat=cat, model=a.model, counts=counts, diffs=diffs,
                                                           unsupported=unsupported, results=results), indent=1))
-    return 1 if new else 0
+    if not tests: print("  no tests found")
+    return 1 if new or adbg.get("_unreadable") or not tests else 0
 
 
 if __name__ == "__main__":
