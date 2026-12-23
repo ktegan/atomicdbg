@@ -218,6 +218,7 @@ struct Spin {
 struct Thread {
   int id;
   TState st = Runnable;
+  bool started = false; // it has reached its first operation
   VC vc;
   VC pendAcq;          // clocks from relaxed reads, joined by an acquire fence
   int pendRelEv = -1;
@@ -492,7 +493,7 @@ void finalize() {
   }
 }
 
-void pickNext(bool countSteps);
+void pickNext(bool countSteps, bool commutes = false);
 
 void deferFailure(int st, const char *src, const char *msg, uint32_t raceClk = 0, int raceEv = 0) {
   deferred.push_back({st, src, msg, S->raceWhat, S->failEvent, S->raceTid, S->raceSrc, self->id,
@@ -760,7 +761,10 @@ int64_t vclock; // ns the test's clocks have advanced (see clockNow)
 
 uint64_t stateHash() {
   foldEvents();
-  uint64_t h = mix(mix(self->id + 1000 * idleRounds), vclock);
+  // Which thread ran last matters to a preemption bound, and to a thread with spin reads left: a switch ends them.
+  bool last = O.bound >= 0;
+  for (int i = 0; i < nthreads; ++i) last |= T[i]->spin.freeReads != 0;
+  uint64_t h = mix(mix((last ? self->id : 0) + 1000 * idleRounds), vclock);
   for (int i = 0; i < nthreads; ++i) {
     Thread &t = *T[i];
     uint64_t th = mix(t.h, i | t.st << 4 | t.spin.kind << 6 | t.wait << 8 | (uint64_t)t.spin.continued << 16 | (uint64_t)t.spin.freeReads << 32);
@@ -966,17 +970,23 @@ void checkKeepable() {
   }
 }
 
-void pickNext(bool countSteps) {
+// commutes: the current thread's next step gives the same graph before or
+// after any step of the others, so it needs no choice.
+void pickNext(bool countSteps, bool commutes) {
   Thread *t = self;
   if (!Promises.empty()) checkKeepable();
   if (countSteps && ++S->steps > O.maxSteps)
     finish(StBound, nullptr, "execution exceeded %lu steps", (unsigned long)O.maxSteps);
+  // With a preemption bound it stays a choice: the order decides what the bound cuts off.
+  if (commutes && O.bound < 0 && t->st == Runnable && !t->spin.kind) return;
   // The state is checked once per new event: without one it is the state
-  // already recorded at the previous scheduling point of this execution.
+  // already recorded at the previous scheduling point of this execution, or
+  // of the one whose choices it replays.
   static uint32_t checkedAt = ~0u;
-  if (!S->random && !S->certifying && S->nchoices >= S->prefixLen && S->nevents != checkedAt) {
+  if (S->nevents != checkedAt) {
     checkedAt = S->nevents;
-    if (seenState()) finish(StRedundant, nullptr, "reached an already explored state");
+    if (!S->random && !S->certifying && S->nchoices >= S->prefixLen && seenState())
+      finish(StRedundant, nullptr, "reached an already explored state");
   }
   // Spinning threads yield. A yield spinner may also continue, at the cost of
   // a preemption; a pure spinner would only repeat itself.
@@ -1070,11 +1080,14 @@ void strRepeat();
 void recertify();
 // A scheduling point. Unless `drain` is false, the thread's non-temporal
 // stores land first (fences, RMWs and synchronisation calls drain them).
-[[gnu::always_inline]] inline void sched(bool drain = true) {
+// commutes: see pickNext. A thread's start commutes too, so its first
+// operation needs no choice of its own.
+[[gnu::always_inline]] inline void sched(bool drain = true, bool commutes = false) {
   if (drain && self && !self->nt.empty()) ntDrain();
   if (self) self->frame = (char *)__builtin_frame_address(0) + 2 * sizeof(void *);
   if (self && !Promises.empty() && !soloMask) recertify();
-  if (!self || self->id != futexTid) pickNext(true);
+  if (self && !self->started) self->started = commutes = true;
+  if (!self || self->id != futexTid) pickNext(true, commutes);
   if (self && !self->str.empty()) strRepeat();
   if (self) opStart();
 }
@@ -3989,7 +4002,7 @@ void __adbg_free(void *p) {
 
 int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
   if (!active()) return REAL(pthread_create)(th, attr, fn, arg);
-  sched();
+  sched(true, true);
   if (nthreads >= kMaxThreads) finish(StError, self->lastSrc, "more than %d threads", kMaxThreads);
   checkAnalysis(self->id, S->nevents, self->lastSrc, "it starts a thread");
   Thread *n = new Thread;
@@ -4030,7 +4043,7 @@ int pthread_join(pthread_t th, void **ret) {
   Thread *t = active() ? byHandle(th) : nullptr;
   if (!t) return REAL(pthread_join)(th, ret);
   self->joining = t->id;
-  sched();
+  sched(true, true);
   self->joining = -1;
   while (t->st != Finished) block(WJoin, nullptr, t->id);
   self->vc.join(t->vc);

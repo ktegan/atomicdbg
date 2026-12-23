@@ -203,6 +203,7 @@ template <int Stays> void requeuePicks() {
   t.join(); u.join();
 }
 // expect futex_requeue_first_stays: assertion
+// args futex_requeue_first_stays: --bound -1
 ADBG_TEST(futex_requeue_first_stays) { requeuePicks<0>(); }
 // expect futex_requeue_second_stays: assertion
 ADBG_TEST(futex_requeue_second_stays) { requeuePicks<1>(); }
