@@ -485,7 +485,9 @@ AArch64 or RISC-V as compiled.
     writes. If a search may have needed that, it says it is not complete.
   - Certification differs from the promising semantics in two ways. It tries
     at most 64 executions, and the output says if that cut anything off. It
-    runs once, at the first read of the value, not after every step.
+    runs once, at the first read of the value, in the memory at that point.
+    The promising semantics repeats it after every step, for every memory
+    that could follow.
     `validate/cat/CHANGES.md` lists the effects.
   - The C++ axioms allow more, because the standard only recommends against
     out-of-thin-air values. One example is a cycle closed only by a release

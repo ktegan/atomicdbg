@@ -150,10 +150,18 @@ four.
 - **`imm_psc`**: a cycle of seq_cst fences and a dependency. The C++20 axioms
   do not combine the two, and neither does RC11. No promise is involved, and
   `--model rc11` allows it too. AArch64 forbids it.
-- **`imm_detour`**: PS certifies a promise again after every step. atomicdbg
-  certifies it once, at the first read of the promised value. AArch64 and
-  POWER forbid the outcome. This is a known inaccuracy: `--model c++` could
-  report a failure here that no machine shows.
+- **`imm_detour`**: PS certifies a promise in every future memory. Other
+  threads may by then have filled the places before their existing stores. So
+  the certification cannot put its own new store before one of those and then
+  read the newer one. atomicdbg certifies only in the current memory, and
+  allows this. AArch64 and POWER forbid the outcome.
+- **`lb_needs_help`**: PS also certifies again after every step. atomicdbg
+  certifies once, at the first read of the promised value. Here the thread
+  can write the value alone at first, but later only with another thread's
+  help.
+
+The last two are known inaccuracies: `--model c++` could report a failure
+there that no machine shows.
 
 PS has no seq_cst accesses. atomicdbg uses the C++20 axioms for them.
 

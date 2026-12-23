@@ -1,0 +1,29 @@
+C lb_needs_help
+Source=this project
+Why=P0 can write y alone while z is 0. After it reads z = 1 it needs P2. The promising semantics certifies again after that step and forbids the outcome. atomicdbg certifies a promise only once, and allows it. This is a known inaccuracy.
+Expect=rc11.cat=F rc11=F cpp20=A promising=A imm=F c++=A
+
+{ }
+
+P0(atomic_int *v, atomic_int *w, atomic_int *y, atomic_int *z) {
+  int r0 = atomic_load_explicit(z, memory_order_relaxed);
+  if (r0 == 1) {
+    atomic_store_explicit(v, 1, memory_order_relaxed);
+    int r1 = atomic_load_explicit(w, memory_order_relaxed);
+    if (r1 == 1) { atomic_store_explicit(y, 1, memory_order_relaxed); }
+  } else {
+    atomic_store_explicit(y, 1, memory_order_relaxed);
+  }
+}
+
+P1(atomic_int *y, atomic_int *z) {
+  int r0 = atomic_load_explicit(y, memory_order_relaxed);
+  if (r0 == 1) { atomic_store_explicit(z, 1, memory_order_relaxed); }
+}
+
+P2(atomic_int *v, atomic_int *w) {
+  int r0 = atomic_load_explicit(v, memory_order_relaxed);
+  if (r0 == 1) { atomic_store_explicit(w, 1, memory_order_relaxed); }
+}
+
+exists (0:r0=1 /\ 1:r0=1 /\ 2:r0=1 /\ y=1)
