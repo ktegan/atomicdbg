@@ -1079,7 +1079,7 @@ analysePromises(Module &M, std::function<std::string(const Instruction *)> where
     A.summarise();
     A.threads();
     A.continuations();
-    A.joined();
+    if (A.mutant != 9) A.joined();
   }
   DenseMap<const Instruction *, ReadVerdict> r;
   const char *logPath = getenv("ADBG_ANALYSIS_LOG"); // appends "source verdict reason" per read

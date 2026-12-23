@@ -17,8 +17,9 @@ executions with `axioms.py`.
 
 ## atomicdbg against herd7
 
-The main corpus is diyone7's classic shapes with every combination of
-memory orders and fences, plus herdtools7's own C tests. The RMW corpus
+The main corpus is diyone7's classic shapes, plus herdtools7's own C tests.
+Each shape has every combination of memory orders. It also has each kind of
+fence, one kind per test, between relaxed accesses. The RMW corpus
 (`gen_corpus.py --rmw`) adds exchanges placed before other accesses, as in a
 seqlock writer.
 
