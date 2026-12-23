@@ -286,40 +286,20 @@ std::unordered_map<const void *, MutexState> Mx;
 
 // ---------------------------------------------------------------- real pthreads
 
-using create_t = int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
-using join_t = int (*)(pthread_t, void **);
-using mfn_t = int (*)(pthread_mutex_t *);
-using cwait_t = int (*)(pthread_cond_t *, pthread_mutex_t *);
-using ctwait_t = int (*)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
-using csig_t = int (*)(pthread_cond_t *);
-create_t real_create;
-join_t real_join;
-mfn_t real_lock, real_unlock, real_trylock;
-cwait_t real_cwait;
-ctwait_t real_ctwait;
-csig_t real_csignal, real_cbroadcast;
-long (*real_syscall)(long, ...);
-using clock_t_ = int (*)(clockid_t, struct timespec *);
-clock_t_ real_clock_gettime;
-
-void *sym(const char *name, const char *ver = nullptr) {
-  void *p = ver ? dlvsym(RTLD_NEXT, name, ver) : nullptr;
-  return p ? p : dlsym(RTLD_NEXT, name);
+// The definition of F that the runtime's own hides, looked up on first use:
+// global constructors call these functions before main.
+template <auto *F> decltype(F) realFn(const char *name, const char *ver = nullptr) {
+  static std::atomic<decltype(F)> fn; // constant-initialized: a guard would call __cxa_guard_acquire
+  auto f = fn.load(std::memory_order_relaxed);
+  if (!f) {
+    void *p = ver ? dlvsym(RTLD_NEXT, name, ver) : nullptr;
+    f = (decltype(F))(p ? p : dlsym(RTLD_NEXT, name));
+    fn.store(f, std::memory_order_relaxed);
+  }
+  return f;
 }
-
-void initReal() {
-  real_create = (create_t)sym("pthread_create");
-  real_join = (join_t)sym("pthread_join");
-  real_lock = (mfn_t)sym("pthread_mutex_lock");
-  real_unlock = (mfn_t)sym("pthread_mutex_unlock");
-  real_trylock = (mfn_t)sym("pthread_mutex_trylock");
-  real_cwait = (cwait_t)sym("pthread_cond_wait", "GLIBC_2.3.2");
-  real_ctwait = (ctwait_t)sym("pthread_cond_timedwait", "GLIBC_2.3.2");
-  real_csignal = (csig_t)sym("pthread_cond_signal", "GLIBC_2.3.2");
-  real_cbroadcast = (csig_t)sym("pthread_cond_broadcast", "GLIBC_2.3.2");
-  real_syscall = (long (*)(long, ...))sym("syscall");
-  real_clock_gettime = (clock_t_)sym("clock_gettime");
-}
+#define REAL(f) realFn<&f>(#f)
+#define REAL_COND(f) realFn<&f>(#f, "GLIBC_2.3.2") // dlsym may find the older condition variables
 
 // ---------------------------------------------------------------- symbols
 
@@ -550,8 +530,8 @@ void writeGraph() {
 // go on while the kernel tears the child down.
 int doneFd[2] = {-1, -1};
 void signalDone() {
-  pid_t me = (pid_t)real_syscall(SYS_getpid);
-  if (doneFd[1] >= 0) real_syscall(SYS_write, doneFd[1], &me, sizeof me);
+  pid_t me = (pid_t)REAL(syscall)(SYS_getpid);
+  if (doneFd[1] >= 0) REAL(syscall)(SYS_write, doneFd[1], &me, sizeof me);
 }
 
 bool foundBefore();
@@ -602,12 +582,12 @@ bool foundBefore();
 // ---------------------------------------------------------------- scheduling
 
 void futexWait(int v) {
-  real_syscall(SYS_futex, (int *)&g_turn, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+  REAL(syscall)(SYS_futex, (int *)&g_turn, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
 }
 
 void giveTurn(int id) {
   g_turn.store(id, std::memory_order_release);
-  real_syscall(SYS_futex, (int *)&g_turn, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+  REAL(syscall)(SYS_futex, (int *)&g_turn, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
 }
 
 void waitTurn(int id) {
@@ -1073,7 +1053,7 @@ int64_t clockNow(clockid_t c) { return (c >= 0 && c < kClocks ? clockBase[c] : 0
 void initClocks() {
   for (int c = 0; c < kClocks; ++c) {
     timespec ts{};
-    if (real_clock_gettime(c, &ts) == 0) clockBase[c] = ns(ts);
+    if (REAL(clock_gettime)(c, &ts) == 0) clockBase[c] = ns(ts);
   }
 }
 
@@ -4002,7 +3982,7 @@ void __adbg_free(void *p) {
 // ---------------------------------------------------------------- pthread interposition
 
 int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
-  if (!active()) return real_create(th, attr, fn, arg);
+  if (!active()) return REAL(pthread_create)(th, attr, fn, arg);
   sched();
   if (nthreads >= kMaxThreads) finish(StError, self->lastSrc, "more than %d threads", kMaxThreads);
   checkAnalysis(self->id, S->nevents, self->lastSrc, "it starts a thread");
@@ -4024,31 +4004,25 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
   n->branched = true;
   for (Promise &p : Promises) certifyFor(p, n->id);
   self->vc.c[self->id]++;
-  int r = real_create(&n->handle, attr, trampoline, n);
+  int r = REAL(pthread_create)(&n->handle, attr, trampoline, n);
   *th = n->handle;
   return r;
 }
 
 int pthread_key_create(pthread_key_t *key, void (*dtor)(void *)) {
-  using fn = int (*)(pthread_key_t *, void (*)(void *));
-  static fn real; // not a guarded static: __cxa_guard_acquire is interposed
-  if (!real) real = (fn)sym("pthread_key_create");
-  int r = real(key, dtor);
+  int r = REAL(pthread_key_create)(key, dtor);
   if (r == 0 && *key < PTHREAD_KEYS_MAX) keyDtors[*key].store(dtor, std::memory_order_release);
   return r;
 }
 
 int pthread_key_delete(pthread_key_t key) {
-  using fn = int (*)(pthread_key_t);
-  static fn real;
-  if (!real) real = (fn)sym("pthread_key_delete");
   if (key < PTHREAD_KEYS_MAX) keyDtors[key].store(nullptr, std::memory_order_release);
-  return real(key);
+  return REAL(pthread_key_delete)(key);
 }
 
 int pthread_join(pthread_t th, void **ret) {
   Thread *t = active() ? byHandle(th) : nullptr;
-  if (!t) return real_join(th, ret);
+  if (!t) return REAL(pthread_join)(th, ret);
   self->joining = t->id;
   sched();
   self->joining = -1;
@@ -4061,47 +4035,47 @@ int pthread_join(pthread_t th, void **ret) {
   int ev = logEv(EvJoin, Acquire, nullptr, 0, 0, 0, self->lastSrc);
   S->events[ev].sync = t->endEv;
   S->events[ev].other = t->id;
-  return real_join(th, ret);
+  return REAL(pthread_join)(th, ret);
 }
 
 int pthread_mutex_lock(pthread_mutex_t *m) {
-  if (!active()) return real_lock(m);
+  if (!active()) return REAL(pthread_mutex_lock)(m);
   sched();
   return mutexLock(m, self->lastSrc, isRecursive(m));
 }
 
 int pthread_mutex_trylock(pthread_mutex_t *m) {
-  if (!active()) return real_trylock(m);
+  if (!active()) return REAL(pthread_mutex_trylock)(m);
   sched();
   return mutexLock(m, self->lastSrc, isRecursive(m), true);
 }
 
 int pthread_mutex_clocklock(pthread_mutex_t *m, clockid_t clk, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_mutex_t *, clockid_t, const timespec *))sym("pthread_mutex_clocklock"))(m, clk, abs);
+  if (!active()) return REAL(pthread_mutex_clocklock)(m, clk, abs);
   sched();
   return mutexLock(m, self->lastSrc, isRecursive(m), false, abs, clk);
 }
 
 int pthread_mutex_timedlock(pthread_mutex_t *m, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_mutex_t *, const timespec *))sym("pthread_mutex_timedlock"))(m, abs);
+  if (!active()) return REAL(pthread_mutex_timedlock)(m, abs);
   sched();
   return mutexLock(m, self->lastSrc, isRecursive(m), false, abs, CLOCK_REALTIME);
 }
 
 int pthread_spin_lock(pthread_spinlock_t *l) {
-  if (!active()) return ((int (*)(pthread_spinlock_t *))sym("pthread_spin_lock"))(l);
+  if (!active()) return REAL(pthread_spin_lock)(l);
   sched();
   return mutexLock((const void *)l, self->lastSrc);
 }
 
 int pthread_spin_trylock(pthread_spinlock_t *l) {
-  if (!active()) return ((int (*)(pthread_spinlock_t *))sym("pthread_spin_trylock"))(l);
+  if (!active()) return REAL(pthread_spin_trylock)(l);
   sched();
   return mutexLock((const void *)l, self->lastSrc, false, true);
 }
 
 int pthread_spin_unlock(pthread_spinlock_t *l) {
-  if (!active()) return ((int (*)(pthread_spinlock_t *))sym("pthread_spin_unlock"))(l);
+  if (!active()) return REAL(pthread_spin_unlock)(l);
   sched();
   mutexUnlock((const void *)l, self->lastSrc);
   return 0;
@@ -4137,7 +4111,7 @@ static int rwLock(pthread_rwlock_t *l, bool write, bool tryOnly, const timespec 
 
 #define RWLOCK(name, ...) \
   int pthread_rwlock_##name(pthread_rwlock_t *l) { \
-    if (!active()) return ((int (*)(pthread_rwlock_t *))sym("pthread_rwlock_" #name))(l); \
+    if (!active()) return REAL(pthread_rwlock_##name)(l); \
     return rwLock(l, __VA_ARGS__); \
   }
 RWLOCK(rdlock, false, false)
@@ -4147,24 +4121,24 @@ RWLOCK(trywrlock, true, true)
 #undef RWLOCK
 
 int pthread_rwlock_timedrdlock(pthread_rwlock_t *l, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_rwlock_t *, const timespec *))sym("pthread_rwlock_timedrdlock"))(l, abs);
+  if (!active()) return REAL(pthread_rwlock_timedrdlock)(l, abs);
   return rwLock(l, false, false, abs);
 }
 int pthread_rwlock_timedwrlock(pthread_rwlock_t *l, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_rwlock_t *, const timespec *))sym("pthread_rwlock_timedwrlock"))(l, abs);
+  if (!active()) return REAL(pthread_rwlock_timedwrlock)(l, abs);
   return rwLock(l, true, false, abs);
 }
 int pthread_rwlock_clockrdlock(pthread_rwlock_t *l, clockid_t clk, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_rwlock_t *, clockid_t, const timespec *))sym("pthread_rwlock_clockrdlock"))(l, clk, abs);
+  if (!active()) return REAL(pthread_rwlock_clockrdlock)(l, clk, abs);
   return rwLock(l, false, false, abs, clk);
 }
 int pthread_rwlock_clockwrlock(pthread_rwlock_t *l, clockid_t clk, const struct timespec *abs) {
-  if (!active()) return ((int (*)(pthread_rwlock_t *, clockid_t, const timespec *))sym("pthread_rwlock_clockwrlock"))(l, clk, abs);
+  if (!active()) return REAL(pthread_rwlock_clockwrlock)(l, clk, abs);
   return rwLock(l, true, false, abs, clk);
 }
 
 int pthread_rwlock_unlock(pthread_rwlock_t *l) {
-  if (!active()) return ((int (*)(pthread_rwlock_t *))sym("pthread_rwlock_unlock"))(l);
+  if (!active()) return REAL(pthread_rwlock_unlock)(l);
   sched();
   RwState &R = Rw[l];
   int ev = logEv(EvUnlock, Release, nullptr, (uintptr_t)l, sizeof *l, 0, self->lastSrc);
@@ -4226,7 +4200,7 @@ static void onceEnd(const void *o, bool done, const char *src) {
 }
 
 int pthread_once(pthread_once_t *o, void (*fn)()) {
-  if (!active()) return ((int (*)(pthread_once_t *, void (*)()))sym("pthread_once"))(o, fn);
+  if (!active()) return REAL(pthread_once)(o, fn);
   // *o is as in glibc: 0 for a new object, 2 once done. Done without a record
   // here: it ran before the test.
   constexpr int kDone = 2;
@@ -4244,19 +4218,19 @@ int pthread_once(pthread_once_t *o, void (*fn)()) {
 // The compiler's inline check of a static's guard byte is an instrumented
 // acquire load; the release below makes it see the static as initialized.
 int __cxa_guard_acquire(int64_t *g) {
-  if (!active()) return ((int (*)(int64_t *))sym("__cxa_guard_acquire"))(g);
+  if (!active()) return REAL(__cxa_guard_acquire)(g);
   return onceBegin(g, self->lastSrc);
 }
 
 void __cxa_guard_release(int64_t *g) {
-  if (!active()) return ((void (*)(int64_t *))sym("__cxa_guard_release"))(g);
+  if (!active()) return REAL(__cxa_guard_release)(g);
   uint8_t one = 1;
   __adbg_store(g, 1, Release, &one, self->lastSrc);
   onceEnd(g, true, self->lastSrc);
 }
 
 void __cxa_guard_abort(int64_t *g) {
-  if (!active()) return ((void (*)(int64_t *))sym("__cxa_guard_abort"))(g);
+  if (!active()) return REAL(__cxa_guard_abort)(g);
   onceEnd(g, false, self->lastSrc);
 }
 
@@ -4272,20 +4246,20 @@ static SemState &semOf(sem_t *s) {
   auto it = Sem.find(s);
   if (it == Sem.end()) {
     int v = 0;
-    ((int (*)(sem_t *, int *))sym("sem_getvalue"))(s, &v);
+    REAL(sem_getvalue)(s, &v);
     it = Sem.emplace(s, SemState{v, {}, -1}).first;
   }
   return it->second;
 }
 
 int sem_init(sem_t *s, int pshared, unsigned v) {
-  int r = ((int (*)(sem_t *, int, unsigned))sym("sem_init"))(s, pshared, v);
+  int r = REAL(sem_init)(s, pshared, v);
   if (active()) Sem[s] = SemState{v, {}, -1};
   return r;
 }
 
 int sem_post(sem_t *s) {
-  if (!active()) return ((int (*)(sem_t *))sym("sem_post"))(s);
+  if (!active()) return REAL(sem_post)(s);
   sched();
   SemState &X = semOf(s);
   ++X.value;
@@ -4313,30 +4287,30 @@ static int semWait(sem_t *s, bool tryOnly, const timespec *abs, clockid_t clk) {
 }
 
 int sem_wait(sem_t *s) {
-  if (!active()) return ((int (*)(sem_t *))sym("sem_wait"))(s);
+  if (!active()) return REAL(sem_wait)(s);
   return semWait(s, false, nullptr, CLOCK_REALTIME);
 }
 int sem_trywait(sem_t *s) {
-  if (!active()) return ((int (*)(sem_t *))sym("sem_trywait"))(s);
+  if (!active()) return REAL(sem_trywait)(s);
   return semWait(s, true, nullptr, CLOCK_REALTIME);
 }
 int sem_timedwait(sem_t *s, const struct timespec *abs) {
-  if (!active()) return ((int (*)(sem_t *, const timespec *))sym("sem_timedwait"))(s, abs);
+  if (!active()) return REAL(sem_timedwait)(s, abs);
   return semWait(s, false, abs, CLOCK_REALTIME);
 }
 int sem_clockwait(sem_t *s, clockid_t clk, const struct timespec *abs) {
-  if (!active()) return ((int (*)(sem_t *, clockid_t, const timespec *))sym("sem_clockwait"))(s, clk, abs);
+  if (!active()) return REAL(sem_clockwait)(s, clk, abs);
   return semWait(s, false, abs, clk);
 }
 int sem_getvalue(sem_t *s, int *v) {
-  if (!active()) return ((int (*)(sem_t *, int *))sym("sem_getvalue"))(s, v);
+  if (!active()) return REAL(sem_getvalue)(s, v);
   *v = semOf(s).value;
   return 0;
 }
 
 int clock_gettime(clockid_t c, struct timespec *ts) {
   if (!active() || c < 0 || c >= kClocks || c == CLOCK_PROCESS_CPUTIME_ID || c == CLOCK_THREAD_CPUTIME_ID)
-    return real_clock_gettime(c, ts);
+    return REAL(clock_gettime)(c, ts);
   static thread_local uint32_t lastEv = ~0u;
   if (lastEv == S->nevents) vclock += 1000000;
   lastEv = S->nevents;
@@ -4347,7 +4321,7 @@ int clock_gettime(clockid_t c, struct timespec *ts) {
 }
 
 int pthread_mutex_unlock(pthread_mutex_t *m) {
-  if (!active()) return real_unlock(m);
+  if (!active()) return REAL(pthread_mutex_unlock)(m);
   sched();
   mutexUnlock(m, self->lastSrc);
   return 0;
@@ -4373,18 +4347,18 @@ static int condWait(pthread_cond_t *c, pthread_mutex_t *m, const timespec *abs, 
 }
 
 int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
-  if (!active()) return real_cwait(c, m);
+  if (!active()) return REAL_COND(pthread_cond_wait)(c, m);
   return condWait(c, m, nullptr, CLOCK_REALTIME);
 }
 
 int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts) {
-  if (!active()) return real_ctwait(c, m, ts);
+  if (!active()) return REAL_COND(pthread_cond_timedwait)(c, m, ts);
   return condWait(c, m, ts, c->__data.__wrefs & 2 ? CLOCK_MONOTONIC : CLOCK_REALTIME);
 }
 
 int pthread_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clk, const struct timespec *ts) {
   if (!active())
-    return ((int (*)(pthread_cond_t *, pthread_mutex_t *, clockid_t, const timespec *))sym("pthread_cond_clockwait"))(c, m, clk, ts);
+    return REAL(pthread_cond_clockwait)(c, m, clk, ts);
   return condWait(c, m, ts, clk);
 }
 
@@ -4401,13 +4375,13 @@ static void condNotify(pthread_cond_t *c, bool all) {
 }
 
 int pthread_cond_signal(pthread_cond_t *c) {
-  if (!active()) return real_csignal(c);
+  if (!active()) return REAL_COND(pthread_cond_signal)(c);
   condNotify(c, false);
   return 0;
 }
 
 int pthread_cond_broadcast(pthread_cond_t *c) {
-  if (!active()) return real_cbroadcast(c);
+  if (!active()) return REAL_COND(pthread_cond_broadcast)(c);
   condNotify(c, true);
   return 0;
 }
@@ -4578,7 +4552,7 @@ long syscall(long nr, ...) {
     // futex_waitv, futex_wake, futex_wait, futex_requeue: the same on all architectures
     if (nr == 449 || (nr >= 454 && nr <= 456)) finish(StError, self->lastSrc, "futex2 system call %ld is not supported", nr);
   }
-  return real_syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+  return REAL(syscall)(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
 } // extern "C"
@@ -4606,7 +4580,6 @@ int main(int argc, char **argv) {
   // 64 KB aligned: the same for command lines of slightly different length.
   runBase = (char *)(((uintptr_t)__builtin_frame_address(0) - kRunDepth) & ~(uintptr_t)0xffff);
   if (!parseArgs(argc, argv)) return 2;
-  initReal();
   initClocks();
   loadSymbols();
   S = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
