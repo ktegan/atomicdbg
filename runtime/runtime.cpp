@@ -128,12 +128,14 @@ enum WaitKind { WNone, WJoin, WAll, WMutex, WCond, WFutex, WParked };
 constexpr int kSpinLimit = 2; // idle rounds before a livelock is reported
 constexpr int kSpinCap = 8;   // with --bound -1, continued spins in a row
 constexpr int kSpinRun = 64;  // spin reads one continue pays for
+constexpr int kWritePasses = 4; // passes that write before a loop counts as spinning
 
 uint64_t mix(uint64_t x);
 uint64_t mix(uint64_t a, uint64_t b);
 
 // Recognises a thread that only waits for another thread's write: it rereads
-// the newest value at the same place and has changed nothing in between.
+// the newest value at the same place and has changed nothing in between, or
+// has done so kWritePasses times in a row while changing something.
 struct Spin {
   // Pure: the stack is unchanged too, so another iteration does nothing new.
   // Yield: the stack changed (a loop counter, say).
@@ -154,6 +156,7 @@ struct Spin {
     const char *src = nullptr;
     int stale = 0; // stale or promised reads in a row
     int w = 0;     // write read, -1: promised
+    int passes = 0; // rereads in a row between which the thread changed something
     At at;
     uint64_t nstale = 0;
   };
@@ -167,21 +170,26 @@ struct Spin {
   std::vector<uintptr_t> idle; // locations spun on in idle rounds since the last progress
   int continued = 0;           // times in a row it was continued while spinning
   int freeReads = 0;           // spin reads left before it yields again
+  uintptr_t writing = 0;       // location it spins on although it changes something on every pass
 
   void read(uintptr_t a, uint64_t val, const char *src, int w, bool stale) {
     Read &r = last[a];
     // With a stale read since the last read of a, the loop still has newer values to see.
-    if (r.src == src && r.val == val && r.at.writes == now.writes && !stale) {
-      if (r.at.stack == now.stack && r.nstale == nstale) kind = Pure, addr = a;
+    bool again = r.src == src && r.val == val && !stale, wrote = r.at.writes != now.writes;
+    int passes = again ? std::min(r.passes + wrote, kWritePasses) : 0;
+    if (passes >= kWritePasses) writing = a;
+    else if (writing == a) writing = 0;
+    if (again && (!wrote || passes >= kWritePasses)) {
+      if (!wrote && r.at.stack == now.stack && r.nstale == nstale) kind = Pure, addr = a;
       else if (freeReads > 0) --freeReads;
       else kind = Yield;
     }
     nstale += stale;
-    r = {val, src, stale ? r.stale + 1 : 0, w, now, nstale};
+    r = {val, src, stale ? r.stale + 1 : 0, w, passes, now, nstale};
   }
   void readPromised(uintptr_t a, uint64_t val, const char *src) {
     Read &r = last[a];
-    r = {val, src, r.stale + 1, -1, now, ++nstale};
+    r = {val, src, r.stale + 1, -1, 0, now, ++nstale};
   }
   // Whether the thread may read another stale or promised value of a.
   bool mayReadStale(uintptr_t a) const {
@@ -206,14 +214,20 @@ struct Spin {
   }
   // Continued although it spins.
   void resume() { ++continued, kind = None, freeReads = kSpinRun; }
-  // Another thread changed something it may wait for.
-  void reset() { kind = None, continued = freeReads = 0, idle.clear(); }
+  // Something changed, at address a if it was an atomic write. Loops that write
+  // on every pass count their own changes and each other's as progress only for
+  // the location they wait for.
+  void changed(const Spin &by, uintptr_t a) {
+    idle.clear();
+    if (kind != Pure && writing && by.writing && writing != a) return;
+    kind = None, continued = freeReads = 0;
+  }
   // The budgets left, which the thread's events do not show.
   uint64_t hash() const {
-    uint64_t h = 0;
+    uint64_t h = writing;
     for (uintptr_t a : idle) h += mix(a, 3);
     for (auto &[a, r] : last)
-      if (r.stale) h += mix(a, r.stale);
+      if (r.stale || r.passes) h += mix(a, r.stale | (uint64_t)r.passes << 32);
     for (auto &[site, r] : spurious)
       if (r.n) h += mix((uintptr_t)site, r.n + 100);
     return h;
@@ -1334,12 +1348,13 @@ bool blockUntil(WaitKind k, const void *obj, const timespec *abs, clockid_t clk)
 // restored the writer's earlier state, such as a guard cleared after a poll,
 // pass the writer: it keeps spinning. Such a change delays a livelock report
 // only if another thread can run, as that one may wait for the value in between.
-void progress(const Thread *restorer = nullptr) {
+// a: address of the atomic write that changed it, if any.
+void progress(const Thread *restorer = nullptr, uintptr_t a = 0) {
   for (int i = 0; i < nthreads; ++i) {
     Thread &x = *T[i];
     if (&x == restorer) continue;
     if (!restorer || x.st == Runnable) idleRounds = 0;
-    x.spin.reset();
+    x.spin.changed(self->spin, a);
   }
 }
 
@@ -1603,7 +1618,7 @@ Loc &racyUnit(uintptr_t b, const char *src) {
 }
 
 int pos(const Loc &L, int w) {
-  for (size_t i = 0; i < L.mo.size(); ++i)
+  for (size_t i = L.mo.size(); i-- > 0;) // most queries are for a new one
     if (L.mo[i] == w) return i;
   return 0;
 }
@@ -1616,7 +1631,9 @@ int lowBound(const Loc &L, const Thread &t) {
   for (int i = L.mo.size() - 1; i > 0; --i)
     if (hbW(W[L.mo[i]], t)) { lo = i; break; }
   for (const ReadRec &r : L.reads)
-    if (t.vc.c[r.tid] >= r.clk) lo = std::max(lo, pos(L, r.w));
+    if (t.vc.c[r.tid] >= r.clk)
+      for (int i = L.mo.size() - 1; i > lo; --i)
+        if (L.mo[i] == r.w) lo = i;
   return lo;
 }
 
@@ -2311,7 +2328,7 @@ int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd = f
   if (!Promises.empty()) fulfill(L, id);
   if (p == n) {
     fromVal((void *)L.addr, W[id].val, L.size);
-    if (W[id].val != prevNewest) progress(restored ? &t : nullptr);
+    if (W[id].val != prevNewest) progress(restored ? &t : nullptr, L.addr);
   }
   if (isRel(order)) t.vc.c[t.id]++;
   return id;
@@ -2945,7 +2962,9 @@ void onSignal(int sig) {
     _exit(1);
   }
   S->status = sig == SIGALRM ? StHang : StSignal;
-  snprintf(S->msg, sizeof S->msg, sig == SIGALRM ? "execution did not finish within the timeout (a thread may spin on a plain, non-atomic variable)" : "%s", strsignal(sig));
+  if (sig == SIGALRM)
+    snprintf(S->msg, sizeof S->msg, "execution did not finish within the timeout, after %lu operations (a thread may loop forever, or spin on a plain, non-atomic variable)", (unsigned long)S->steps);
+  else snprintf(S->msg, sizeof S->msg, "%s", strsignal(sig));
   S->failSrc = self ? self->lastSrc : nullptr;
   signalDone();
   _exit(1);

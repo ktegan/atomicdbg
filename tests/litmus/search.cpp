@@ -113,6 +113,57 @@ ADBG_TEST(spin_unchanged_forever) {
   t.join();
 }
 
+// Loops that write something new on every pass still spin: the search ends.
+// args poll_counter: --bound 2
+ADBG_TEST(poll_counter) {
+  atomic<int> ready{0}, polls{0};
+  int data = 0;
+  thread t([&] {
+    while (!ready.load(memory_order_acquire)) polls.fetch_add(1, RLX);
+    ADBG_ASSERT(data == 1, "data");
+  });
+  data = 1;
+  ready.store(1, memory_order_release);
+  t.join();
+}
+
+// The two loops change a common counter, which neither waits for.
+// args two_poll_counters: --bound 1
+ADBG_TEST(two_poll_counters) {
+  atomic<int> ready{0}, polls{0};
+  auto poll = [&] { while (!ready.load(memory_order_acquire)) polls.fetch_add(1, RLX); };
+  thread t(poll), u(poll);
+  ready.store(1, memory_order_release);
+  t.join();
+  u.join();
+}
+
+// T waits for a counter that the other loop changes: that is progress.
+// args poll_counter_watched: --bound 0
+ADBG_TEST(poll_counter_watched) {
+  atomic<int> stop{0}, beat{0}, polls{0};
+  thread t([&] {
+    while (beat.load(RLX) < 6) polls.fetch_add(1, RLX);
+    stop.store(1, RLX);
+  });
+  while (!stop.load(RLX)) beat.fetch_add(1, RLX);
+  t.join();
+  ADBG_REACHABLE(beat.load(RLX) > 6, "beat on");
+}
+
+// A loop that ends by itself: every number of passes is still reached.
+// args counted_passes: --bound -1
+ADBG_TEST(counted_passes) {
+  atomic<int> stop{0}, sum{0};
+  thread t([&] { for (int i = 0; i < 7 && !stop.load(RLX); ++i) sum.fetch_add(1, RLX); });
+  stop.store(1, RLX);
+  t.join();
+  int s = sum.load(RLX);
+  ADBG_REACHABLE(s == 0, "0");
+  ADBG_REACHABLE(s == 5, "5");
+  ADBG_REACHABLE(s == 7, "7");
+}
+
 // T2 reads x before T1 runs (not stale), then two stale reads after seeing
 // y == 1: within --stale-repeat 2.
 ADBG_TEST(prune_keeps_stale_budget) {

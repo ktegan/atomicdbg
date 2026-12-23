@@ -438,6 +438,11 @@ AArch64 or RISC-V as compiled.
     good. Such writes still let other threads run, since one may be waiting
     for the value in between.
 
+    It also spins from the fourth pass in a row on which it did change
+    something, such as a counter of its polls. Such a loop never makes a
+    livelock: if it runs forever, the execution ends at `--max-steps` or
+    `--timeout`.
+
     A spinning thread yields:
     - If its stack is unchanged too, running it again would only repeat
       itself. It waits until another thread makes progress.
