@@ -259,3 +259,102 @@ void rmw_after_release_fence() {
   atomic_thread_fence(memory_order_release);
   y.fetch_add(1, memory_order_relaxed); // @rr2
 }
+
+// An element is identified by the index's value, also through a call.
+static void set_element(int i) { arr[i].store(1, memory_order_relaxed); } // @el
+// reorder elements_by_call: el el swap
+void elements_by_call() {
+  set_element(0);
+  set_element(1);
+}
+static void set_arr(int i) { arr[i].store(1, memory_order_relaxed); } // @sa
+// reorder same_element_by_call: sa e1 fixed
+void same_element_by_call() {
+  set_arr(1);
+  arr[2 - 1].store(2, memory_order_relaxed); // @e1
+}
+// reorder next_element: ne0 ne1 swap
+// reorder next_element: ne0 ne2 fixed
+void next_element(int i) {
+  arr[i].store(1, memory_order_relaxed);         // @ne0
+  arr[i + 1].store(1, memory_order_relaxed);     // @ne1
+  arr[i + 0 * 2].store(2, memory_order_relaxed); // @ne3
+  arr[i].store(3, memory_order_relaxed);         // @ne2
+}
+// reorder same_name_index: sn1 sn2 swap
+void same_name_index(int a, int b) {
+  { const int i = a; arr[i].store(1, memory_order_relaxed); } // @sn1
+  { const int i = b; arr[i].store(1, memory_order_relaxed); } // @sn2
+}
+// The callee changes its parameter.
+static void two_nodes(Node *n, Node *next) {
+  n->v.store(1, memory_order_relaxed); // @tn1
+  n = next;
+  n->v.store(1, memory_order_relaxed); // @tn2
+}
+// reorder walk_nodes: tn1 tn2 swap
+void walk_nodes() { two_nodes(&n1, &n2); }
+
+// Constructors and destructors run their operations.
+struct FenceAtEnd { ~FenceAtEnd() { atomic_thread_fence(memory_order_seq_cst); } };
+struct FenceAtStart { FenceAtStart() { atomic_thread_fence(memory_order_seq_cst); } };
+// reorder fence_in_destructor: fd1 fd2 fixed
+int fence_in_destructor() {
+  x.store(1, memory_order_relaxed); // @fd1
+  { FenceAtEnd f; }
+  return y.load(memory_order_relaxed); // @fd2
+}
+// reorder fence_in_constructor: fc1 fc2 fixed
+int fence_in_constructor() {
+  x.store(1, memory_order_relaxed); // @fc1
+  FenceAtStart f;
+  return y.load(memory_order_relaxed); // @fc2
+}
+struct Guard {
+  atomic<int> &l;
+  explicit Guard(atomic<int> &l) : l(l) { while (l.exchange(1, memory_order_acquire)) {} } // @glock
+  ~Guard() { l.store(0, memory_order_release); } // @gunlock
+};
+// reorder guarded: glock gd fixed
+// reorder guarded: gd gunlock fixed
+void guarded() {
+  Guard g(z);
+  data[0] = 1; // @gd
+}
+
+// A handler runs after a call that may throw, not after the rest of the block.
+void may_throw();
+// reorder handler: h1 h2 swap
+// reorder handler: h2 h3 exclusive
+// reorder handler: h2 h4 swap
+void handler() {
+  x.store(1, memory_order_relaxed); // @h1
+  try {
+    may_throw();
+    y.store(1, memory_order_relaxed); // @h3
+  } catch (...) {
+    z.store(1, memory_order_relaxed); // @h2
+  }
+  p.store(nullptr, memory_order_relaxed); // @h4
+}
+// reorder fence_before_throw: ft1 ft2 fixed
+void fence_before_throw() {
+  x.store(1, memory_order_relaxed); // @ft1
+  try {
+    atomic_thread_fence(memory_order_seq_cst);
+    may_throw();
+  } catch (...) {
+    y.store(1, memory_order_relaxed); // @ft2
+  }
+}
+
+// In a lambda, `this` is the enclosing object.
+struct HasLambda {
+  atomic<int> v;
+  // reorder call_lambda: tl1 tl2 fixed
+  void call_lambda() {
+    auto f = [this] { v.store(1, memory_order_relaxed); }; // @tl1
+    f();
+    v.store(2, memory_order_relaxed); // @tl2
+  }
+};
