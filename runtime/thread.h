@@ -24,6 +24,7 @@ enum WaitKind {
   WAll,    // for the end of all other threads
   WLock,   // for a mutex, rwlock, semaphore or one-time initialization
   WCond, WFutex,
+  WSleep,
   WParked, // for good: at a failure, or while another thread is certified
 };
 
@@ -74,12 +75,23 @@ struct Thread {
   // Notes in spin.now what the test's code keeps for this thread, the current
   // one, before a read or wait that may be part of a spin loop.
   void observe();
+  // The plain memory it wrote last, but for its own stack: a sum of the hashes
+  // of address and value of each byte. So it depends on what the memory holds
+  // now, not on how often it was written.
+  uint64_t written = 0;
 
   // Its own events.
   uint32_t nev = 0;
   uint64_t h = 0;           // hash of them (graph.cpp)
-  uint64_t timedOutAt = 0;  // hash of the values of nev at which a wait timed out
-  uint32_t clockEv = ~0u;   // events of the execution at its last clock_gettime
+  // Hash of what the runtime told it that its events do not show: that a wait
+  // timed out, and what time it is.
+  uint64_t told = 0;
+  void tell(uint64_t what) { told = mix(told, mix(nev, what)); }
+  // Its last look at a clock (see readClock).
+  struct ClockRead {
+    uint32_t nevents = ~0u; // S->nevents then
+    int64_t step = 0;       // how far the clock moved for it
+  } lastClock;
   uint32_t nallocs = 0;     // heap blocks allocated so far (see heapKey)
 
   // --model c++.

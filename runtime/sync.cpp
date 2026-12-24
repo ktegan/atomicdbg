@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <semaphore.h>
+#include <unistd.h>
 #include <unordered_map>
 
 namespace adbg {
@@ -57,10 +58,16 @@ struct Patience {
 };
 constexpr Patience kForever, kTry{true};
 
-// obj is taken: waits for a change. Returns 0, EBUSY or ETIMEDOUT.
-static int waitFor(const void *obj, const Patience &p) {
-  if (p.tryOnly) return EBUSY;
-  return blockUntil({.kind = WLock, .obj = obj, .clock = p.clock}, p.until) ? ETIMEDOUT : 0;
+// The current thread looks at o and learns how many are available.
+static void poll(Obj o, uint64_t available) {
+  logEv({.kind = EvPoll, .addr = (uintptr_t)o.p, .size = o.size, .value = available, .src = self->lastSrc});
+}
+
+// o is taken: waits for a change. Returns 0, EBUSY or ETIMEDOUT.
+static int waitFor(Obj o, const Patience &p) {
+  if (!p.tryOnly && !blockUntil({.kind = WLock, .obj = o.p, .clock = p.clock}, p.until)) return 0;
+  poll(o, 0);
+  return p.tryOnly ? EBUSY : ETIMEDOUT;
 }
 
 // ---------------------------------------------------------------- mutexes and spin locks
@@ -70,16 +77,17 @@ struct Mutex {
 };
 static std::unordered_map<const void *, Mutex> mutexes;
 
-static bool isRecursive(const pthread_mutex_t *m) { return (m->__data.__kind & 3) == PTHREAD_MUTEX_RECURSIVE_NP; }
+static int kindOf(const pthread_mutex_t *m) { return m->__data.__kind & 3; }
 static Obj mutexObj(const void *m) { return {m, sizeof(pthread_mutex_t)}; }
 
-static int relock(const void *m, bool recursive, const Patience &p) {
+static int relock(const void *m, int kind, const Patience &p) {
   Mutex &M = mutexes[m];
-  if (M.owner == self->id && recursive) { ++M.count; return 0; }
+  if (M.owner == self->id && kind == PTHREAD_MUTEX_RECURSIVE_NP) { ++M.count; return 0; }
   while (M.owner != -1) {
+    if (M.owner == self->id && !p.tryOnly && kind == PTHREAD_MUTEX_ERRORCHECK_NP) return EDEADLK;
     if (M.owner == self->id && !p.tryOnly)
       fail(StDeadlock, self->lastSrc, "T%d locks mutex %s it already holds", self->id, symbolize((uintptr_t)m).c_str());
-    if (int e = waitFor(m, p)) return e;
+    if (int e = waitFor(mutexObj(m), p)) return e;
   }
   M.owner = self->id;
   M.count = 1;
@@ -87,20 +95,25 @@ static int relock(const void *m, bool recursive, const Patience &p) {
   return 0;
 }
 
-static int mutexLock(const void *m, bool recursive, const Patience &p = kForever) {
+static int mutexLock(const void *m, int kind, const Patience &p = kForever) {
   sched();
-  return relock(m, recursive, p);
+  return relock(m, kind, p);
 }
 
+// The owner is unknown if something not instrumented locked m.
 static void unlock(const void *m) {
   Mutex &M = mutexes[m];
+  if (M.owner != -1 && M.owner != self->id)
+    fail(StAssert, self->lastSrc, "undefined behavior: T%d unlocks mutex %s, which T%d holds", self->id,
+         symbolize((uintptr_t)m).c_str(), M.owner);
   if (M.owner == self->id && --M.count > 0) return;
   M.owner = -1;
   M.rel = release(mutexObj(m));
 }
 
-static int mutexUnlock(const void *m) {
+static int mutexUnlock(const void *m, int kind) {
   sched();
+  if (kind == PTHREAD_MUTEX_ERRORCHECK_NP && mutexes[m].owner != self->id) return EPERM;
   unlock(m);
   return 0;
 }
@@ -119,8 +132,8 @@ static int rwLock(pthread_rwlock_t *l, bool write, const Patience &p = kForever)
   sched();
   RwLock &R = rwLocks[l];
   while (R.writer != -1 || (write && R.readers)) {
-    if (R.writer == self->id) return EDEADLK;
-    if (int e = waitFor(l, p)) return e;
+    if (R.writer == self->id && !p.tryOnly) return EDEADLK;
+    if (int e = waitFor({l, sizeof *l}, p)) return e;
   }
   if (write) {
     R.writer = self->id;
@@ -158,7 +171,7 @@ static bool onceBegin(const void *o) {
   Once &I = onces[o];
   while (I.state == Once::Running) {
     if (I.owner == self->id) fail(StDeadlock, self->lastSrc, "T%d recursively runs a one-time initialization", self->id);
-    waitFor(o, kForever);
+    waitFor({o, 1}, kForever);
   }
   if (I.state == Once::Done) {
     acquire({o, 1}, I.rel);
@@ -229,8 +242,15 @@ static int semWait(sem_t *s, const Patience &p = kForever) {
   sched();
   Semaphore &X = semOf(s);
   while (X.value == 0)
-    if (int e = waitFor(s, p)) { errno = e == EBUSY ? EAGAIN : e; return -1; }
+    if (int e = waitFor({s, sizeof *s}, p)) { errno = e == EBUSY ? EAGAIN : e; return -1; }
   acquire({s, sizeof *s}, X.rel, --X.value);
+  return 0;
+}
+
+static int semGetValue(sem_t *s, int *v) {
+  sched();
+  *v = semOf(s).value;
+  poll({s, sizeof *s}, *v);
   return 0;
 }
 
@@ -242,7 +262,7 @@ static int condWait(pthread_cond_t *c, pthread_mutex_t *m, const Patience &p = k
   int ev = logEv({.kind = EvWait, .addr = (uintptr_t)c, .src = src});
   bool timeout = !spuriousWake(c) && blockUntil({.kind = WCond, .obj = c, .clock = p.clock}, p.until);
   S->events[ev].old = timeout;
-  relock(m, isRecursive(m), kForever);
+  relock(m, kindOf(m), kForever);
   return timeout ? ETIMEDOUT : 0;
 }
 
@@ -256,6 +276,15 @@ static int condNotify(pthread_cond_t *c, bool all) {
   progress();
   return 0;
 }
+
+// ---------------------------------------------------------------- sleeping
+// The thread waits until the virtual clock reaches the time.
+static int sleepUntil(clockid_t c, const timespec &t) {
+  sched();
+  blockUntil({.kind = WSleep, .clock = c}, &t);
+  return 0;
+}
+static int sleepFor(const timespec &d) { return sleepUntil(CLOCK_MONOTONIC, toTimespec(clockNow(CLOCK_MONOTONIC) + ns(d))); }
 
 } // namespace adbg
 
@@ -271,17 +300,17 @@ extern "C" {
     return what; \
   }
 
-INTERPOSE(pthread_mutex_lock, (pthread_mutex_t *m), (m), mutexLock(m, isRecursive(m)))
-INTERPOSE(pthread_mutex_trylock, (pthread_mutex_t *m), (m), mutexLock(m, isRecursive(m), kTry))
+INTERPOSE(pthread_mutex_lock, (pthread_mutex_t *m), (m), mutexLock(m, kindOf(m)))
+INTERPOSE(pthread_mutex_trylock, (pthread_mutex_t *m), (m), mutexLock(m, kindOf(m), kTry))
 INTERPOSE(pthread_mutex_timedlock, (pthread_mutex_t *m, const timespec *abs), (m, abs),
-          mutexLock(m, isRecursive(m), {false, abs}))
+          mutexLock(m, kindOf(m), {false, abs}))
 INTERPOSE(pthread_mutex_clocklock, (pthread_mutex_t *m, clockid_t clk, const timespec *abs), (m, clk, abs),
-          mutexLock(m, isRecursive(m), {false, abs, clk}))
-INTERPOSE(pthread_mutex_unlock, (pthread_mutex_t *m), (m), mutexUnlock(m))
+          mutexLock(m, kindOf(m), {false, abs, clk}))
+INTERPOSE(pthread_mutex_unlock, (pthread_mutex_t *m), (m), mutexUnlock(m, kindOf(m)))
 
-INTERPOSE(pthread_spin_lock, (pthread_spinlock_t *l), (l), mutexLock((const void *)l, false))
-INTERPOSE(pthread_spin_trylock, (pthread_spinlock_t *l), (l), mutexLock((const void *)l, false, kTry))
-INTERPOSE(pthread_spin_unlock, (pthread_spinlock_t *l), (l), mutexUnlock((const void *)l))
+INTERPOSE(pthread_spin_lock, (pthread_spinlock_t *l), (l), mutexLock((const void *)l, PTHREAD_MUTEX_NORMAL))
+INTERPOSE(pthread_spin_trylock, (pthread_spinlock_t *l), (l), mutexLock((const void *)l, PTHREAD_MUTEX_NORMAL, kTry))
+INTERPOSE(pthread_spin_unlock, (pthread_spinlock_t *l), (l), mutexUnlock((const void *)l, PTHREAD_MUTEX_NORMAL))
 
 INTERPOSE(pthread_rwlock_rdlock, (pthread_rwlock_t *l), (l), rwLock(l, false))
 INTERPOSE(pthread_rwlock_wrlock, (pthread_rwlock_t *l), (l), rwLock(l, true))
@@ -302,7 +331,7 @@ INTERPOSE(sem_wait, (sem_t *s), (s), semWait(s))
 INTERPOSE(sem_trywait, (sem_t *s), (s), semWait(s, kTry))
 INTERPOSE(sem_timedwait, (sem_t *s, const timespec *abs), (s, abs), semWait(s, {false, abs}))
 INTERPOSE(sem_clockwait, (sem_t *s, clockid_t clk, const timespec *abs), (s, clk, abs), semWait(s, {false, abs, clk}))
-INTERPOSE(sem_getvalue, (sem_t *s, int *v), (s, v), (*v = semOf(s).value, 0))
+INTERPOSE(sem_getvalue, (sem_t *s, int *v), (s, v), semGetValue(s, v))
 int sem_init(sem_t *s, int pshared, unsigned v) {
   int r = REAL(sem_init)(s, pshared, v);
   if (interposed()) semaphores[s] = {v, {}};
@@ -352,6 +381,23 @@ int clock_gettime(clockid_t c, timespec *ts) {
     return REAL(clock_gettime)(c, ts);
   *ts = toTimespec(readClock(c));
   return 0;
+}
+
+int nanosleep(const timespec *d, timespec *rem) {
+  if (!interposed() || d->tv_sec < 0 || (uint64_t)d->tv_nsec > 999999999) return REAL(nanosleep)(d, rem);
+  return sleepFor(*d);
+}
+int clock_nanosleep(clockid_t c, int flags, const timespec *t, timespec *rem) {
+  if (!interposed() || t->tv_sec < 0 || (uint64_t)t->tv_nsec > 999999999) return REAL(clock_nanosleep)(c, flags, t, rem);
+  return flags & TIMER_ABSTIME ? sleepUntil(c, *t) : sleepFor(*t);
+}
+int usleep(useconds_t us) {
+  if (!interposed()) return REAL(usleep)(us);
+  return sleepFor(toTimespec(us * 1000ll));
+}
+unsigned sleep(unsigned s) {
+  if (!interposed()) return REAL(sleep)(s);
+  return sleepFor({(time_t)s, 0});
 }
 
 #define UNSUPPORTED(name, params, ...) \

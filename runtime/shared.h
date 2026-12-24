@@ -7,7 +7,7 @@
 namespace adbg {
 
 constexpr uint32_t kMaxChoices = 1 << 16;
-constexpr int kMaxReach = 64;
+constexpr int kMaxReach = 256;
 constexpr int kMaxObs = 32;          // ADBG_OBSERVE values per execution
 constexpr uint32_t kMaxOutcomes = 4096;
 
@@ -141,6 +141,7 @@ struct TestOut {
   uint64_t ignored[kMaxIgnore];  // executions each --ignore spec matched
   int nreach;
   Reach reach[kMaxReach];
+  bool reachFull; // there are more
   const char *covered[kMaxLocs]; // hash set of src strings of executed atomics
   AnalysedRead analysed[kMaxAnalysed];  // hash set by src
   uint32_t noutcomes;

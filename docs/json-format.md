@@ -33,7 +33,10 @@ report, so pass `--test` to choose one.
 
 Fields of each entry in `events[]`:
 - `id`, `tid`
-- `kind`: one of `load store rmw cas_fail fence read write spawn start end join lock unlock wait notify assert free`.
+- `kind`: one of `load store rmw cas_fail fence read write spawn start end join lock unlock wait notify assert free poll`.
+  `poll` is a call that looked at a lock or semaphore without taking it: a
+  failed `try_lock`, a wait that timed out, or `sem_getvalue`. Its `value` is
+  how many were available.
   `read` and `write` are plain accesses. `free` (only with `--graphs`) ends
   the storage at `addr`, `size`. A later access there is to a new object.
 - `order`: `relaxed`, `consume`, `acquire`, `release`, `acq_rel` or `seq_cst`

@@ -56,8 +56,10 @@ extern int64_t vclock;         // ns
 int64_t ns(const timespec &ts);
 timespec toTimespec(int64_t ns);
 int64_t clockNow(clockid_t c); // ns
-// clock_gettime: reading a clock again with no event in between advances it by
-// 1 ms, so that loops polling a clock end.
+// clock_gettime. A thread that reads a clock again with no event in between, or
+// in a spin loop, may wait for a time: the clock then moves by 1 ms, and by
+// twice as much each further time, so any deadline passes soon. It stops after
+// a total of 24 days, so that a loop without a deadline is still a livelock.
 int64_t readClock(clockid_t c);
 void initClocks();
 

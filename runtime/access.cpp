@@ -14,11 +14,11 @@
 namespace adbg {
 
 // ---------------------------------------------------------------- race detection
-enum AccessKind : uint8_t { PlainRead, AtomicWrite, AtomicRead, PlainWrite };
+enum AccessKind : uint8_t { PlainRead, AtomicWrite, AtomicRead, PlainWrite, Free };
 
 static bool conflict(AccessKind a, AccessKind b) {
   auto atomic = [](AccessKind k) { return k == AtomicWrite || k == AtomicRead; };
-  auto write = [](AccessKind k) { return k == AtomicWrite || k == PlainWrite; };
+  auto write = [](AccessKind k) { return k == AtomicWrite || k == PlainWrite || k == Free; };
   return (write(a) || write(b)) && !(atomic(a) && atomic(b));
 }
 
@@ -33,30 +33,40 @@ struct Shadow {
     const char *src = nullptr;
   };
   uint32_t threads = 0; // mask of those that accessed it
+  // Its part of T[writer]->written, which is that of the last plain write.
+  int8_t writer = -1;
+  uint64_t part = 0;
   Access write;
   std::vector<Access> others;
 
   void add(const Access &a) {
-    if (a.kind == PlainWrite) { write = a; return; }
+    if (a.kind == PlainWrite || a.kind == Free) { write = a; return; }
     auto it = std::find_if(others.begin(), others.end(), [&](auto &x) { return x.tid == a.tid && x.kind == a.kind; });
     if (it == others.end()) others.push_back(a);
     else *it = a;
   }
+  void setWriter(int tid, uint64_t p) {
+    if (writer >= 0) T[writer]->written -= part;
+    writer = tid, part = p;
+    if (writer >= 0) T[writer]->written += part;
+  }
 };
 static std::unordered_map<uintptr_t, Shadow> shadows; // by address of the byte
 
-bool access(uintptr_t a, uint64_t n, bool write, bool atomicKind, const char *src) {
+// See access in access.h.
+static bool addAccess(uintptr_t a, uint64_t n, AccessKind kind, const char *src) {
   Thread &t = *self;
-  AccessKind kind = atomicKind ? write ? AtomicWrite : AtomicRead : write ? PlainWrite : PlainRead;
+  bool write = kind != PlainRead && kind != AtomicRead;
   const Shadow::Access now{(int8_t)t.id, kind, t.clock(), (int32_t)S->nevents, src};
   int ev = -1; // of the first race
   auto check = [&](const Shadow::Access &x) {
     if (x.tid < 0 || x.tid == t.id || !conflict(x.kind, kind) || x.clk <= t.vc.c[x.tid] || raceIgnored(src, x.src)) return;
-    static const char *const names[] = {"a plain read", "an atomic write", "an atomic read", "a plain write"};
+    static const char *const verbs[] = {"plain read", "atomic write", "atomic read", "plain write", "free"};
+    static const char *const names[] = {"a plain read", "an atomic write", "an atomic read", "a plain write", "a free"};
     if (ev < 0) ev = logEv({.kind = write ? EvWrite : EvRead, .addr = a, .size = n, .src = src});
     char msg[512];
-    snprintf(msg, sizeof msg, "data race on %s: T%d %s %s at %s conflicts with %s by T%d at %s; neither happens before the other",
-             symbolize(a).c_str(), t.id, atomicKind ? "atomic" : "plain", write ? "write" : "read",
+    snprintf(msg, sizeof msg, "data race on %s: T%d %s at %s conflicts with %s by T%d at %s; neither happens before the other",
+             symbolize(a).c_str(), t.id, verbs[kind],
              shortSrc(src).c_str(), names[x.kind], x.tid, shortSrc(x.src).c_str());
     failRace(src, ev, {x.tid, x.clk, x.ev, x.src, names[x.kind]}, msg);
   };
@@ -72,10 +82,26 @@ bool access(uintptr_t a, uint64_t n, bool write, bool atomicKind, const char *sr
   return shared;
 }
 
-void eraseRange(uintptr_t a, uint64_t n) {
-  if (n > shadows.size()) std::erase_if(shadows, [&](auto &x) { return x.first - a < n; });
+bool access(uintptr_t a, uint64_t n, bool write, bool atomicKind, const char *src) {
+  return addAccess(a, n, atomicKind ? write ? AtomicWrite : AtomicRead : write ? PlainWrite : PlainRead, src);
+}
+
+void newMemory(uintptr_t a, uint64_t n) {
+  auto drop = [](Shadow &s) { s.setWriter(-1, 0); return true; };
+  if (n > shadows.size()) std::erase_if(shadows, [&](auto &x) { return x.first - a < n && drop(x.second); });
   else
-    for (uintptr_t b = a; b < a + n; ++b) shadows.erase(b);
+    for (uintptr_t b = a; b < a + n; ++b)
+      if (auto it = shadows.find(b); it != shadows.end() && drop(it->second)) shadows.erase(it);
+  eraseLocs(a, n);
+}
+
+void freeMemory(uintptr_t a, uint64_t n, const char *src) {
+  addAccess(a, n, Free, src);
+  for (uintptr_t b = a; b < a + n; ++b) {
+    Shadow &s = shadows[b];
+    s.setWriter(-1, 0);
+    s.others.clear();
+  }
   eraseLocs(a, n);
 }
 
@@ -205,12 +231,22 @@ void plainRead(uintptr_t a, uint64_t n, void *out, const char *src) {
   hbPost(src);
 }
 
+// Whether the current thread's stack in use holds a. Thread::observe reads it.
+static bool onOwnStack(uintptr_t a) { return a >= (uintptr_t)__builtin_frame_address(0) && a < (uintptr_t)self->stackTop; }
+
 void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src) {
   hbPre(src);
   bool shared = access(a, n, true, false, src);
   memmove((void *)a, in, n);
+  if (!onOwnStack(a))
+    for (uintptr_t b = a; b < a + n; ++b) shadows[b].setWriter(self->id, mix(b, *(uint8_t *)b));
   plainWriteLocs(a, n, logPlain(EvWrite, a, n, in, shared, src));
   hbPost(src);
+}
+
+void unseenWrite(uintptr_t a, uint64_t n, const char *src) {
+  access(a, n, true, false, src);
+  if (!onOwnStack(a)) shadows[a].setWriter(self->id, mix(self->written, a));
 }
 
 } // namespace adbg

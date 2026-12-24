@@ -125,3 +125,25 @@ ADBG_TEST(reused_heap) {
   tr.join();
   delete hh;
 }
+
+// The use comes after the free, but nothing orders them.
+// expect use_after_free: data_race
+ADBG_TEST(use_after_free) {
+  int *p = new int(1);
+  std::atomic<int> freed{0};
+  std::thread t([&] { delete p; freed.store(1, std::memory_order_relaxed); });
+  if (freed.load(std::memory_order_relaxed)) *p = 2;
+  t.join();
+}
+
+// The memory is a new object by then.
+ADBG_TEST(reuse_after_free) {
+  std::atomic<int *> p{nullptr};
+  std::thread t([&] {
+    delete new int(1);
+    p.store(new int(2), std::memory_order_release);
+  });
+  if (int *q = p.load(std::memory_order_acquire)) *q = 3;
+  t.join();
+  delete p;
+}

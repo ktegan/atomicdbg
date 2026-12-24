@@ -10,6 +10,7 @@
 #include "switch.h"
 #include "symbols.h"
 
+#include <cerrno>
 #include <cstring>
 #include <link.h>
 
@@ -30,6 +31,7 @@ static std::string describe(const Wait &w) {
   case WLock: return "waiting for mutex " + obj();
   case WCond: return "waiting on condition variable " + obj();
   case WFutex: return "waiting for a notify on " + obj();
+  case WSleep: return "sleeping";
   case WParked: return "stopped at a failure";
   }
   return "?";
@@ -190,8 +192,7 @@ void leaveToOthers() { pickNext(false, false); }
 bool blockUntil(Wait w, const timespec *abs) {
   if (abs) w.timed = true, w.deadline = ns(*abs);
   block(w);
-  // The thread can tell a timeout from a wakeup.
-  if (self->timedOut) self->timedOutAt = mix(self->timedOutAt, self->nev);
+  if (self->timedOut) self->tell(ETIMEDOUT);
   return self->timedOut;
 }
 
@@ -219,7 +220,8 @@ static const std::pair<ptrdiff_t, size_t> tls = [] {
   return r;
 }();
 
-// Its stack (its locals, at -O0) and its thread_local variables.
+// Its stack (its locals, at -O0), its thread_local variables, and what it
+// wrote elsewhere.
 void Thread::observe() {
   uint64_t h = 0;
   auto add = [&h](const char *p, const char *end) {
@@ -227,7 +229,7 @@ void Thread::observe() {
   };
   if (frame) add(frame, stackTop);
   add((char *)&self + tls.first, (char *)&self + tls.first + tls.second);
-  spin.now.locals = h;
+  spin.now.locals = mix(h, written);
 }
 
 bool spuriousWake(const void *obj) {
@@ -267,9 +269,14 @@ timespec toTimespec(int64_t t) { return {t / kSecond, t % kSecond}; }
 int64_t clockNow(clockid_t c) { return (c >= 0 && c < kClocks ? clockBase[c] : 0) + vclock; }
 
 int64_t readClock(clockid_t c) {
-  if (self->clockEv == S->nevents) vclock += kSecond / 1000;
-  self->clockEv = S->nevents;
-  return clockNow(c);
+  constexpr int64_t kFirst = kSecond / 1000, kLast = kFirst << 30;
+  auto &r = self->lastClock;
+  if (r.nevents != S->nevents && !self->spin.spinning) r.step = 0;
+  else if (r.step < kLast) vclock += r.step = std::max(2 * r.step, kFirst);
+  r.nevents = S->nevents;
+  int64_t t = clockNow(c);
+  self->tell(t);
+  return t;
 }
 
 void initClocks() {

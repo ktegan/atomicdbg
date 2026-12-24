@@ -91,7 +91,9 @@ static uint64_t stateHash() {
   uint64_t h = mix(mix((last ? self->id : 0) + 1000 * idleRounds), vclock);
   for (int i = 0; i < nthreads; ++i) {
     Thread &t = *T[i];
-    uint64_t th = mix(t.h + t.timedOutAt, i | t.st << 4 | t.spin.kind << 6 | t.wait.kind << 8 | (uint64_t)t.spin.continued << 16 | (uint64_t)t.spin.freeReads << 32);
+    uint64_t th = mix(t.h + t.told, i | t.st << 4 | t.spin.kind << 6 | t.wait.kind << 8 | (uint64_t)t.spin.continued << 16 | (uint64_t)t.spin.freeReads << 32);
+    if (t.lastClock.nevents != ~0u) // decides what its next look at a clock shows
+      th += mix(t.lastClock.step, t.spin.spinning | (t.lastClock.nevents == S->nevents) << 1);
     if (t.wait.kind == WFutex) th += mix((uintptr_t)t.wait.obj, 5); // a requeue may have moved it
     h += mix(th + t.spin.hash());
   }

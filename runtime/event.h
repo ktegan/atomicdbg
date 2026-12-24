@@ -20,6 +20,7 @@ inline bool isRel(int o) { return o == Release || o == AcqRel || o == SeqCst; }
 enum EvKind : uint8_t {
   EvLoad, EvStore, EvRmw, EvCasFail, EvFence, EvRead, EvWrite,
   EvSpawn, EvStart, EvEnd, EvJoin, EvLock, EvUnlock, EvWait, EvNotify, EvAssert, EvFree,
+  EvPoll, // looked at a lock or semaphore, without taking it
 };
 inline bool isAtomic(int kind) { return kind <= EvFence; }
 

@@ -23,7 +23,7 @@ static const char *orderName(int o) {
 
 static const char *kindName(int k) {
   static const char *n[] = {"load", "store", "rmw", "cas_fail", "fence", "read", "write", "spawn",
-                            "start", "end", "join", "lock", "unlock", "wait", "notify", "assert", "free"};
+                            "start", "end", "join", "lock", "unlock", "wait", "notify", "assert", "free", "poll"};
   return k < 17 ? n[k] : "?";
 }
 
@@ -108,6 +108,7 @@ std::string eventText(const Event &e) {
   case EvNotify: snprintf(b, sizeof b, "notify %s (%lu waiting)", loc.c_str(), v); break;
   case EvAssert: snprintf(b, sizeof b, "ASSERTION FAILED"); break;
   case EvFree: snprintf(b, sizeof b, "free  %s (%lu bytes)", loc.c_str(), (unsigned long)e.size); break;
+  case EvPoll: snprintf(b, sizeof b, "poll  %s: %lu available", loc.c_str(), v); break;
   default: snprintf(b, sizeof b, "?");
   }
   std::string r = b;
@@ -203,7 +204,9 @@ static void printAnalysis() {
 }
 
 void printResult(const TestResult &r) {
-  if (S->status == StBound)
+  if (S->status == StBound && !r.search.n.execs)
+    printf("INCOMPLETE  %s  all %lu runs were discarded; nothing was checked\n", r.test, (unsigned long)r.search.n.discarded);
+  else if (S->status == StBound)
     printf("INCOMPLETE  %s  all %lu executions were cut off (%s); nothing was checked\n", r.test, (unsigned long)r.search.n.execs, r.search.n.cutOffBy);
   if (S->status != StOk && S->status != StBound) printFailure(r);
   if (S->status != StOk) return;

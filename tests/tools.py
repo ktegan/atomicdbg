@@ -306,6 +306,31 @@ def random_mode():
     return ok, outs
 
 
+def random_finds_nothing_new():
+    # Outcomes that only --random finds were wrongly skipped by the search.
+    rc, out = py("validate/sampled.py", "--seed", 1, "--tests", 8, "--runs", 500)
+    return rc == 0, out
+
+
+def generated(source, *args):
+    with tempfile.TemporaryDirectory() as d:
+        f = pathlib.Path(d) / "t.cpp"
+        f.write_text("#include <atomicdbg.h>\nADBG_TEST(t) {\n" + source + "}\n")
+        return adbg("check", f, *args)
+
+
+def too_many_names():
+    # A condition or value that does not fit is an error, not ignored.
+    rc1, out1 = generated("".join(f'  ADBG_REACHABLE({i} < 256, "r{i}");\n' for i in range(257)))
+    rc2, out2 = generated("".join(f'  ADBG_OBSERVE("o{i}", {i});\n' for i in range(33)))
+    return rc1 == rc2 == 1 and "more than 256 ADBG_REACHABLE" in out1 and "more than 32 ADBG_OBSERVE" in out2, out1 + out2
+
+
+def random_all_cut_off():
+    rc, out = generated("  volatile int v;\n  for (int i = 0; i < 100; ++i) __atomic_store_n(&v, i, 0);\n", "--random", 5, "--max-steps", 50)
+    return rc == 1 and "INCOMPLETE" in out and "exceeded 50 steps" in out, out
+
+
 def explain_names_limits():
     # executions pruned by --max-steps are a limit of the claim; a file with several tests needs --test
     f = ROOT / "tests" / "litmus" / "wait.cpp"
@@ -482,4 +507,5 @@ CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_s
          analysis_containers_and_exit, analysis_library_and_integer_pointers, analysis_library_effects, cutoff_warning,
          stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, stuck_child_killed,
          jobs_same_result, checkpoint_resume, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
-         analysis_pointers_from_outside, analysis_join_and_asm, random_mode, explain_names_limits]
+         analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
+         explain_names_limits]

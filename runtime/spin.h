@@ -36,15 +36,17 @@ struct Spin {
 
   struct Read {
     uint64_t val = 0;
-    const char *src = nullptr;
-    int stale = 0; // stale or promised reads in a row
-    int w = 0;     // write read, -1: promised
+    int w = 0;      // write read, -1: promised
     int passes = 0; // rereads in a row between which the thread changed something
     At at;
     uint64_t nstale = 0;
   };
-  std::unordered_map<uintptr_t, Read> last; // the last read of each location
+  // The last read of each location at each source place, by both.
+  std::unordered_map<uint64_t, Read> last;
+  static uint64_t key(uintptr_t a, const char *src) { return mix(a, (uintptr_t)src); }
+  std::unordered_map<uintptr_t, int> stale; // stale or promised reads in a row, by location
   uint64_t nstale = 0; // stale and promised reads of any location
+  bool spinning = false; // the last read repeated an earlier one
 
   struct Retry { // spurious failures or wakeups in a row
     int n = 0;
@@ -59,29 +61,39 @@ struct Spin {
   int freeReads = 0;           // spin reads left before it yields again
   uintptr_t writing = 0;       // location it spins on although it changes something on every pass
 
-  void read(uintptr_t a, uint64_t val, const char *src, int w, bool stale) {
-    Read &r = last[a];
+  void read(uintptr_t a, uint64_t val, const char *src, int w, bool isStale) {
+    auto [it, first] = last.try_emplace(key(a, src));
+    Read &r = it->second;
     // With a stale read since the last read of a, the loop still has newer values to see.
-    bool again = r.src == src && r.val == val && !stale, wrote = r.at.writes != now.writes;
+    bool again = !first && r.val == val && !isStale, wrote = r.at.writes != now.writes;
     int passes = again ? std::min(r.passes + wrote, kWritePasses) : 0;
     if (passes >= kWritePasses) writing = a;
     else if (writing == a) writing = 0;
-    if (again && (!wrote || passes >= kWritePasses)) {
+    spinning = again && (!wrote || passes >= kWritePasses);
+    if (spinning) {
       if (!wrote && r.at.locals == now.locals && r.nstale == nstale) kind = Pure, addr = a;
       else if (freeReads > 0) --freeReads;
       else kind = Yield;
     }
-    nstale += stale;
-    r = {val, src, stale ? r.stale + 1 : 0, w, passes, now, nstale};
+    nstale += isStale;
+    stale[a] = isStale ? stale[a] + 1 : 0;
+    r = {val, w, passes, now, nstale};
   }
   void readPromised(uintptr_t a, uint64_t val, const char *src) {
-    Read &r = last[a];
-    r = {val, src, r.stale + 1, -1, 0, now, ++nstale};
+    spinning = false;
+    ++stale[a];
+    last[key(a, src)] = {val, -1, 0, now, ++nstale};
   }
   // Whether the thread may read another stale or promised value of a.
   bool mayReadStale(uintptr_t a) const {
-    auto r = last.find(a);
-    return r == last.end() || r->second.stale < O.staleRepeat;
+    auto r = stale.find(a);
+    return r == stale.end() || r->second < O.staleRepeat;
+  }
+  // Whether the thread would only repeat its last read there: it read write w
+  // and has changed nothing since.
+  bool wouldRepeat(uintptr_t a, const char *src, int w) const {
+    auto r = last.find(key(a, src));
+    return r != last.end() && r->second.at == now && r->second.w == w;
   }
   // The newest value of a changed from u to v. Returns whether that restores
   // an earlier state of the thread.
@@ -113,8 +125,10 @@ struct Spin {
   uint64_t hash() const {
     uint64_t h = writing;
     for (uintptr_t a : idle) h += mix(a, 3);
-    for (auto &[a, r] : last)
-      if (r.stale || r.passes) h += mix(a, r.stale | (uint64_t)r.passes << 32);
+    for (auto &[a, n] : stale)
+      if (n) h += mix(a, n);
+    for (auto &[k, r] : last)
+      if (r.passes) h += mix(k, (uint64_t)r.passes << 32);
     for (auto &[site, r] : spurious)
       if (r.n) h += mix((uintptr_t)site, r.n + 100);
     return h;

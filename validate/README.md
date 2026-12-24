@@ -16,13 +16,14 @@ answers a different question:
 | `conditions.py` | which outcomes satisfy each test's `exists` clause, for atomicdbg and herd7? | the reports of the runs above |
 | `fuzz.py` | does the promise analysis change the result on generated programs, and does it catch planted bugs? | atomicdbg without the analysis |
 | `hard.py` | does the promise analysis ever clear a read that a later write depends on? | generated programs with a known dependency |
+| `sampled.py` | does the search skip an outcome of locks, semaphores, timeouts or clocks? | random runs, which do not use what the search has seen |
 | `test_axioms.py` | does `axioms.py` reject executions that break each axiom? | hand-written executions |
 
 Four files are not checks. `explain.py` implements `adbg explain`, on top of
 `axioms.py`. `gen_corpus.py` generates the tests. `results.py` prints the
 tables of `RESULTS.md`. `litmus.py`, `asm.py` and `checker.py` are shared code.
 `tests/run.py` runs `test_axioms.py`, `cases.py`, and `bounds.py` on `models/`.
-It also runs `check.py` on a few tests. The other checks are run by hand.
+It also runs `check.py` on a few tests, and `sampled.py` on a few programs. The other checks are run by hand.
 
 ## Setup
 

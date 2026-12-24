@@ -33,6 +33,11 @@ static void setResult(Status st, const char *src = nullptr) {
 
 // Fails a passed test if one of its ADBG_REACHABLE conditions never held.
 static bool allReached(const TestResult &r) {
+  if (S->reachFull) {
+    setResult(StError);
+    snprintf(S->msg, sizeof S->msg, "more than %d ADBG_REACHABLE conditions", kMaxReach);
+    return false;
+  }
   for (const Reach *x = S->reach; x < S->reach + S->nreach; ++x) {
     if (x->hit) continue;
     setResult(StAssert, x->src);
@@ -94,7 +99,7 @@ bool checkTest(const Test &t) {
   else {
     r.complete = s.done != Search::kNone;
     r.exhaustive = r.complete && !s.cutByBound && !S->capped && !s.n.cutOff;
-    if (!O.randomRuns && s.n.cutOff == s.n.execs) setResult(StBound);
+    if (s.n.cutOff == s.n.execs) setResult(StBound);
     else if (allReached(r)) {
       setResult(StOk);
       S->msg[0] = 0;

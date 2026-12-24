@@ -20,6 +20,7 @@ void noteReach(const char *name, const char *src, bool hit) {
   Reach *end = S->reach + S->nreach, *r = std::find_if(S->reach, end, [&](const Reach &r) { return r.name == name; });
   if (r != end) r->hit |= hit;
   else if (S->nreach < kMaxReach) S->reach[S->nreach++] = {name, src, hit};
+  else S->reachFull = true;
 }
 
 // The same values by name, observed in any order.
@@ -126,6 +127,7 @@ void mergeWorker(const Shared &w) {
   S->capped |= w.capped;
   S->hbChecks += w.hbChecks;
   for (int k = 0; k < kMaxIgnore; ++k) S->ignored[k] += w.ignored[k];
+  S->reachFull |= w.reachFull;
   for (int i = 0; i < w.nreach; ++i) noteReach(w.reach[i].name, w.reach[i].src, w.reach[i].hit);
   for (const char *c : w.covered)
     if (c) noteCovered(c);

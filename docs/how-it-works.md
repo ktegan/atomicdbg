@@ -167,11 +167,20 @@ The README has the commands and the limitations.
     `std::counting_semaphore`) block the thread in the scheduler. Lost
     wakeups then show up as deadlocks. Condition variable and futex waits
     may wake spuriously.
+    `pthread_mutex_trylock` and similar calls, and waits that time out, are
+    steps of the thread too. A `try_lock` never fails spuriously, which C++
+    allows it to. Unlocking a mutex that another thread holds is a failure.
   - **Time:** during a test, clocks show the time the run started plus a
     virtual offset, the same in every execution. A wait with a deadline may
     time out: for free when no other thread can run, otherwise at the cost
-    of a preemption. A timeout advances the clock to the deadline; reading a
-    clock twice with nothing in between advances it by 1 ms.
+    of a preemption. A timeout advances the clock to the deadline. Sleeping
+    is such a wait, so it takes no real time.
+
+    A thread that reads a clock twice with nothing in between, or in a spin
+    loop, may be waiting for a time. Each such reading advances the clock,
+    first by 1 ms, then by twice as much each time. So any deadline passes
+    within a few dozen passes. Reading a clock is not a scheduling point:
+    other threads do not run between it and the operation before.
   - **Spinning:** a thread spins if it reads the newest value at the same
     place again, and none of its own atomic writes in between changed a value
     for good. A guard set and cleared around each poll changes nothing for
@@ -184,7 +193,8 @@ The README has the commands and the limitations.
     `--timeout`.
 
     A spinning thread yields:
-    - If its stack and its `thread_local` variables are unchanged too, running it again would only repeat
+    - If its stack, its `thread_local` variables and the other memory it
+      writes hold what they held before, running it again would only repeat
       itself. It waits until another thread makes progress.
     - Otherwise it may continue at the cost of a preemption. That pays for up
       to 64 more spin reads while the other threads stall. With `--bound -1`

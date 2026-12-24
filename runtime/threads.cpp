@@ -67,7 +67,7 @@ static void *trampoline(void *p) {
   if (!pthread_getattr_np(pthread_self(), &at)) {
     void *lo;
     size_t n;
-    if (!pthread_attr_getstack(&at, &lo, &n)) eraseRange((uintptr_t)lo, n);
+    if (!pthread_attr_getstack(&at, &lo, &n)) newMemory((uintptr_t)lo, n);
     pthread_attr_destroy(&at);
   }
   logEv({.kind = EvStart, .sync = t->spawnEv});

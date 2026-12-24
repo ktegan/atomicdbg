@@ -8,11 +8,16 @@ namespace adbg {
 // records this one. atomicKind: an atomic or racy-scope access. These race
 // only with plain ones. Returns whether another thread has touched the bytes.
 bool access(uintptr_t a, uint64_t n, bool write, bool atomicKind, const char *src);
-// Forgets all accesses to [a, a+n): the memory is freed or new.
-void eraseRange(uintptr_t a, uint64_t n);
+// [a, a+n) was allocated: forgets all accesses to it.
+void newMemory(uintptr_t a, uint64_t n);
+// The current thread frees [a, a+n). An access races with that until the
+// memory is allocated again.
+void freeMemory(uintptr_t a, uint64_t n, const char *src);
 
 void plainRead(uintptr_t a, uint64_t n, void *out, const char *src);
 void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src);
+// Uninstrumented code will write [a, a+n) for the current thread.
+void unseenWrite(uintptr_t a, uint64_t n, const char *src);
 
 // Accesses in an adbg::RacyScope. string: a memcpy or memset, which may run as
 // a fast-string instruction.

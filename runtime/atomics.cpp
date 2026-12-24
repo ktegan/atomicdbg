@@ -203,7 +203,7 @@ void __adbg_observe(const char *name, long long value) {
   if (!instrumented() || S->mode == Mode::Certify) return;
   Outcome &o = S->obs;
   uint32_t k = std::find_if(o.names, o.names + o.n, [&](const char *s) { return !strcmp(s, name); }) - o.names;
-  if (k == kMaxObs) return;
+  if (k == kMaxObs) fail(StError, self->lastSrc, "more than %d ADBG_OBSERVE names", kMaxObs);
   if (k == o.n) o.names[o.n++] = name;
   o.vals[k] = value;
 }
@@ -304,7 +304,8 @@ void __adbg_access(void *p, uint64_t n, int write, const char *src) {
   if (!instrumented() || !n || self->racyDepth) return;
   ntBefore((uintptr_t)p, n);
   hbPre(src);
-  access((uintptr_t)p, n, write, false, src);
+  if (write) unseenWrite((uintptr_t)p, n, src);
+  else access((uintptr_t)p, n, false, false, src);
   hbPost(src);
 }
 
@@ -314,7 +315,7 @@ void __adbg_alloc(void *p, uint64_t n) {
   heapAllocated((uintptr_t)p, n);
   // New memory, though it may have been freed where nothing is instrumented
   // (libstdc++ frees exception objects).
-  eraseRange((uintptr_t)p, n);
+  newMemory((uintptr_t)p, n);
 }
 
 void __adbg_free(void *p) {
@@ -323,11 +324,10 @@ void __adbg_free(void *p) {
   size_t n = heapBlockSize(a);
   if (!n) n = malloc_usable_size(p); // allocated elsewhere
   ntBefore(a, n);
-  access(a, n, true, false, self->lastSrc);
   // --graphs: the storage ends here, and a later allocation of it is a new
   // object ([new.delete.dataraces]).
   if (!O.graphs.empty()) logEv({.kind = EvFree, .addr = a, .size = n, .src = self->lastSrc});
-  eraseRange(a, n);
+  freeMemory(a, n, self->lastSrc);
 }
 
 void __adbg_name(void *p, uint64_t n, const char *name) { nameObject((uintptr_t)p, n, name); }

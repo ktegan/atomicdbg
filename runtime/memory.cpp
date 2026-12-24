@@ -24,7 +24,7 @@ std::vector<Loc *> AllLocs;
 
 // Whether the event may bring in other threads' values. Plain reads do not
 // count: one that saw another thread's write without happens-before is a race.
-static bool isInput(int k) { return k == EvLoad || k == EvRmw || k == EvCasFail || k == EvLock || k == EvJoin || k == EvWait; }
+static bool isInput(int k) { return k == EvLoad || k == EvRmw || k == EvCasFail || k == EvLock || k == EvPoll || k == EvJoin || k == EvWait; }
 
 int logEv(Event e) {
   if (S->nevents >= kMaxEvents) cutOff("event log full");
@@ -35,7 +35,7 @@ int logEv(Event e) {
   ++t.nev;
   if (e.src) t.lastSrc = e.src;
   if (isInput(e.kind)) t.lastInput = id;
-  if (e.kind == EvLock || e.kind == EvWait)
+  if (e.kind == EvLock || e.kind == EvPoll || e.kind == EvWait)
     for (uint32_t &c : t.dep.c) c = id;
   if (e.kind == EvWrite || e.kind == EvUnlock || e.kind == EvNotify) markSpread();
   if (isAtomic(e.kind)) {
@@ -201,10 +201,8 @@ std::vector<int> candidates(const Loc &L, const ReadUse &use, const char *src) {
   // Bound how often a thread reads stale values of L in a row, so spin loops
   // eventually observe newer writes. Rereading the last write read is no loss if nothing else changed.
   if (c.size() > 1 && !t.spin.mayReadStale(L.addr)) {
-    const Spin::Read &r = t.spin.last[L.addr];
-    bool repeat = r.src == src && r.at == t.spin.now;
     for (size_t i = 1; i < c.size(); ++i)
-      if (!repeat || c[i] != r.w) S->capped |= CapStale;
+      if (!t.spin.wouldRepeat(L.addr, src, c[i])) S->capped |= CapStale;
     c.resize(1);
   }
   return c;

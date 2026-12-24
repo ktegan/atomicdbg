@@ -1,7 +1,7 @@
 // atomicdbg user API.
 //
 // Production code may include this header; without -DATOMICDBG every macro
-// except ADBG_TEST is a no-op. -DADBG_STRESS (adbg stress) registers tests
+// except ADBG_TEST is a no-op and does not evaluate its arguments. -DADBG_STRESS (adbg stress) registers tests
 // and records assertions and outcomes for native runs (runtime/stress.c).
 #pragma once
 
@@ -39,8 +39,12 @@ void __adbg_observe(const char *name, long long value);
   static void name(void)
 #endif
 
-// Fails the current execution and prints its trace.
-#define ADBG_ASSERT(cond, msg)                                                 \
+// ADBG_ASSERT(cond) or ADBG_ASSERT(cond, "message"): if cond is false, fails
+// the current execution and prints its trace.
+#define ADBG_ASSERT(...) ADBG_ASSERT_PICK(__VA_ARGS__, ADBG_ASSERT2, ADBG_ASSERT1, )(__VA_ARGS__)
+#define ADBG_ASSERT_PICK(a, b, which, ...) which
+#define ADBG_ASSERT1(cond) ADBG_ASSERT2(cond, #cond)
+#define ADBG_ASSERT2(cond, msg)                                                \
   do {                                                                         \
     if (!(cond)) __adbg_assert_fail(msg, ADBG_HERE);                           \
   } while (0)
@@ -51,11 +55,23 @@ void __adbg_observe(const char *name, long long value);
 
 // Records a value of the execution's outcome (for example a register of a
 // litmus test, read after the threads are joined). A passing run lists every
-// distinct outcome; `name` must be a string literal.
+// distinct outcome; `name` must be a string literal, and `value` no
+// floating-point number.
+#ifdef __cplusplus
+#define ADBG_OBSERVE(name, value) __adbg_observe(name, ::adbg::observed(value))
+#else
 #define ADBG_OBSERVE(name, value) __adbg_observe(name, (long long)(value))
+#endif
 
+// ADBG_RACY_SCOPE(); marks the rest of the enclosing block as an
+// adbg::RacyScope.
 #ifdef __cplusplus
 namespace adbg {
+template <class T> long long observed(T v) { return (long long)v; }
+long long observed(float) = delete;
+long long observed(double) = delete;
+long long observed(long double) = delete;
+
 // Accesses made while a RacyScope is alive are deliberate races, such as a
 // seqlock's payload copy. They are modelled as relaxed atomic accesses of
 // aligned units (--granule bytes, default 8), like P1478
@@ -68,16 +84,22 @@ struct RacyScope {
   RacyScope &operator=(const RacyScope &) = delete;
 };
 } // namespace adbg
+#else
+__attribute__((unused)) static void __adbg_racy_leave(int *unused) { __adbg_racy(*unused); }
+#define ADBG_RACY_SCOPE() \
+  __attribute__((cleanup(__adbg_racy_leave))) int ADBG_CAT(adbg_racy_, __LINE__) = (__adbg_racy(1), 0)
 #endif
 
 #else
 #ifdef __cplusplus
 namespace adbg {
-struct RacyScope {};
+struct [[maybe_unused]] RacyScope {};
 } // namespace adbg
+#else
+#define ADBG_RACY_SCOPE() ((void)0)
 #endif
 #define ADBG_TEST(name) __attribute__((unused)) static void name(void)
-#define ADBG_ASSERT(cond, msg) ((void)0)
+#define ADBG_ASSERT(...) ((void)0)
 #define ADBG_REACHABLE(cond, name) ((void)0)
 #define ADBG_OBSERVE(name, value) ((void)0)
 #endif
@@ -85,5 +107,5 @@ struct RacyScope {};
 #define ADBG_CAT2(a, b) a##b
 #define ADBG_CAT(a, b) ADBG_CAT2(a, b)
 #ifdef __cplusplus
-#define ADBG_RACY_SCOPE() ::adbg::RacyScope ADBG_CAT(adbg_racy_, __LINE__)
+#define ADBG_RACY_SCOPE() [[maybe_unused]] ::adbg::RacyScope ADBG_CAT(adbg_racy_, __LINE__)
 #endif
