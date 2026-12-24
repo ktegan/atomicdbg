@@ -142,7 +142,11 @@ void mergeWorker(const Shared &w) {
     if (x.addr) noteAsked(x.addr, x.size, x.tids);
   S->askedFull |= w.askedFull;
   for (const WideVal &v : w.wide)
-    if (WideVal *d = v.key ? wideSlot(v.key) : nullptr; d && !d->key) *d = v;
+    if (v.key) {
+      WideVal *d = wideSlot(v.key);
+      if (!d) S->capped |= CapWide;
+      else *d = v;
+    }
   for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= w.spawners[k];
   for (const CertEntry &c : w.certs)
     if (CertEntry *d = c.key ? certSlot(c.key) : nullptr; d && !d->key) *d = c;

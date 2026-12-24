@@ -69,6 +69,7 @@ uint64_t toVal(const void *p, uint64_t n) {
   if ((!fresh && it->second != b) || (w && w->key && memcmp(w->bytes, p, n)))
     fail(StError, nullptr, "hash collision between %lu-byte atomic values", (unsigned long)n);
   if (w && !w->key) memcpy(w->bytes, p, n), w->key = v;
+  if (!w && n <= kMaxPromised && O.cxx) S->capped |= CapWide;
   return v;
 }
 
@@ -101,12 +102,47 @@ const Loc *findLoc(uintptr_t a) {
   return it == Locs.end() ? nullptr : it->second;
 }
 
-struct Block { uintptr_t end; int tid; uint32_t n; }; // n: how many the thread had allocated before
+struct Block {
+  uintptr_t end;
+  int tid;
+  uint32_t n;       // how many the thread had allocated before
+  int freedBy = -1; // thread
+};
 static std::map<uintptr_t, Block> Blocks; // by start
 
+// Whether an atomic location has held a pointer into [a, end), perhaps with a
+// tag in its upper bits or beside it.
+static bool pointerHeld(uintptr_t a, uintptr_t end) {
+  auto into = [=](uint64_t v) { return (v & 0xffffffffffff) - a < end - a; };
+  return std::any_of(W.begin(), W.end(), [&](const WriteRec &w) {
+    if (into(w.val)) return true;
+    auto it = Blobs.find(w.val);
+    if (it == Blobs.end()) return false;
+    for (size_t i = 0; i + 8 <= it->second.size(); i += 8) {
+      uint64_t v;
+      memcpy(&v, it->second.data() + i, 8);
+      if (into(v)) return true;
+    }
+    return false;
+  });
+}
+
 void heapAllocated(uintptr_t a, uint64_t n) {
-  Blocks.erase(Blocks.lower_bound(a), Blocks.lower_bound(a + n));
+  // The order in which threads free blocks decides which one an allocation
+  // gets, and the state hash does not have that order. It matters if an
+  // atomic has held a pointer to one of them.
+  bool byOther = false, held = false;
+  for (auto &[b, x] : Blocks)
+    if (x.freedBy >= 0 && x.end - b >= n) byOther |= x.freedBy != self->id, held = held || pointerHeld(b, x.end);
+  if (byOther && held) S->capped |= CapReuse;
+  auto old = Blocks.lower_bound(a), end = Blocks.lower_bound(a + n);
+  if (old != end) self->tell(heapKey(a));
+  Blocks.erase(old, end);
   Blocks[a] = {a + n, self->id, self->nallocs++};
+}
+
+void heapFreed(uintptr_t a) {
+  if (auto it = Blocks.find(a); it != Blocks.end()) it->second.freedBy = self->id;
 }
 
 std::pair<uintptr_t, uintptr_t> heapBlock(uintptr_t a) {

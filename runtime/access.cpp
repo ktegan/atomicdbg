@@ -119,7 +119,8 @@ static bool addAccess(uintptr_t a, uint64_t n, AccessKind kind, const char *src)
   const Shadow::Access now{(int8_t)t.id, kind, t.clock(), (int32_t)S->nevents, src};
   int ev = -1; // of the first race
   auto check = [&](const Shadow::Access &x) {
-    if (x.tid < 0 || x.tid == t.id || !conflict(x.kind, kind) || x.clk <= t.vc.c[x.tid] || raceIgnored(src, x.src)) return;
+    if (x.tid < 0 || x.tid == t.id || !conflict(x.kind, kind) || x.clk <= t.vc.c[x.tid]) return;
+    if (raceIgnored(src, x.src)) return t.tell(mix(x.tid, x.clk)); // the order may decide what the memory holds
     static const char *const verbs[] = {"plain read", "atomic write", "atomic read", "plain write", "free"};
     static const char *const names[] = {"a plain read", "an atomic write", "an atomic read", "a plain write", "a free"};
     if (ev < 0) ev = logEv({.kind = write ? EvWrite : EvRead, .addr = a, .size = n, .src = src});
@@ -170,6 +171,7 @@ void freeMemory(uintptr_t a, uint64_t n, const char *src) {
 
 // ---------------------------------------------------------------- racy scopes
 void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
+  hbPre(src);
   for (uintptr_t b = a; b < a + n;) {
     sched(NtStores::Stay);
     Loc &L = racyUnit(b, src);
@@ -180,6 +182,7 @@ void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
     uint64_t v = readLoc(L, Relaxed, {ReadUse::Load, mayTakePromise(verdict, src)}, src);
     for (; b < a + n && b < L.addr + L.size; ++b) out[b - a] = (uint8_t)(v >> (8 * (b - L.addr)));
   }
+  hbPost(src);
 }
 
 // Writes bytes [b, e) of racy unit L; returns the write. `last`: the write
@@ -200,6 +203,7 @@ static int racyStore(Loc &L, uintptr_t b, uintptr_t e, const uint8_t *in, const 
 }
 
 void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src, bool string) {
+  hbPre(src);
   string &= !O.ntPlain;
   Thread &t = *self;
   for (uintptr_t b = a; b < a + n;) {
@@ -217,6 +221,7 @@ void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src, bool
     opDone();
   }
   t.strOpen = false;
+  hbPost(src);
 }
 
 // A fast-string instruction (REP MOVS, REP STOS) may store a byte again after

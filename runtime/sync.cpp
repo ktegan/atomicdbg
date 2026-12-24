@@ -260,6 +260,7 @@ static bool onceBegin(const void *o) {
   if (I.state == Once::Done) return false;
   I.state = Once::Running;
   I.owner = self->id;
+  self->tell(1);
   return true;
 }
 
@@ -310,8 +311,9 @@ static int semPost(sem_t *s) {
   sched();
   touch(s);
   Semaphore &X = semOf(s);
-  if (X.value == SEM_VALUE_MAX) { errno = EOVERFLOW; return -1; }
+  if (X.value == SEM_VALUE_MAX) { noteLook({s, sizeof *s}, X.value); errno = EOVERFLOW; return -1; }
   Released r = release({s, sizeof *s}, ++X.value);
+  self->spin.wrote((uintptr_t)s, X.value, X.value - 1);
   X.rel.clock.join(r.clock);
   X.rel.ev = r.ev;
   return 0;
@@ -324,6 +326,8 @@ static int semWait(sem_t *s, const Patience &p = kForever) {
   while (X.value == 0)
     if (int e = waitFor({s, sizeof *s}, p)) { errno = e == EBUSY ? EAGAIN : e; return -1; }
   acquire({s, sizeof *s}, X.rel, --X.value);
+  self->spin.wrote((uintptr_t)s, X.value, X.value + 1);
+  for (uint32_t c : X.rel.clock.c) self->tell(c); // the event names only the last post
   return 0;
 }
 

@@ -2,7 +2,10 @@
 // be skipped, and a PASS must only claim what was explored.
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
+#include <semaphore.h>
 #include <thread>
+#include <unistd.h>
 #include "atomicdbg.h"
 using namespace std;
 #define RLX memory_order_relaxed
@@ -252,4 +255,94 @@ ADBG_TEST(all_pruned) {
   atomic<int> c{0};
   for (int i = 0; i < 100; ++i) c.fetch_add(1, RLX);
   ADBG_ASSERT(false, "bug at the end of a long execution");
+}
+
+// A wait synchronizes with every earlier post, so their order matters: the
+// last thread may take the post that does not come after the write of data.
+// args post_order: --bound -1
+// expect post_order: data_race
+ADBG_TEST(post_order) {
+  sem_t s;
+  sem_init(&s, 0, 0);
+  atomic<int> go{0};
+  int data = 0;
+  thread a([&] { data = 1; sem_post(&s); }), b([&] { sem_post(&s); });
+  thread c([&] { sem_wait(&s); go.store(1, RLX); });
+  thread d([&] { sem_wait(&s); if (go.load(RLX)) { volatile int r = data; (void)r; } });
+  a.join(), b.join(), c.join(), d.join();
+}
+
+// The second thread runs the initializer, and it sees what a third did after
+// both threads were ready.
+// args who_runs_once: --bound -1
+ADBG_TEST(who_runs_once) {
+  once_flag once;
+  atomic<int> setting{0}, ready[2]{};
+  int by = -1, saw = 0;
+  auto user = [&](int i) {
+    ready[i].store(1, RLX);
+    call_once(once, [&] { saw = setting.load(), by = i; });
+  };
+  thread a(user, 0), b(user, 1), c([&] { if (ready[0].load(RLX) && ready[1].load(RLX)) setting.store(1); });
+  a.join(), b.join(), c.join();
+  ADBG_REACHABLE(by == 1 && saw, "the second thread, late");
+}
+
+// An allocation may get the block that another thread has just freed.
+// args reused_block: --bound -1
+// expect reused_block: assertion
+ADBG_TEST(reused_block) {
+  int *a = new int(1);
+  atomic<int *> head{a};
+  atomic<int> freed{0}, x{0};
+  thread t([&] { delete head.exchange(nullptr); freed.store(1, RLX); });
+  x.store(1, RLX);
+  int *b = new int(2);
+  freed.load(RLX);
+  bool same = a == b;
+  t.join();
+  delete b;
+  ADBG_ASSERT(!same, "the address was used again");
+}
+
+// Which of several freed blocks it gets is a limit of the search, if an atomic
+// has held a pointer to one.
+// args one_of_two_blocks: --bound -1
+// expect one_of_two_blocks: bounded
+ADBG_TEST(one_of_two_blocks) {
+  int *a = new int(1), *b = new int(2);
+  atomic<int *> head{b};
+  thread t([=] { delete a; }), u([&] { delete head.exchange(nullptr); });
+  t.join(), u.join();
+  delete new int(3);
+}
+
+// A loop that takes from a semaphore ends. One that posts gives every count.
+ADBG_TEST(drain_semaphore) {
+  sem_t s;
+  sem_init(&s, 0, 10);
+  atomic<int> stop{0};
+  thread t([&] { while (sem_trywait(&s) == 0) if (stop.load(RLX)) break; });
+  t.join();
+}
+// expect post_in_loop: assertion
+ADBG_TEST(post_in_loop) {
+  sem_t s;
+  sem_init(&s, 0, 0);
+  atomic<int> stop{0};
+  thread t([&] { while (!stop.load(RLX)) sem_post(&s); });
+  int v;
+  sem_getvalue(&s, &v);
+  stop.store(1, RLX);
+  t.join();
+  ADBG_ASSERT(v < 3);
+}
+
+// The table of 16-byte values that loads may read early is full.
+struct P16 { long a, b; };
+// args many_wide_values: --model c++
+// expect many_wide_values: bounded
+ADBG_TEST(many_wide_values) {
+  atomic<P16> x{{0, 0}};
+  for (int i = 1; i <= 4200; ++i) x.store({i, 7}, RLX);
 }

@@ -136,7 +136,8 @@ previous run.
 - `--hb A B`: every execution of B must have an execution of A that happens
   before it. Each of A and B is written as `file:line`, or just `line`.
   B matches by line and by trailing path components (`b.h` matches
-  `dir/b.h`, not `ab.h`).
+  `dir/b.h`, not `ab.h`). They are atomic operations, fences, or reads and
+  writes of memory that threads share. Calls that lock or wait do not count.
 - `--ignore SPEC`: do not report failures that match SPEC. After a matching
   data race, the thread goes on. Any other matching failure drops the
   execution, and the search goes on. The result line counts the executions
@@ -366,6 +367,13 @@ details: the models, load buffering, spinning, and what the search skips.
 - **Memory errors:** using freed memory is reported only as a race: if no
   synchronisation orders the free and the use. For other uses, run the test
   under AddressSanitizer without atomicdbg.
+- **Heap addresses:** an allocation may return memory that was freed before,
+  as in the ABA problem. The search only sees the block that glibc's `malloc`
+  picks. Other allocators pick others. If an atomic has held a pointer to a
+  freed block that an allocation could get, the PASS line names this limit.
+- **Deadlines:** reading a clock once moves it by nothing. So code that takes
+  the time, does some work and checks once whether a deadline has passed never
+  finds it passed. Waits, sleeps and loops that poll a clock do reach theirs.
 - **Optimization level:** tests are built at `-O0` by default. The compiler
   then reorders nothing, and all reordering comes from the memory model. Spin
   detection also relies on this. It hashes the stack of the instrumented code

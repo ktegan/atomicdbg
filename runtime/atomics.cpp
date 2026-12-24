@@ -338,6 +338,7 @@ void __adbg_free(void *p, const char *src) {
   // object ([new.delete.dataraces]).
   if (!O.graphs.empty()) logEv({.kind = EvFree, .addr = a, .size = n, .src = src});
   freeMemory(a, n, src);
+  heapFreed(a);
 }
 
 void __adbg_name(void *p, uint64_t n, const char *name) { nameObject((uintptr_t)p, n, name); }

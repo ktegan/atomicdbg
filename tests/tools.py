@@ -690,6 +690,54 @@ def checkpoint_resume():
                 "seqlock_with_fences  845 executions" in out and not ck.exists()), first + out
 
 
+def checkpoint_of_changed_program():
+    # a checkpoint does not resume with a changed program, although no address differs
+    with tempfile.TemporaryDirectory() as d:
+        f, ck = pathlib.Path(d) / "t.cpp", pathlib.Path(d) / "ck"
+        text = '''#include <atomicdbg.h>
+#include <atomic>
+#include <thread>
+ADBG_TEST(three_adders) {
+  std::atomic<int> x{0};
+  auto add = [&] { for (int i = 0; i < 4; ++i) x.fetch_add(1); };
+  std::thread a(add), b(add), c(add);
+  a.join(), b.join(), c.join();
+  ADBG_ASSERT(x != 77);
+}
+'''
+        f.write_text(text)
+        args = ["check", f, "--test", "three_adders", "--bound", "-1", "--checkpoint", ck]
+        adbg("check", f, "--bound", "0")  # compiles the test, so the signal reaches the search
+        p, _, _ = start_search([*args, "--jobs", "2"], 2)
+        p.send_signal(signal.SIGTERM)
+        first = p.communicate(timeout=600)[0]
+        f.write_text(text.replace("77", "12"))
+        rc, out = adbg(*args)
+        return "STOPPED" in first and rc == 2 and "has changed" in out, first + out
+
+
+def hb_racy_scope():
+    # accesses in a racy scope count for --hb
+    with tempfile.TemporaryDirectory() as d:
+        f = pathlib.Path(d) / "t.cpp"
+        f.write_text('''#include <atomicdbg.h>
+#include <thread>
+ADBG_TEST(racy) {
+  int d = 0;
+  std::thread t([&] {
+    { ADBG_RACY_SCOPE(); d = 1; }
+  });
+  int r; { ADBG_RACY_SCOPE();
+    r = d;
+  }
+  t.join();
+  if (d) ++r;
+}
+''')
+        (joined, a), (raced, b) = adbg("check", f, "--hb", "6", "12"), adbg("check", f, "--hb", "6", "9")
+        return joined == 0 and "WARNING" not in a and raced == 1 and "happens_before" in b, a + b
+
+
 def jobs_workers_end():
     # the search ends when adbg is killed, --jobs workers end with their explorer, and the search ends when a worker dies
     f = ROOT / "examples" / "seqlock_test.cpp"
@@ -735,7 +783,7 @@ CASES = [analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, wea
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, analysis_library_effects, cutoff_warning,
          stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, stuck_child_killed,
-         jobs_same_result, checkpoint_resume, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
+         jobs_same_result, checkpoint_resume, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
          cache_tracks_headers, cache_tracks_libraries, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit]

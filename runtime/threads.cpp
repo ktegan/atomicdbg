@@ -144,7 +144,11 @@ int pthread_join(pthread_t th, void **ret) {
 }
 
 int pthread_detach(pthread_t th) {
-  if (Thread *t = interposed() ? byHandle(th) : nullptr) t->detached = true;
+  if (Thread *t = interposed() ? byHandle(th) : nullptr) {
+    if (t->joined || t->detached)
+      fail(StAssert, self->lastSrc, "undefined behavior: T%d detaches T%d, which was %s before", self->id, t->id, t->joined ? "joined" : "detached");
+    t->detached = true;
+  }
   return REAL(pthread_detach)(th);
 }
 

@@ -7,9 +7,12 @@
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
+#include <link.h>
 #include <malloc.h>
 #include <signal.h>
+#include <string_view>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
 
@@ -20,6 +23,26 @@ struct Layout {
   const void *stack, *heapEnd, *block, *code, *mapping;
 };
 static Layout layout;
+
+// Hash of the files that the program consists of: itself and its libraries.
+static uint64_t program;
+
+static uint64_t hashProgram() {
+  uint64_t h = 0;
+  dl_iterate_phdr([](dl_phdr_info *i, size_t, void *h) {
+    int fd = open(*i->dlpi_name ? i->dlpi_name : "/proc/self/exe", O_RDONLY);
+    struct stat st;
+    if (fd < 0) return 0; // the kernel's vdso
+    if (!fstat(fd, &st) && st.st_size > 0)
+      if (void *p = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0); p != MAP_FAILED) {
+        *(uint64_t *)h = mix(*(uint64_t *)h, std::hash<std::string_view>()({(const char *)p, (size_t)st.st_size}));
+        munmap(p, st.st_size);
+      }
+    close(fd);
+    return 0;
+  }, &h);
+  return h;
+}
 
 static Layout currentLayout() {
   constexpr size_t kSize = 1 << 20;
@@ -33,13 +56,14 @@ static Layout currentLayout() {
 struct Header {
   char magic[8];
   char test[256];
+  uint64_t program;
   Layout layout;
   uint64_t args;  // hash of Options::fixedArgs
   Search r;
   double left;    // --time seconds left
   Work::Sizes work;
 };
-constexpr char kMagic[8] = "adbgck6";
+constexpr char kMagic[8] = "adbgck7";
 static_assert(std::is_trivially_copyable_v<Shared> && std::is_trivially_copyable_v<Header>);
 
 // Calls io for each part after the header, until one fails.
@@ -73,8 +97,9 @@ static void load(const Test &t, Search &r) {
   if (!readPart({&h, sizeof h}) || memcmp(h.magic, kMagic, sizeof kMagic)) bad("not a checkpoint of this version");
   if (strcmp(h.test, t.name)) bad("it is for another test");
   if (h.args != std::hash<std::string>()(O.fixedArgs)) bad("the options differ");
+  if (h.program != program) bad("the program or a library has changed");
   if (memcmp(&h.layout, &layout, sizeof layout))
-    bad("the memory layout differs (another build, command line or environment; runs with a checkpoint need "
+    bad("the memory layout differs (another command line or environment; runs with a checkpoint need "
         "address randomization off, which adbg sets)");
   work().size = h.work;
   if (!work().sizesFit() || !eachPart(readPart)) bad("the file is truncated");
@@ -86,6 +111,7 @@ static void load(const Test &t, Search &r) {
 }
 
 void openCheckpoint(const Test &t, Search &r) {
+  program = hashProgram();
   work(); // mapped now, so that the layout includes it
   layout = currentLayout();
   load(t, r);
@@ -97,6 +123,7 @@ void saveCheckpoint(const Test &t, const Search &r) {
   static Header h; // too large for the explorer's stack
   memcpy(h.magic, kMagic, sizeof kMagic);
   snprintf(h.test, sizeof h.test, "%s", t.name);
+  h.program = program;
   h.layout = layout;
   h.args = std::hash<std::string>()(O.fixedArgs);
   h.r = r;

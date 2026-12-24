@@ -132,3 +132,14 @@ ADBG_TEST(poll_seconds) {
   time_t end = time(nullptr) + 100;
   while (!go.load() && time(nullptr) < end) usleep(1000);
 }
+
+// A sleep ends some time after it began, not some time after the test did.
+// args sleep_begins_late: --bound -1
+ADBG_TEST(sleep_begins_late) {
+  auto start = Clock::now(), end = start;
+  thread t([&] { this_thread::sleep_for(10ms); end = Clock::now(); });
+  thread u([&] { this_thread::sleep_for(5ms); });
+  t.join(), u.join();
+  ADBG_REACHABLE(end - start < 14ms, "it began before the other ended");
+  ADBG_REACHABLE(end - start >= 14ms, "it began after the other ended");
+}

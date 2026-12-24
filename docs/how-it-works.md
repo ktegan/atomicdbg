@@ -230,6 +230,9 @@ The README has the commands and the limitations.
       graph names heap memory by the allocating thread, its count of
       allocations, and the offset. Values that point into the heap are named
       the same way.
+    - If an allocation gets memory that was freed before, the state records
+      whose block it was. The order of the frees is not recorded. It decides
+      which freed block a later allocation gets.
     - The test runs with glibc's per-thread malloc cache off. That cache
       returns blocks when an OS thread exits, and the search does not control
       that moment. With it off, a run gives the same result each time.

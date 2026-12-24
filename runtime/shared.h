@@ -21,6 +21,8 @@ enum Cap : uint16_t {
   CapPromise = 32,     // --promise-events
   CapUnpromised = 64,  // values that an earlier read cannot be offered: see noteUnpromised
   CapUnconfirmed = 128, // crashed or timed out while a promise was open
+  CapReuse = 1024,     // which freed heap block an allocation gets
+  CapWide = 2048,      // values in TestOut::wide
   CapMixed = 512,       // older values for loads that overlap atomics of other sizes
   CapUnseen = 256       // a call that the runtime does not see into: see TestOut::unseen
 };
