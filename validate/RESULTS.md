@@ -25,6 +25,13 @@ tests, and ran each test with and without the promise analysis. 3,872 tests
 were compared, with no difference. The other 100 reached the limit on
 executions. All 9 planted analysis bugs were caught.
 
+Both were repeated at commit dbb229d (2026-12-23), after the runtime was split
+into files and the recognition of spin loops was corrected. All 22,436 corpus
+tests had the same verdict, states and execution count, and no execution broke
+an axiom. All 35 axiom tests passed. `fuzz.py` compared 585 of 606 generated
+tests, with no difference. The other 21 reached the limit on executions. All 9
+planted bugs were caught.
+
 ## atomicdbg against herd7
 
 The main corpus is diyone7's classic shapes, plus herdtools7's own C tests.
