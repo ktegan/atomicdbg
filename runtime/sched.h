@@ -4,46 +4,61 @@
 
 namespace adbg {
 
+// ---------------------------------------------------------------- scheduling points
+// What a scheduling point does with the thread's non-temporal stores. Fences,
+// RMWs and synchronisation calls drain them: they land first.
+enum class NtStores { Land, Stay };
+
+// A scheduling point: called before each visible operation of the current
+// thread. Steps of other threads may run here.
+void sched(NtStores nt = NtStores::Land);
+// The same before a step that gives the same graph before or after any step of
+// the others, up to thread numbers. So it needs no choice.
+void schedCommuting();
+// While one exists, no other thread runs at the current thread's scheduling points.
+class NoSwitch {
+public:
+  NoSwitch();
+  ~NoSwitch();
+};
+
 extern int preemptions; // so far in this execution
 extern int idleRounds;  // scheduling rounds in which every thread was spinning
 
-// Picks the thread that performs the next operation and hands it the turn.
-// commutes: the current thread's next step gives the same graph before or
-// after any step of the others, up to thread numbers. So it needs no choice.
-void pickNext(bool countSteps, bool commutes = false);
-void opStart();
-
-// Blocks the current thread until wake(). obj, tid: what it waits for.
-void block(WaitKind k, const void *obj, int tid);
+// ---------------------------------------------------------------- blocking
+// Blocks the current thread until wake().
+void block(const Wait &w);
 void wake(Thread *t);
-// Blocks until woken or, if abs is set, until that time on clk; true on timeout.
-bool blockUntil(WaitKind k, const void *obj, const timespec *abs, clockid_t clk);
+// Blocks until woken or, if abs is set, until that time on w.clock; true on timeout.
+bool blockUntil(Wait w, const timespec *abs);
+// Stops the current thread for good. The others run on.
+[[noreturn]] void park();
+// The current thread has ended: others run on.
+void leaveToOthers();
+// The threads blocked in a wait of this kind on obj.
+std::vector<Thread *> waiters(WaitKind k, const void *obj);
+bool othersFinished(); // all threads but the first have ended
+
 // Whether the current wait on obj returns spuriously: up to --spurious times in a row.
 bool spuriousWake(const void *obj);
-
+// An operation failed spuriously and is tried again: that is progress.
+void retryMaySucceed();
 // Something changed that spinning threads may be waiting for. a: address of
 // the atomic write that changed it, if any. restorer: the writing thread, if
 // the write only restored its earlier state.
 void progress(const Thread *restorer = nullptr, uintptr_t a = 0);
 
-// Virtual time: clocks show the time the run started plus vclock.
+// ---------------------------------------------------------------- virtual time
+// Clocks show the time the run started plus vclock, the same in every
+// execution. Timeouts advance vclock to their deadline.
 constexpr int kClocks = 12;
-extern int64_t vclock; // ns
+extern int64_t vclock;         // ns
 int64_t ns(const timespec &ts);
-int64_t clockNow(clockid_t c);
+timespec toTimespec(int64_t ns);
+int64_t clockNow(clockid_t c); // ns
+// clock_gettime: reading a clock again with no event in between advances it by
+// 1 ms, so that loops polling a clock end.
+int64_t readClock(clockid_t c);
 void initClocks();
-
-// A scheduling point: the current thread's next operation comes
-// after any steps of other threads that the search puts here. Unless `drain` is
-// false, the thread's non-temporal stores land first (fences, RMWs and
-// synchronisation calls drain them). commutes: see pickNext.
-void schedulingPoint(bool drain, bool commutes);
-
-// The same, for entry points. Inlined into them, because it notes where the
-// instrumented caller's frame starts: above the entry point's return address.
-[[gnu::always_inline]] inline void sched(bool drain = true, bool commutes = false) {
-  if (self) self->frame = (char *)__builtin_frame_address(0) + 2 * sizeof(void *);
-  schedulingPoint(drain, commutes);
-}
 
 } // namespace adbg

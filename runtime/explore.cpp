@@ -5,14 +5,16 @@
 #include "graph.h"
 #include "offers.h"
 #include "report.h"
+#include "sched.h"
 #include "snapshot.h"
+#include "tables.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#include <linux/futex.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/syscall.h>
@@ -48,18 +50,6 @@ double now() {
   return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
-// --model c++: merges the values found in this round into those offered;
-// true if some load could take a new one. If none could, another round would
-// only repeat this one.
-bool mergeOffers() {
-  bool grew = false;
-  for (const OfferSet &f : S->newOffers)
-    for (uint32_t i = 0; f.addr && i < f.n; ++i)
-      grew |= addValue(S->offers, f.addr, f.size, f.vals[i], f.tids[i]) && isAsked(f.addr, f.size, f.tids[i]);
-  memset(S->newOffers, 0, sizeof S->newOffers);
-  return grew;
-}
-
 constexpr int kCertRuns = 64; // executions one certification may try
 uint64_t certRuns, certifications;
 Discarded discarded[32];
@@ -89,53 +79,6 @@ static void unconfirmed() {
 // the child at this fixed address.
 char *runBase;
 
-// Children that ended, or will at once, for runOne to wait for. Not on the
-// heap (see certify).
-static pid_t exiting[64];
-static int nexiting;
-static void reapLater(pid_t p) {
-  if (nexiting < 64) exiting[nexiting++] = p;
-  else waitpid(p, nullptr, 0);
-}
-
-void dropSnaps(uint32_t depth) { // those taken at choice `depth` or later
-  for (; S->nsnaps && S->snaps[S->nsnaps - 1].depth >= depth; --S->nsnaps) {
-    kill(S->snaps[S->nsnaps - 1].pid, SIGKILL);
-    reapLater(S->snaps[S->nsnaps - 1].pid);
-  }
-}
-
-// Starts the next run from the deepest snapshot on its path. -1: there is none.
-static pid_t startFromSnap() {
-  for (; S->ndead; --S->ndead) waitpid(S->dead[S->ndead - 1], nullptr, 0);
-  uint32_t end = S->certifying ? S->certReq.n0 : S->prefixLen, k = S->nsnaps;
-  if (!S->certifying) dropSnaps(end), k = S->nsnaps;
-  while (k && S->snaps[k - 1].depth >= end) --k;
-  // Something else, such as the kernel when memory runs out, may have killed a copy.
-  auto gone = [&] {
-    if (waitpid(S->snaps[k - 1].pid, nullptr, WNOHANG) == 0) return false;
-    std::copy(S->snaps + k, S->snaps + S->nsnaps--, S->snaps + k - 1);
-    return true;
-  };
-  while (k && gone()) --k;
-  if (!k) return -1;
-  Snap s = S->snaps[k - 1];
-  const Choice &c = S->choices[s.depth];
-  if (!S->certifying && s.depth + 1 == end && c.idx + 1 == c.count) { // the last run that needs it
-    --S->nsnaps;
-    setFlag(&S->go[s.slot], GoRun);
-    return s.pid;
-  }
-  S->runner = 0;
-  setFlag(&S->go[s.slot], GoFork);
-  while (!__atomic_load_n(&S->runner, __ATOMIC_ACQUIRE)) {
-    timespec second{1, 0};
-    rawCall(SYS_futex, (long)&S->runner, FUTEX_WAIT, 0, (long)&second);
-    if (!S->runner && gone()) return -1;
-  }
-  return S->runner;
-}
-
 // Runs one execution with the current choice prefix.
 void runOne(const Test &t, int outFd) {
   static_cast<ExecOut &>(*S) = {};
@@ -143,9 +86,7 @@ void runOne(const Test &t, int outFd) {
   ftruncate(outFd, 0);
   fflush(stdout);
   if (doneFd[0] < 0 && pipe2(doneFd, O_NONBLOCK) != 0) doneFd[0] = doneFd[1] = -1;
-  for (int i = 0; i < nexiting;)
-    if (waitpid(exiting[i], nullptr, WNOHANG) != 0) exiting[i] = exiting[--nexiting];
-    else ++i;
+  reapEnded();
   char *frame = (char *)__builtin_frame_address(0);
   if (frame <= runBase) {
     S->status = StError;
@@ -154,7 +95,7 @@ void runOne(const Test &t, int outFd) {
   }
   volatile char *pad = (char *)alloca(frame - runBase);
   pad[0] = 0;
-  pid_t pid = startFromSnap();
+  pid_t pid = startFromSnapshot();
   if (pid < 0 && (pid = fork()) == 0) runChild(t, outFd);
   // Pids from other children (one killed just after it wrote) are skipped.
   auto doneNow = [&] {
@@ -232,9 +173,8 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
   uint8_t capped = S->capped;
   bool boundHit = S->boundHit, nondet = S->nondeterministic;
   uint64_t hbChecks = S->hbChecks;
-  CertEntry e{q.key, 1, 0, {}};
-  S->certifying = true;
-  S->random = false;
+  CertEntry e{q.key, CertFails, 0, {}};
+  S->mode = Mode::Certify;
   S->earlySkipped = false;
   ++certifications;
   Witness &wit = witnesses[q.like % std::size(witnesses)];
@@ -244,16 +184,16 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
     S->certEarly = false;
     runOne(t, outFd);
     ++certRuns;
-    if (S->certOk) e.res = 2;
+    if (S->certOk) e.res = CertHolds;
   }
   // First without early stores. If that fails, with them: every set that
   // works, or no condition if there are too many.
-  for (int early = 0; early < 2 && e.res == 1 && (!early || S->earlySkipped); ++early) {
+  for (int early = 0; early < 2 && e.res == CertFails && (!early || S->earlySkipped); ++early) {
     S->certEarly = early;
     S->prefixLen = q.n0;
     for (int runs = 0;; ++runs) {
       if (runs == kCertRuns) {
-        if (e.nsets) e.res = 2;
+        if (e.nsets) e.res = CertHolds;
         else if (early || !S->earlySkipped) capped |= CapCert;
         break;
       }
@@ -263,7 +203,7 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
         wit.like = q.like, wit.n = S->nchoices - q.n0;
         std::copy(S->choices + q.n0, S->choices + S->nchoices, wit.c);
       }
-      if (S->certOk && !addEarlySet(e, S->early)) { e.res = 2; break; }
+      if (S->certOk && !addEarlySet(e, S->early)) { e.res = CertHolds; break; }
       int i = (int)S->nchoices - 1;
       while (i >= (int)q.n0 && S->choices[i].idx + 1 >= S->choices[i].count) --i;
       if (i < (int)q.n0) break;
@@ -271,17 +211,14 @@ void certify(const Test &t, int outFd, uint32_t stopped) {
       S->prefixLen = i + 1;
     }
   }
-  if (e.res == 1 && e.nsets) e.res = 3;
-  S->certifying = false;
+  if (e.res == CertFails && e.nsets) e.res = CertHoldsIfEarly;
+  S->mode = Mode::Search;
   S->capped = capped;
   S->boundHit = boundHit;
   S->nondeterministic = nondet;
   S->hbChecks = hbChecks;
   std::copy(saved, saved + (stopped - q.n0), S->choices + q.n0);
-  for (uint32_t i = q.key % kMaxCerts, n = 0;; ++n, i = (i + 1) % kMaxCerts) {
-    if (n == kMaxCerts) { memset(S->certs, 0, sizeof S->certs); n = 0; }
-    if (!S->certs[i].key) { S->certs[i] = e; break; }
-  }
+  addCert(e);
 }
 
 // Depth-first search over all choices with the current preemption bound,
@@ -293,10 +230,11 @@ static void search(const Test &t, int outFd, Search &r, double deadline) {
   S->boundHit = false;
   r.rounds = 0;
   r.complete = false;
-  S->random = O.randomRuns > 0;
-  if ((O.jobs > 1 || !O.checkpoint.empty()) && !S->random) return searchParallel(t, outFd, r, deadline);
+  S->mode = O.randomRuns > 0 ? Mode::Sample : Mode::Search;
+  S->bound = O.bound;
+  if ((O.jobs > 1 || !O.checkpoint.empty()) && S->mode == Mode::Search) return searchParallel(t, outFd, r, deadline);
   for (;;) {
-    S->random = O.randomRuns > 0;
+    S->mode = O.randomRuns > 0 ? Mode::Sample : Mode::Search;
     S->seed = O.seed * 1000003 + r.execs + r.redundant;
     runOne(t, outFd);
     if (S->status == StCert) { // certify, then run the same choices again
@@ -314,7 +252,7 @@ static void search(const Test &t, int outFd, Search &r, double deadline) {
     } else ++r.execs;
     if (S->status == StBound) ++r.pruned;
     else if (S->status != StOk && S->status != StDiscarded) { r.failed = true; return; }
-    if (S->random) {
+    if (S->mode == Mode::Sample) {
       if (O.cxx) mergeOffers();
       if (r.execs >= O.randomRuns || r.execs + r.redundant >= O.maxExecs || (deadline && now() > deadline)) return;
       S->prefixLen = 0;
@@ -361,7 +299,7 @@ bool explore(const Test &t, int outFd) {
       writeCoverage();
       return false;
     }
-    if (!r.complete || S->random) break;
+    if (!r.complete || S->mode == Mode::Sample) break;
     done = O.bound;
     hit = S->boundHit && done >= 0;
     if (!hit || !deadline) break;
@@ -370,7 +308,7 @@ bool explore(const Test &t, int outFd) {
   bool complete = done != -2, exhaustive = complete && !hit && !S->capped && !r.pruned;
   if (done >= 0) O.bound = done;
   S->boundHit = !exhaustive;
-  if (!S->random && r.pruned == r.execs) {
+  if (S->mode != Mode::Sample && r.pruned == r.execs) {
     printf("INCOMPLETE  %s  all %lu executions were cut off (%s); nothing was checked\n", t.name,
            (unsigned long)r.execs, S->msg);
     S->status = StBound;
@@ -406,7 +344,7 @@ bool explore(const Test &t, int outFd) {
   add(S->capped & CapCert, std::to_string(kCertRuns) + " executions per certification (--model " + O.model + ")");
   add(S->capped & CapLateSync, "releases not promised (racy loads and loads over 16 bytes take no promises)");
   add(S->capped & CapUnconfirmed, "executions that crashed or timed out before a later write's value was written");
-  std::string how = S->random ? "random sample"
+  std::string how = S->mode == Mode::Sample ? "random sample"
                     : exhaustive ? "exhaustive"
                     : complete && !lim.empty() ? "exhaustive up to " + lim
                     : complete ? "not exhaustive"
@@ -425,7 +363,7 @@ bool explore(const Test &t, int outFd) {
   if (S->nondeterministic)
     printf("      WARNING: the test is not deterministic for a fixed schedule; results may be incomplete\n");
   // The search varies the latest choices first: cut off, it has barely varied the early ones.
-  if (!S->random && !complete)
+  if (S->mode != Mode::Sample && !complete)
     printf("      WARNING: the search was cut off and varied mostly the executions' last choices; "
            "--random N samples them all\n");
   if (O.stats) {

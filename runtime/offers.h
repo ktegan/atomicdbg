@@ -1,26 +1,24 @@
-// --model c++: the values offered to reads as promises. They are values that
-// earlier executions wrote (Shared::offers).
+// --model c++: the values offered to reads as promises. They are those that
+// other threads wrote to the location in earlier executions (tables.h).
 #pragma once
 #include "promise.h"
 
 namespace adbg {
 
-// The values a new promise may give at an access of L, after the promises H:
-// offered ones that no candidate c and no joinable promise in J has.
-std::vector<uint64_t> offeredVals(const Loc &L, const std::vector<int> &H, const std::vector<int> &c,
-                                  const std::vector<int> &J);
-// Thread tid wrote v to L: later rounds of the search offer it.
-void noteValue(Loc &L, uint64_t v, int tid);
-// Values noted while promises are open count once they are kept.
-void releaseHeldValues();
-void dropHeldValues();
-extern bool unpromisedLoad; // this execution loaded a location that takes no promises
+// The values that a new promise may give at an access of L, in the order they
+// were first written. known: values that the access gets otherwise. mayTake:
+// whether the access may take another promise; if not, a value left out is
+// noted as a limit of the search.
+std::vector<uint64_t> offeredVals(const Loc &L, bool mayTake, const std::vector<uint64_t> &known);
 
-// Mask of threads that wrote v to a location in some execution, or 0.
-uint32_t writers(OfferSet *tab, uint64_t a, uint32_t n, uint64_t v);
-// Adds v, written by the threads in mask; false if nothing was new or v does not fit.
-bool addValue(OfferSet *tab, uint64_t a, uint32_t n, uint64_t v, uint32_t mask);
-void noteAsked(uint64_t a, uint32_t n, uint32_t tids);
-bool isAsked(uint64_t a, uint32_t n, uint32_t tids);
+// Thread tid wrote v to L: later rounds of the search offer it. While
+// promises are open it counts only once they are kept.
+void noteValue(Loc &L, uint64_t v, int tid);
+void releaseHeldValues();
+void dropHeldValues(); // for a certification
+
+// Whether this execution loaded a location that takes no promises: racy ones,
+// and atomics over kMaxPromised bytes.
+bool loadedUnpromised();
 
 } // namespace adbg

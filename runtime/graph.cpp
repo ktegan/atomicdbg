@@ -10,32 +10,47 @@
 
 namespace adbg {
 
-Visited *visited;    // shared with the parent
-uint32_t roundGen;   // current round of the search
-Found *found;        // shared with the parent
-uint32_t searchGen;  // current search
-std::vector<std::pair<int, uint32_t>> evId; // event -> (thread, index in thread)
-static uint32_t folded;   // events already folded into thread hashes
+Visited *visited;
+uint32_t roundGen;
+Found *found;
+uint32_t searchGen;
 
-static uint64_t ident(int ev) { return ev < 0 ? (uint64_t)(ev + 3) : mix(evId[ev].first + 16, evId[ev].second); }
+// Not on the heap: it is filled when a state is hashed, which a replay does
+// not do, and the test's heap addresses must not depend on that.
+static struct { int tid; uint32_t index; } evId[kMaxEvents];
+static uint32_t named; // events in evId
 
-static uint64_t eventHash(const Event &e, uint64_t (*id)(int) = ident) {
+uint64_t eventId(int ev) { return ev < 0 ? (uint64_t)(ev + 3) : mix(evId[ev].tid + 16, evId[ev].index); }
+uint64_t writeId(int w) { return w < 0 || W[w].ev < 0 ? (uint64_t)w : eventId(W[w].ev); }
+
+static uint64_t eventHash(const Event &e, uint64_t (*id)(int) = eventId) {
   uint64_t k = mix(e.kind | e.order << 8 | e.racy << 16 | (uint64_t)(e.other + 1) << 24, e.addr);
   k = mix(k, e.size ^ mix(e.value, e.old));
   return mix(k, id(e.rf) ^ mix(id(e.sync)));
 }
 
-bool refold; // a kept promise changed events that may be folded already
+static uint32_t folded; // events already folded into Thread::h
+static bool refold;
+void eventsChanged() { refold = true; }
+
 static void foldEvents() {
+  static uint32_t count[kMaxThreads];
+  for (; named < S->nevents; ++named) {
+    int tid = S->events[named].tid;
+    evId[named] = {tid, count[tid]++};
+  }
   if (refold) {
     refold = false, folded = 0;
-    for (Thread *t : T) if (t) t->h = 0;
+    for (int i = 0; i < nthreads; ++i) T[i]->h = 0;
   }
-  for (; folded < S->nevents; ++folded) T[S->events[folded].tid]->h = mix(T[S->events[folded].tid]->h, eventHash(S->events[folded]));
+  for (; folded < S->nevents; ++folded) {
+    const Event &e = S->events[folded];
+    T[e.tid]->h = mix(T[e.tid]->h, eventHash(e));
+  }
 }
 
 // initVals: hash initial values (a block's earlier contents, for heap memory).
-static uint64_t moHash(const Loc &L, uint64_t m, bool initVals = true, uint64_t (*id)(int) = ident) {
+static uint64_t moHash(const Loc &L, uint64_t m, bool initVals = true, uint64_t (*id)(int) = eventId) {
   for (int w : L.mo) m = mix(m, W[w].ev >= 0 ? id(W[w].ev) : mix(W[w].tid + 7, initVals ? W[w].val : 0));
   return m;
 }
@@ -43,34 +58,16 @@ static uint64_t moHash(const Loc &L, uint64_t m, bool initVals = true, uint64_t 
 static uint64_t stateHash() {
   foldEvents();
   // Which thread ran last matters to a preemption bound, and to a thread with spin reads left: a switch ends them.
-  bool last = O.bound >= 0;
+  bool last = S->bound >= 0;
   for (int i = 0; i < nthreads; ++i) last |= T[i]->spin.freeReads != 0;
   uint64_t h = mix(mix((last ? self->id : 0) + 1000 * idleRounds), vclock);
   for (int i = 0; i < nthreads; ++i) {
     Thread &t = *T[i];
-    uint64_t th = mix(t.h + t.timedOutAt, i | t.st << 4 | t.spin.kind << 6 | t.wait << 8 | (uint64_t)t.spin.continued << 16 | (uint64_t)t.spin.freeReads << 32);
-    if (t.wait == WFutex) th += mix((uintptr_t)t.waitObj, 5); // a requeue may have moved it
+    uint64_t th = mix(t.h + t.timedOutAt, i | t.st << 4 | t.spin.kind << 6 | t.wait.kind << 8 | (uint64_t)t.spin.continued << 16 | (uint64_t)t.spin.freeReads << 32);
+    if (t.wait.kind == WFutex) th += mix((uintptr_t)t.wait.obj, 5); // a requeue may have moved it
     h += mix(th + t.spin.hash());
   }
-  auto wid = [](int w) { return w < 0 || W[w].ev < 0 ? (uint64_t)w : ident(W[w].ev); };
-  for (const Promise &p : Promises) {
-    uint64_t ph = mix(mix(ident(p.rd[0].ev), p.val), mix(wid(p.low) ^ p.rd.size() << 32 ^ (uint64_t)p.adj << 49, wid(p.high)));
-    for (auto [b, strict] : p.before)
-      for (const Promise &q : Promises)
-        if (q.id == b) ph += mix(ident(q.rd[0].ev), strict);
-    ph += mix(p.cannot, 11) + p.base;
-    for (const Promise::Need &n : p.needs) {
-      uint64_t nh = 0;
-      for (auto &set : n.sets) {
-        uint64_t sh = 0;
-        for (const EarlyStore &e : set) sh += mix(mix(e.addr, e.val), wid(e.next));
-        nh += mix(sh);
-      }
-      ph += mix(nh, n.k);
-    }
-    h += mix(ph);
-  }
-  for (const Deferred &d : deferred) h = mix(h, d.st | (uint64_t)d.failEvent << 8);
+  h = deferredHash(h + promisesHash());
   for (auto &[a, L] : Locs) h += moHash(*L, a);
   return h;
 }
@@ -137,7 +134,7 @@ bool foundBefore() {
 // as many preemptions used.
 bool seenState() {
   uint64_t h = stateHash();
-  int pre = O.bound < 0 ? 0 : preemptions;
+  int pre = S->bound < 0 ? 0 : preemptions;
   for (size_t i = h % kVisited, probe = 0; probe < 64; ++probe, i = (i + 1) % kVisited) {
     Visited &v = visited[i];
     if (v.gen != roundGen) { v = {h, roundGen, pre}; return false; }

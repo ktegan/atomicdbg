@@ -16,7 +16,6 @@ std::vector<Test> &tests();
 // explore.cpp: the search
 std::string readFd(int fd);
 double now();
-bool mergeOffers();
 constexpr int kMaxRounds = 8;
 extern uint64_t certRuns, certifications;
 // --stats: discarded runs by reason, and certification runs.
@@ -25,7 +24,6 @@ extern Discarded discarded[32];
 void noteDiscarded(const char *why, uint64_t n = 1);
 extern char *runBase; // the runs' stack, below main's frame
 constexpr size_t kRunDepth = 1 << 20;
-void dropSnaps(uint32_t depth);
 void runOne(const Test &t, int outFd);
 void certify(const Test &t, int outFd, uint32_t stopped);
 bool explore(const Test &t, int outFd);

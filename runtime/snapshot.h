@@ -1,39 +1,27 @@
-// Switches between threads, makes choices, and leaves stopped copies of the
-// execution from which later runs start.
+// Snapshots: stopped copies of an execution, from which later runs start, so
+// that they need not replay the choices before.
 #pragma once
-#include "shared.h"
-#include "thread.h"
-
-#include <atomic>
-#include <random>
+#include <cstdint>
+#include <sys/types.h>
 
 namespace adbg {
 
-// Chooses one of n alternatives: the recorded one while replaying, else the
-// first, or a random one with --random. kind: a ChoiceKind.
-uint32_t choose(uint32_t n, uint8_t kind);
-extern uint64_t choiceHash; // of all choices so far
-extern std::mt19937_64 rng; // for --random
-
-// Whether one kernel thread runs all test threads. If not, there are no snapshots.
-#ifdef __x86_64__
-extern const bool oneKernelThread;
-#else
-constexpr bool oneKernelThread = false;
-#endif
-
-// Continues thread `next`; returns when another thread switches back.
-void switchTo(Thread *next);
-// A new thread waits here to be switched to for the first time.
-void waitFirstTurn();
-extern std::atomic<int> g_turn; // the running thread's id, if each has its kernel thread
-
-// System calls without the runtime's interposed syscall(), and futex flags
-// shared with the explorer.
-long rawCall(long nr, long a = 0, long b = 0, long c = 0, long d = 0);
-void waitWhile(int *f, int v);
-void setFlag(int *f, int v);
+// ---------------------------------------------------------------- in an execution
+// Leaves a stopped copy of this process at choice `depth`. Returns in this
+// execution, and in each run that starts from the copy. It needs all threads
+// on one kernel thread, and otherwise does nothing.
+void leaveSnapshot(uint32_t depth);
 // Ends this process when the explorer ends, or now if it has.
 void endWithExplorer();
+
+// ---------------------------------------------------------------- in the explorer
+// Starts the next run from the deepest snapshot on its path. Returns its
+// process id, or -1 if there is none.
+pid_t startFromSnapshot();
+// Drops the snapshots taken at choice `depth` or later.
+void dropSnapshots(uint32_t depth);
+// Child p has ended or will at once: a later reapEnded waits for it.
+void reapLater(pid_t p);
+void reapEnded();
 
 } // namespace adbg

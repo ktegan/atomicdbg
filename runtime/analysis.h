@@ -1,20 +1,23 @@
-// The verdicts of the promise analysis (pass/PromiseAnalysis.cpp).
+// The verdicts of the promise analysis (pass/PromiseAnalysis.cpp) on each
+// atomic read (ReadBits). Either no later write may depend on the read, or
+// the analysis does not cover it. They hold only for a whole program in one
+// instrumented module.
 #pragma once
 #include "memory.h"
 
 namespace adbg {
 
-// A module's table of reads that the analysis does not cover (__adbg_analysis).
+// A module's table of reads that the analysis does not cover: n pairs of a
+// source place and the reason.
 void addUnanalysed(const char *const *tab, int n);
 // Why the analysis does not cover the read at src.
 const char *whyUnanalysed(const char *src);
-// Applies the analysis bits of the current read, after sched().
-void analysedRead(int bits, const char *src);
-extern bool readNoPromises; // the current read takes no promised values
-// Adds a read to those executed (Shared::analysed).
-void noteRead(const char *src, int bits);
+// The current thread is about to read at src, with this verdict. Returns
+// whether the read may take a promised value.
+bool mayTakePromise(int verdict, const char *src);
 // Run-time check of the analysis: a read of thread u's write wev by another
-// thread, or a thread u starts, must not follow u's cleared read.
+// thread, or a thread u starts, must not follow u's cleared read. what: the
+// contradiction, for the message.
 void checkAnalysis(int u, int wev, const char *src, const char *what);
 
 } // namespace adbg

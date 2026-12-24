@@ -1,148 +1,95 @@
-// Plain, racy-scope and non-temporal accesses, data races, and the --hb query.
 #include "access.h"
 
+#include "certify.h"
+#include "choice.h"
 #include "execution.h"
-#include "promise.h"
+#include "hb.h"
 #include "sched.h"
-#include "snapshot.h"
 #include "symbols.h"
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 
 namespace adbg {
 
-// Per-byte race detection state: the last plain write, and the last plain
-// read, atomic write and atomic read of each thread that accessed the byte.
-enum AccKind : uint8_t { AccRead, AccAtomicWrite, AccAtomicRead };
-struct Shadow {
-  int8_t wtid = -1;
-  uint32_t tmask = 0;
-  uint32_t wclk = 0;
-  int32_t wev = 0;     // S->nevents at the access
-  const char *wsrc = nullptr;
-  struct Acc { uint8_t tid, kind; uint32_t clk; int32_t ev; const char *src; };
-  std::vector<Acc> acc;
-};
-static std::unordered_map<uintptr_t, Shadow> Sh;
-
-// ---------------------------------------------------------------- happens-before query
-HbSpec hbA, hbB;
-static std::unordered_map<const char *, uint8_t> hbRole;
-static std::vector<std::pair<int, uint32_t>> hbAs; // (tid, clock) of A events this execution
-
-HbSpec parseSpec(const std::string &s) {
-  HbSpec h;
-  auto c = s.rfind(':');
-  if (c == std::string::npos) { h.line = atoi(s.c_str()); return h; }
-  h.file = s.substr(0, c);
-  h.line = atoi(s.c_str() + c + 1);
-  return h;
-}
-
-static bool matches(const HbSpec &h, const char *src) {
-  if (h.line < 0 || !src) return false;
-  std::string s = src;
-  auto c2 = s.rfind(':');
-  if (c2 == std::string::npos) return false;
-  auto c1 = s.rfind(':', c2 - 1);
-  if (c1 == std::string::npos) return false;
-  if (atoi(s.c_str() + c1 + 1) != h.line) return false;
-  std::string f = s.substr(0, c1);
-  // The spec names whole trailing path components: b.h matches dir/b.h, not ab.h.
-  size_t n = h.file.size();
-  return h.file.empty() || f == h.file ||
-         (f.size() > n && f.compare(f.size() - n, n, h.file) == 0 && f[f.size() - n - 1] == '/');
-}
-
-static uint8_t role(const char *src) {
-  if (hbA.line < 0) return 0;
-  auto it = hbRole.find(src);
-  if (it != hbRole.end()) return it->second;
-  uint8_t r = (matches(hbA, src) ? 1 : 0) | (matches(hbB, src) ? 2 : 0);
-  hbRole[src] = r;
-  return r;
-}
-
-void hbPre(const char *src) {
-  if (role(src) & 1) hbAs.push_back({self->id, self->vc.c[self->id]});
-}
-
-void hbPost(const char *src) {
-  if (!(role(src) & 2)) return;
-  __atomic_fetch_add(&S->hbChecks, 1, __ATOMIC_RELAXED);
-  size_t n = hbAs.size() - (role(src) & 1); // an event does not happen before itself
-  for (size_t i = 0; i < n; ++i)
-    if (self->vc.c[hbAs[i].first] >= hbAs[i].second) return;
-  finish(StHb, src, "%s ran without any %s happening before it", shortSrc(src).c_str(), O.hbA.c_str());
-}
-
 // ---------------------------------------------------------------- race detection
-// Checks [a, a+n) for conflicting accesses not ordered by happens-before.
-// `atomicKind` covers atomics and racy-scope accesses: these never race with
-// each other, only with plain accesses. Returns true if another thread has
-// touched these bytes before.
+enum AccessKind : uint8_t { PlainRead, AtomicWrite, AtomicRead, PlainWrite };
+
+static bool conflict(AccessKind a, AccessKind b) {
+  auto atomic = [](AccessKind k) { return k == AtomicWrite || k == AtomicRead; };
+  auto write = [](AccessKind k) { return k == AtomicWrite || k == PlainWrite; };
+  return (write(a) || write(b)) && !(atomic(a) && atomic(b));
+}
+
+// The accesses to one byte: the last plain write, and since the program's
+// start the last access of each other kind by each thread.
+struct Shadow {
+  struct Access {
+    int8_t tid = -1;
+    AccessKind kind = PlainWrite;
+    uint32_t clk = 0;
+    int32_t ev = 0; // S->nevents then
+    const char *src = nullptr;
+  };
+  uint32_t threads = 0; // mask of those that accessed it
+  Access write;
+  std::vector<Access> others;
+
+  void add(const Access &a) {
+    if (a.kind == PlainWrite) { write = a; return; }
+    auto it = std::find_if(others.begin(), others.end(), [&](auto &x) { return x.tid == a.tid && x.kind == a.kind; });
+    if (it == others.end()) others.push_back(a);
+    else *it = a;
+  }
+};
+static std::unordered_map<uintptr_t, Shadow> shadows; // by address of the byte
+
 bool access(uintptr_t a, uint64_t n, bool write, bool atomicKind, const char *src) {
   Thread &t = *self;
-  uint32_t ep = t.vc.c[t.id];
-  bool shared = false;
-  int ev = -1;
-  // With promises open, the race counts once they are kept; the thread goes on.
-  auto race = [&](int u, uint32_t clk, int oev, const char *osrc, const char *what) {
-    S->raceTid = u;
-    S->raceSrc = osrc;
-    if (int k = ignoreSpec(StRace, src); k >= 0) return countIgnored(k); // not reported; the thread goes on
-    snprintf(S->raceWhat, sizeof S->raceWhat, "%s", what);
-    if (ev < 0) ev = logEv(write ? EvWrite : EvRead, Relaxed, nullptr, a, n, 0, src);
-    S->failEvent = ev;
+  AccessKind kind = atomicKind ? write ? AtomicWrite : AtomicRead : write ? PlainWrite : PlainRead;
+  const Shadow::Access now{(int8_t)t.id, kind, t.clock(), (int32_t)S->nevents, src};
+  int ev = -1; // of the first race
+  auto check = [&](const Shadow::Access &x) {
+    if (x.tid < 0 || x.tid == t.id || !conflict(x.kind, kind) || x.clk <= t.vc.c[x.tid] || raceIgnored(src, x.src)) return;
+    static const char *const names[] = {"a plain read", "an atomic write", "an atomic read", "a plain write"};
+    if (ev < 0) ev = logEv({.kind = write ? EvWrite : EvRead, .addr = a, .size = n, .src = src});
     char msg[512];
     snprintf(msg, sizeof msg, "data race on %s: T%d %s %s at %s conflicts with %s by T%d at %s; neither happens before the other",
              symbolize(a).c_str(), t.id, atomicKind ? "atomic" : "plain", write ? "write" : "read",
-             shortSrc(src).c_str(), what, u, shortSrc(osrc).c_str());
-    if (Promises.empty()) finish(StRace, src, "%s", msg);
-    deferFailure(StRace, src, msg, clk, oev);
+             shortSrc(src).c_str(), names[x.kind], x.tid, shortSrc(x.src).c_str());
+    failRace(src, ev, {x.tid, x.clk, x.ev, x.src, names[x.kind]}, msg);
   };
-  static const char *what[] = {"a plain read", "an atomic write", "an atomic read"};
+  bool shared = false;
   for (uintptr_t b = a; b < a + n; ++b) {
-    Shadow &s = Sh[b];
-    s.tmask |= 1u << t.id;
-    if (s.tmask & ~(1u << t.id)) shared = true;
-    if (s.wtid >= 0 && s.wtid != t.id && t.vc.c[s.wtid] < s.wclk) race(s.wtid, s.wclk, s.wev, s.wsrc, "a plain write");
-    for (const Shadow::Acc &x : s.acc) {
-      bool conflict = x.kind == AccRead ? write : x.kind == AccAtomicWrite ? !atomicKind : !atomicKind && write;
-      if (x.tid != t.id && conflict && x.clk > t.vc.c[x.tid]) race(x.tid, x.clk, x.ev, x.src, what[x.kind]);
-    }
-    if (write && !atomicKind) { s.wtid = t.id; s.wclk = ep; s.wev = S->nevents; s.wsrc = src; continue; }
-    uint8_t kind = !atomicKind ? AccRead : write ? AccAtomicWrite : AccAtomicRead;
-    auto it = std::find_if(s.acc.begin(), s.acc.end(), [&](auto &x) { return x.tid == t.id && x.kind == kind; });
-    if (it == s.acc.end()) s.acc.push_back({(uint8_t)t.id, kind, ep, (int32_t)S->nevents, src});
-    else { it->clk = ep; it->ev = S->nevents; it->src = src; }
+    Shadow &s = shadows[b];
+    s.threads |= 1u << t.id;
+    shared |= s.threads != 1u << t.id;
+    check(s.write);
+    for (const Shadow::Access &x : s.others) check(x);
+    s.add(now);
   }
   return shared;
 }
 
 void eraseRange(uintptr_t a, uint64_t n) {
-  if (n > Sh.size()) {
-    for (auto it = Sh.begin(); it != Sh.end();) it = it->first - a < n ? Sh.erase(it) : std::next(it);
-  } else {
-    for (uintptr_t b = a; b < a + n; ++b) Sh.erase(b);
-  }
+  if (n > shadows.size()) std::erase_if(shadows, [&](auto &x) { return x.first - a < n; });
+  else
+    for (uintptr_t b = a; b < a + n; ++b) shadows.erase(b);
   eraseLocs(a, n);
 }
 
 // ---------------------------------------------------------------- racy scopes
 void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
   for (uintptr_t b = a; b < a + n;) {
-    sched(false);
+    sched(NtStores::Stay);
     Loc &L = racyUnit(b, src);
     access(b, std::min<uint64_t>(L.addr + L.size, a + n) - b, false, true, src);
-    auto c = candidates(L, src);
+    auto c = candidates(L, {ReadUse::Load}, src);
     int w = c[choose(c.size(), ChRead)];
-    int ev = logEv(EvLoad, Relaxed, &L, L.addr, L.size, W[w].val, src);
-    S->events[ev].racy = 1;
-    applyRead(L, w, Relaxed, ev, src);
-    opDone();
     uint64_t v = W[w].val;
+    applyRead(logAtomic(EvLoad, Relaxed, L, v, src), w);
+    opDone();
     for (; b < a + n && b < L.addr + L.size; ++b) out[b - a] = (uint8_t)(v >> (8 * (b - L.addr)));
   }
 }
@@ -159,19 +106,15 @@ static int racyStore(Loc &L, uintptr_t b, uintptr_t e, const uint8_t *in, const 
     int sh = 8 * (x - L.addr);
     v = (v & ~(0xffull << sh)) | ((uint64_t)in[x - b] << sh);
   }
-  int ev = logEv(EvStore, Relaxed, &L, L.addr, L.size, v, src);
-  S->events[ev].racy = 1;
-  return insertWrite(L, v, Relaxed, ev, -1, last);
+  return insertWrite(logAtomic(EvStore, Relaxed, L, v, src), {last ? Place::Last : Place::Any});
 }
 
-// `string`: a memcpy or memset, which may run as a fast-string instruction
-// (strRepeat).
 void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src, bool string) {
   string &= !O.ntPlain;
   Thread &t = *self;
   for (uintptr_t b = a; b < a + n;) {
     t.strOpen = string && b != a; // the first point ends an earlier operation's window
-    sched(false);
+    sched(NtStores::Stay);
     Loc &L = racyUnit(b, src);
     uintptr_t e = std::min<uint64_t>(L.addr + L.size, a + n);
     int w = racyStore(L, b, e, in + (b - a), src, false);
@@ -198,7 +141,7 @@ void strRepeat() {
     bool later = false;
     for (int i = (int)L.mo.size() - 1; i >= 0 && L.mo[i] != u.w; --i) later |= W[L.mo[i]].tid != t.id;
     if (!later || !choose(2, ChStr)) continue;
-    opStart();
+    operationStarts();
     u.w = racyStore(L, u.b, u.e, u.bytes, u.src, true);
     opDone();
   }
@@ -225,19 +168,14 @@ static void ntPerform(size_t i) {
     }
   Thread::NtStore x = std::move(t.nt[i]);
   t.nt.erase(t.nt.begin() + i);
-  int racy = t.racy;
-  t.racy = x.racy;
   if (x.racy) racyWrite(x.a, x.bytes.size(), x.bytes.data(), x.src);
   else plainWrite(x.a, x.bytes.size(), x.bytes.data(), x.src);
-  t.racy = racy;
 }
 
 void ntDrain() {
   while (!self->nt.empty()) ntPerform(choose(self->nt.size(), ChNt));
 }
 
-// Called before the thread accesses [a, a+n); n = 0 means no bytes. Its stores
-// to those bytes land, and any others may.
 void ntBefore(uintptr_t a, uint64_t n, uintptr_t a2, uint64_t n2) {
   Thread &t = *self;
   for (size_t i = 0; i < t.nt.size();) {
@@ -249,15 +187,21 @@ void ntBefore(uintptr_t a, uint64_t n, uintptr_t a2, uint64_t n2) {
   for (uint32_t k; !t.nt.empty() && (k = choose(t.nt.size() + 1, ChNt));) ntPerform(k - 1);
 }
 
+// ---------------------------------------------------------------- plain accesses
+// Logs a plain access if it may matter to a reader of the execution. --graphs:
+// every access, for an external race check. Returns the event, or -1.
+static int logPlain(EvKind kind, uintptr_t a, uint64_t n, const void *bytes, bool shared, const char *src) {
+  if (!shared && !hbWatched(src) && O.graphs.empty()) return -1;
+  uint64_t v = 0;
+  memcpy(&v, bytes, std::min<uint64_t>(n, 8));
+  return logEv({.kind = kind, .addr = a, .size = n, .value = v, .src = src});
+}
+
 void plainRead(uintptr_t a, uint64_t n, void *out, const char *src) {
   hbPre(src);
   bool shared = access(a, n, false, false, src);
   memmove(out, (void *)a, n);
-  if (shared || role(src) || !O.graphs.empty()) { // --graphs: every access, for an external race check
-    uint64_t v = 0;
-    memcpy(&v, out, std::min<uint64_t>(n, 8));
-    logEv(EvRead, Relaxed, nullptr, a, n, v, src);
-  }
+  logPlain(EvRead, a, n, out, shared, src);
   hbPost(src);
 }
 
@@ -265,13 +209,7 @@ void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src) {
   hbPre(src);
   bool shared = access(a, n, true, false, src);
   memmove((void *)a, in, n);
-  int ev = -1;
-  if (shared || role(src) || !O.graphs.empty()) { // --graphs: every access, for an external race check
-    uint64_t v = 0;
-    memcpy(&v, in, std::min<uint64_t>(n, 8));
-    ev = logEv(EvWrite, Relaxed, nullptr, a, n, v, src);
-  }
-  plainWriteLocs(a, n, ev);
+  plainWriteLocs(a, n, logPlain(EvWrite, a, n, in, shared, src));
   hbPost(src);
 }
 

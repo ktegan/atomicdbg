@@ -23,7 +23,7 @@ struct Spin {
   // Yield: they changed (a loop counter, say).
   enum Kind { None, Yield, Pure } kind = None;
 
-  // The thread's own state at an operation. writes is a sum of hashes of what
+  // The thread's own state at an operation (Thread::observe sets locals). writes is a sum of hashes of what
   // its writes changed: writing v over u at a adds h(a, v) - h(a, u), so
   // setting a guard and clearing it again leaves the sum as it was.
   struct At {
@@ -45,7 +45,11 @@ struct Spin {
   std::unordered_map<uintptr_t, Read> last; // the last read of each location
   uint64_t nstale = 0; // stale and promised reads of any location
 
-  struct Retry { int n = 0; At at; }; // spurious failures or wakeups in a row
+  struct Retry { // spurious failures or wakeups in a row
+    int n = 0;
+    At at;
+    void note(bool failed, const At &now) { n = failed ? n + 1 : 0, at = now; }
+  };
   std::unordered_map<const void *, Retry> spurious; // by weak CAS site or object waited on
 
   uintptr_t addr = 0;          // location of the last pure spin read

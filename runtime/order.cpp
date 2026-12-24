@@ -1,6 +1,6 @@
-// Checks of the execution against the model as a whole: the seq_cst order,
-// --model mca, and coherence with promises kept.
 #include "order.h"
+
+#include "execution.h"
 
 #include <algorithm>
 #include <map>
@@ -31,7 +31,7 @@ static bool hbOp(const AOp &a, const AOp &b) {
 
 static bool cyclic(const std::vector<std::vector<int>> &adj);
 
-bool scCyclic() {
+static bool scCyclic() {
   int n = Ops.size();
   std::vector<std::vector<int>> adj(3 * n);
   auto src = [&](int i) { return n + i; };
@@ -140,7 +140,7 @@ static bool cyclic(const std::vector<std::vector<int>> &adj) {
 // follows the read, and release what precedes the write. Nothing orders later
 // operations after the write. Single-instruction RMWs (x86 locked
 // instructions, RISC-V AMOs) are one point.
-bool mcaCyclic() {
+static bool mcaCyclic() {
   int n = Ops.size();
   std::vector<std::vector<int>> adj(n);
   auto node = [&] { adj.emplace_back(); return (int)adj.size() - 1; };
@@ -243,7 +243,7 @@ bool mcaCyclic() {
 // in scCyclic: 2p for a write at mo position p, and 2p+1 for a read of it. If
 // operation A happens before B, A's last key must be at most B's first key.
 // Reads of one write share a key.
-bool incoherent() {
+static bool incoherent() {
   for (Loc *L : AllLocs) {
     std::unordered_map<int, int> mpos;
     for (size_t i = 0; i < L->mo.size(); ++i) mpos[L->mo[i]] = i;
@@ -267,6 +267,26 @@ bool incoherent() {
       }
   }
   return false;
+}
+
+static bool anySc, anyScFence;
+static bool scChanged, mcaChanged;
+
+void ordersChanged(bool sc) { mcaChanged = true, scChanged |= sc; }
+
+void checkOrders(const AOp &o, bool kept) {
+  anySc |= o.sc;
+  anyScFence |= o.sc && o.fence;
+  if (anySc && (o.sc || anyScFence || scChanged || kept) && scCyclic()) discard("no seq_cst total order is consistent with this execution");
+  scChanged = false;
+  if (O.mca) {
+    // Only a read of an older write or a write placed before a newer one
+    // can close a cycle; the other edges follow execution order.
+    bool back = o.L && (o.ww >= 0 ? o.L->mo.back() != o.ww : o.rw >= 0 && o.L->mo.back() != o.rw);
+    if ((back || mcaChanged || kept) && mcaCyclic()) discard("no single order of writes, as multi-copy-atomic hardware has, fits this execution");
+    mcaChanged = false;
+  }
+  if (kept && incoherent()) discard("the promised writes break coherence");
 }
 
 } // namespace adbg

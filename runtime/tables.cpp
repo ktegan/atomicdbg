@@ -1,0 +1,148 @@
+#include "tables.h"
+
+#include "hash.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace adbg {
+
+void noteCovered(const char *src) {
+  if (auto *c = findSlot(S->covered, (uintptr_t)src >> 3, [&](auto c) { return c == src; }, [](auto c) { return !c; })) *c = src;
+}
+
+void noteAnalysed(const char *src, int bits) {
+  auto *a = findSlot(S->analysed, (uintptr_t)src, [&](auto &a) { return a.src == src; }, [](auto &a) { return !a.src; });
+  if (a && !a->src) *a = {src, (uint8_t)bits};
+}
+
+void noteReach(const char *name, const char *src, bool hit) {
+  Reach *end = S->reach + S->nreach, *r = std::find_if(S->reach, end, [&](const Reach &r) { return r.name == name; });
+  if (r != end) r->hit |= hit;
+  else if (S->nreach < kMaxReach) S->reach[S->nreach++] = {name, src, hit};
+}
+
+// The same values by name, observed in any order.
+static bool sameOutcome(const Outcome &a, const Outcome &b) {
+  return a.n == b.n && std::all_of(a.names, a.names + a.n, [&](const char *const &name) {
+    int64_t v = a.vals[&name - a.names];
+    for (uint32_t j = 0; j < b.n; ++j)
+      if (!strcmp(name, b.names[j]) && v == b.vals[j]) return true;
+    return false;
+  });
+}
+
+void addOutcome(const Outcome &a) {
+  if (!a.n) return;
+  Outcome *end = S->outcomes + S->noutcomes;
+  if (std::any_of(S->outcomes, end, [&](const Outcome &b) { return sameOutcome(a, b); })) return;
+  if (S->noutcomes == kMaxOutcomes) S->outcomesFull = true;
+  else S->outcomes[S->noutcomes++] = a;
+}
+
+WideVal *wideSlot(uint64_t v) {
+  return findSlot(S->wide, v, [&](auto &w) { return w.key == v; }, [](auto &w) { return !w.key; });
+}
+
+// The entry of a location in a table keyed by addr and size, or a free one.
+template <class E, size_t N> static E *atLocation(E (&tab)[N], uint64_t a, uint32_t n) {
+  return findSlot(tab, mix(a, n), [&](const E &e) { return e.addr == a && e.size == n; }, [](const E &e) { return !e.addr; });
+}
+
+const OfferSet *offersFor(uint64_t a, uint32_t n) {
+  const OfferSet *f = atLocation(S->offers, a, n);
+  return f && f->addr ? f : nullptr;
+}
+
+uint32_t offeredBy(uint64_t a, uint32_t n, uint64_t v) {
+  const OfferSet *f = offersFor(a, n);
+  for (uint32_t i = 0; f && i < f->n; ++i)
+    if (f->vals[i] == v) return f->tids[i];
+  return 0;
+}
+
+// Adds v, written by the threads in mask; false if nothing was new or v does not fit.
+static bool addValue(OfferSet (&tab)[kMaxOfferSets], uint64_t a, uint32_t n, uint64_t v, uint32_t mask) {
+  OfferSet *f = atLocation(tab, a, n);
+  if (!f) { S->capped |= CapOffers; return false; }
+  if (!f->addr) f->addr = a, f->size = n, f->n = 0;
+  uint32_t i = std::find(f->vals, f->vals + f->n, v) - f->vals;
+  if (i == f->n) {
+    if (f->n == kMaxOfferVals) { S->capped |= CapOffers; return false; }
+    f->vals[f->n] = v;
+    f->tids[f->n++] = 0;
+  }
+  if ((f->tids[i] | mask) == f->tids[i]) return false;
+  f->tids[i] |= mask;
+  return true;
+}
+
+void addOffer(uint64_t a, uint32_t n, uint64_t v, uint32_t mask) { addValue(S->newOffers, a, n, v, mask); }
+
+void noteAsked(uint64_t a, uint32_t n, uint32_t mask) {
+  if (Asked *x = atLocation(S->asked, a, n)) *x = {a, n, x->tids | mask};
+  else S->askedFull = true;
+}
+
+// Whether some read could take a value that the threads in mask write.
+static bool isAsked(uint64_t a, uint32_t n, uint32_t mask) {
+  const Asked *x = atLocation(S->asked, a, n);
+  return S->askedFull || !x || x->tids & mask;
+}
+
+bool mergeOffers() {
+  bool grew = false;
+  for (const OfferSet &f : S->newOffers)
+    for (uint32_t i = 0; f.addr && i < f.n; ++i)
+      grew |= addValue(S->offers, f.addr, f.size, f.vals[i], f.tids[i]) && isAsked(f.addr, f.size, f.tids[i]);
+  memset(S->newOffers, 0, sizeof S->newOffers);
+  return grew;
+}
+
+static CertEntry *certSlot(uint64_t key) {
+  return findSlot(S->certs, key, [&](auto &c) { return c.key == key; }, [](auto &c) { return !c.key; });
+}
+
+const CertEntry *findCert(uint64_t key) {
+  const CertEntry *c = certSlot(key);
+  return c && c->key ? c : nullptr;
+}
+
+void addCert(const CertEntry &e) {
+  if (!certSlot(e.key)) memset(S->certs, 0, sizeof S->certs); // full: start again
+  *certSlot(e.key) = e;
+}
+
+void startWorkerCopy(Shared &w) {
+  memcpy(&w, S, sizeof(Shared));
+  w.hbChecks = 0;
+  memset(w.ignored, 0, sizeof w.ignored);
+  memset(w.newOffers, 0, sizeof w.newOffers);
+}
+
+void mergeWorker(const Shared &w) {
+  S->boundHit |= w.boundHit;
+  S->nondeterministic |= w.nondeterministic;
+  S->capped |= w.capped;
+  S->hbChecks += w.hbChecks;
+  for (int k = 0; k < kMaxIgnore; ++k) S->ignored[k] += w.ignored[k];
+  for (int i = 0; i < w.nreach; ++i) noteReach(w.reach[i].name, w.reach[i].src, w.reach[i].hit);
+  for (const char *c : w.covered)
+    if (c) noteCovered(c);
+  for (const AnalysedRead &a : w.analysed)
+    if (a.src) noteAnalysed(a.src, a.bits);
+  for (uint32_t i = 0; i < w.noutcomes; ++i) addOutcome(w.outcomes[i]);
+  S->outcomesFull |= w.outcomesFull;
+  for (const OfferSet &f : w.newOffers)
+    for (uint32_t i = 0; f.addr && i < f.n; ++i) addOffer(f.addr, f.size, f.vals[i], f.tids[i]);
+  for (const Asked &x : w.asked)
+    if (x.addr) noteAsked(x.addr, x.size, x.tids);
+  S->askedFull |= w.askedFull;
+  for (const WideVal &v : w.wide)
+    if (WideVal *d = v.key ? wideSlot(v.key) : nullptr; d && !d->key) *d = v;
+  for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= w.spawners[k];
+  for (const CertEntry &c : w.certs)
+    if (CertEntry *d = c.key ? certSlot(c.key) : nullptr; d && !d->key) *d = c;
+}
+
+} // namespace adbg

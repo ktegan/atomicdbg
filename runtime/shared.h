@@ -22,7 +22,8 @@ enum Cap : uint8_t {
   CapLateSync = 64,    // releases not promised, after a load that takes no promises
   CapUnconfirmed = 128 // crashed or timed out while a promise was open
 };
-// How an execution ended.
+// How an execution ended. StAssert to StHang are failures of the test, which
+// --ignore can match. report.cpp names them in this order.
 enum Status : int32_t {
   StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang,
   StBound,     // cut off by --max-steps
@@ -31,10 +32,22 @@ enum Status : int32_t {
   StCert       // stopped for a certification (Shared::certReq)
 };
 
-enum Go : int { GoWait, GoFork, GoRun }; // GoRun: be the run itself
+// What a stopped copy of an execution is to do: wait, fork the next run, or be it.
+enum Go : int { GoWait, GoFork, GoRun };
 
-enum ChoiceKind : uint8_t { ChSched, ChRead, ChMo, ChWake, ChNt, ChStr };
+// What the executions are for: the depth-first search, --random, or a certification.
+enum class Mode : int { Search, Sample, Certify };
 
+enum ChoiceKind : uint8_t {
+  ChSched, // the next thread
+  ChRead,  // the write or promise that a read reads
+  ChMo,    // a write's place in modification order, or whether it keeps a promise
+  ChWake,  // the thread that is woken, or whether a wait ends spuriously
+  ChNt,    // the non-temporal store that lands
+  ChStr    // whether a string operation stores a unit again
+};
+
+// Choice idx of `count` alternatives.
 struct Choice {
   uint32_t idx, count;
   uint8_t kind;
@@ -90,8 +103,8 @@ struct EarlyStore { uint64_t addr, val; uint32_t size, next; };
 constexpr uint32_t kMaxEarly = 2, kMaxEarlySets = 2;
 struct EarlySet { uint32_t n; EarlyStore s[kMaxEarly]; }; // n > kMaxEarly: did not fit
 constexpr uint32_t kMaxCerts = 1 << 16;
-// res: 0 empty, 1 fails, 2 holds, 3 holds if the thread makes one of the sets.
-struct CertEntry { uint64_t key; uint8_t res, nsets; EarlySet sets[kMaxEarlySets]; };
+enum CertResult : uint8_t { CertNone, CertFails, CertHolds, CertHoldsIfEarly }; // IfEarly: if the thread makes one of the sets
+struct CertEntry { uint64_t key; CertResult res; uint8_t nsets; EarlySet sets[kMaxEarlySets]; };
 
 // --model c++: an atomic read executed, with the promise analysis's verdict
 // bits (ReadBits).
@@ -145,18 +158,19 @@ struct TestOut {
 struct Snap { int pid; uint32_t depth, nevents, slot; };
 constexpr uint32_t kMaxSnaps = 64;
 
-// Memory shared by the explorer and the executions it forks.
+// ExecOut is reset before each execution, TestOut before each test. The
+// explorer writes the rest, except what the comments say.
 struct Shared : ExecOut, TestOut {
   // Set by the explorer: choices to replay (the first prefixLen), or a seed.
   uint32_t prefixLen;
-  bool random;
+  Mode mode;
+  int bound;         // preemption bound of the search, -1: none
   uint64_t seed;
   int explorer;      // its process id
   uint32_t checkedTo; // for a run resumed after a certification: checkedAt when it stopped, else 0
   bool boundHit;     // the preemption bound cut off some schedule of this search
-  CertReq certReq;
-  bool certifying;   // this execution runs certReq
-  bool certEarly;    // ... and may make early stores
+  CertReq certReq;   // StCert: what is to be certified. Mode::Certify: what this execution certifies
+  bool certEarly;    // the certification may make early stores
   bool earlySkipped; // an execution without them could have made one
 
   Snap snaps[kMaxSnaps]; // of the current path, shallowest first

@@ -1,15 +1,8 @@
-// Plain, racy-scope and non-temporal accesses, data races, and the --hb query.
+// Plain, racy-scope and non-temporal accesses, and data races.
 #pragma once
 #include "memory.h"
 
 namespace adbg {
-
-// --hb A B: every event at B must have some event at A happen before it.
-struct HbSpec { std::string file; int line = -1; };
-HbSpec parseSpec(const std::string &s);
-extern HbSpec hbA, hbB;
-void hbPre(const char *src);  // before the operation at src
-void hbPost(const char *src); // after it
 
 // Checks [a, a+n) for conflicting accesses not ordered by happens-before, and
 // records this one. atomicKind: an atomic or racy-scope access. These race
@@ -31,7 +24,7 @@ void strRepeat();
 // All the thread's non-temporal stores land.
 void ntDrain();
 // Called before the thread accesses [a, a+n) and [a2, a2+n2): its stores to
-// those bytes land, and any others may.
+// those bytes land, and any others may. n = 0 means no bytes.
 void ntBefore(uintptr_t a, uint64_t n, uintptr_t a2 = 0, uint64_t n2 = 0);
 
 } // namespace adbg

@@ -1,84 +1,63 @@
-// Events, atomic locations, and the reads and writes of them.
 #include "memory.h"
 
 #include "access.h"
 #include "analysis.h"
 #include "certify.h"
+#include "choice.h"
 #include "execution.h"
-#include "futex.h"
-#include "graph.h"
 #include "offers.h"
 #include "order.h"
 #include "sched.h"
-#include "snapshot.h"
 #include "symbols.h"
+#include "tables.h"
 
+#include <algorithm>
 #include <cstring>
-#include <link.h>
+#include <unordered_map>
 
 namespace adbg {
 
 std::vector<AOp> Ops;
-static bool anySc, anyScFence;
-
 std::vector<WriteRec> W;
-std::map<uintptr_t, Loc *> Locs; // live locations by address
-std::vector<Loc *> AllLocs;      // including freed ones
+std::map<uintptr_t, Loc *> Locs;
+std::vector<Loc *> AllLocs;
 
-int logEv(EvKind k, int order, Loc *L, uintptr_t addr, uint64_t size, uint64_t val, const char *src) {
-  if (S->nevents >= kMaxEvents) finish(StBound, src, "event log full");
+// Whether the event may bring in other threads' values. Plain reads do not
+// count: one that saw another thread's write without happens-before is a race.
+static bool isInput(int k) { return k == EvLoad || k == EvRmw || k == EvCasFail || k == EvLock || k == EvJoin || k == EvWait; }
+
+int logEv(Event e) {
+  if (S->nevents >= kMaxEvents) cutOff("event log full");
+  Thread &t = *self;
   int id = S->nevents++;
-  Event &e = S->events[id];
-  e = {};
-  e.tid = self->id;
-  e.kind = k;
-  e.order = order;
-  e.loc = L ? L->uid : -1;
-  e.pair = k == EvRmw && O.mca && O.rmwPairs == RmwPairsAll;
-  if (k <= EvFence && src) // record coverage
-    for (size_t h = (uintptr_t)src >> 3, n = 0; n < kMaxLocs; ++h, ++n) {
-      const char *&c = S->covered[h % kMaxLocs];
-      if (c == src) break;
-      if (!c) { c = src; break; }
-    }
-  e.addr = addr;
-  e.shared = false;
-  e.size = size;
-  e.value = val;
-  e.rf = -2;
-  e.sync = -1;
-  e.moNext = -1;
-  e.other = -1;
-  e.src = src;
-  if (src) self->lastSrc = src;
-  // Plain reads need no entry: one that saw another thread's write without
-  // happens-before is a race.
-  if (k == EvLoad || k == EvRmw || k == EvCasFail || k == EvLock || k == EvJoin || k == EvWait) self->lastInput = id;
-  if (k == EvLock || k == EvWait)
-    for (uint32_t &c : self->dep.c) c = id;
-  if (k == EvWrite || k == EvUnlock || k == EvNotify) markSpread();
-  evId.push_back({self->id, self->nev++});
-  if (k <= EvFence) {
-    Ops.push_back({id, self->id, order == SeqCst, k == EvFence, L, -1, -1, self->vc, {}, k, (uint8_t)order});
-    if (L) L->ops.push_back(Ops.size() - 1);
+  e.tid = t.id;
+  S->events[id] = e;
+  ++t.nev;
+  if (e.src) t.lastSrc = e.src;
+  if (isInput(e.kind)) t.lastInput = id;
+  if (e.kind == EvLock || e.kind == EvWait)
+    for (uint32_t &c : t.dep.c) c = id;
+  if (e.kind == EvWrite || e.kind == EvUnlock || e.kind == EvNotify) markSpread();
+  if (isAtomic(e.kind)) {
+    if (e.src) noteCovered(e.src);
+    Loc *L = e.loc < 0 ? nullptr : AllLocs[e.loc];
+    if (L) L->ops.push_back(Ops.size());
+    Ops.push_back({id, t.id, e.order == SeqCst, e.kind == EvFence, L, -1, -1, t.vc, {}, e.kind, e.order});
   }
   return id;
 }
 
-// ---------------------------------------------------------------- locations
+int logAtomic(EvKind kind, int order, const Loc &L, uint64_t value, const char *src) {
+  bool pair = kind == EvRmw && O.mca && O.rmwPairs == RmwPairsAll;
+  return logEv({.kind = kind, .order = (uint8_t)order, .racy = L.racy, .pair = pair, .loc = L.uid, .addr = L.addr,
+                .size = (uint64_t)L.size, .value = value, .src = src});
+}
+
+// ---------------------------------------------------------------- values
 uint64_t mask(uint64_t v, int n) { return n >= 8 ? v : v & ((1ull << (8 * n)) - 1); }
 
-// Values of up to 8 bytes are held as integers. Larger ones are held as a
-// hash of their bytes (the same in every execution) and kept in Blobs.
 constexpr uint64_t kMaxAtomic = 256;
-static std::unordered_map<uint64_t, std::string> Blobs;
-
-// The slot of key v in S->wide, or null when it is absent and the table full.
-WideVal *wideSlot(uint64_t v) {
-  for (uint32_t i = v % kMaxWide, k = 0; k < kMaxWide; ++k, i = (i + 1) % kMaxWide)
-    if (S->wide[i].key == v || !S->wide[i].key) return &S->wide[i];
-  return nullptr;
-}
+static std::unordered_map<uint64_t, std::string> Blobs; // the bytes of larger values, by hash (the same in every execution)
 
 uint64_t toVal(const void *p, uint64_t n) {
   uint64_t v = 0;
@@ -88,12 +67,11 @@ uint64_t toVal(const void *p, uint64_t n) {
   auto [it, fresh] = Blobs.try_emplace(v, b);
   WideVal *w = n <= kMaxPromised ? wideSlot(v) : nullptr;
   if ((!fresh && it->second != b) || (w && w->key && memcmp(w->bytes, p, n)))
-    finish(StError, nullptr, "hash collision between %lu-byte atomic values", (unsigned long)n);
+    fail(StError, nullptr, "hash collision between %lu-byte atomic values", (unsigned long)n);
   if (w && !w->key) memcpy(w->bytes, p, n), w->key = v;
   return v;
 }
 
-// Whether a promise may give value v of n bytes: its bytes are known.
 bool promisable(uint64_t v, uint64_t n) {
   if (n <= 8) return true;
   WideVal *w = n <= kMaxPromised ? wideSlot(v) : nullptr;
@@ -107,6 +85,7 @@ void fromVal(void *out, uint64_t v, uint64_t n) {
   memcpy(out, it->second.data(), n);
 }
 
+// ---------------------------------------------------------------- locations
 // First Locs key that can overlap address a.
 static uintptr_t overlapFrom(uintptr_t a) { return a >= kMaxAtomic ? a - (kMaxAtomic - 1) : 0; }
 
@@ -116,7 +95,24 @@ static Loc *findOverlap(uintptr_t a, uint64_t n) {
     if (it->first + it->second->size > a) return it->second;
   return nullptr;
 }
-std::map<uintptr_t, Block> Blocks;
+
+const Loc *findLoc(uintptr_t a) {
+  auto it = Locs.find(a);
+  return it == Locs.end() ? nullptr : it->second;
+}
+
+struct Block { uintptr_t end; int tid; uint32_t n; }; // n: how many the thread had allocated before
+static std::map<uintptr_t, Block> Blocks; // by start
+
+void heapAllocated(uintptr_t a, uint64_t n) {
+  Blocks.erase(Blocks.lower_bound(a), Blocks.lower_bound(a + n));
+  Blocks[a] = {a + n, self->id, self->nallocs++};
+}
+
+uint64_t heapBlockSize(uintptr_t a) {
+  auto it = Blocks.find(a);
+  return it == Blocks.end() ? 0 : it->second.end - a;
+}
 
 uint64_t heapKey(uintptr_t a) {
   auto it = Blocks.upper_bound(a);
@@ -134,8 +130,8 @@ static Loc &newLoc(uintptr_t a, int n, bool racy) {
   L.racy = racy;
   WriteRec w;
   w.val = toVal((void *)a, n);
+  L.mo.push_back(W.size());
   W.push_back(w);
-  L.mo.push_back(W.size() - 1);
   return L;
 }
 
@@ -146,12 +142,12 @@ static void dropUnwritten(uintptr_t a, uint64_t n) {
 }
 
 Loc &atomicLoc(uintptr_t a, uint64_t n, const char *src) {
-  if (n > kMaxAtomic) finish(StError, src, "%lu-byte atomics are not supported", (unsigned long)n);
+  if (n > kMaxAtomic) fail(StError, src, "%lu-byte atomics are not supported", (unsigned long)n);
   auto it = Locs.find(a);
   if (it != Locs.end() && it->second->size == (int)n && !it->second->racy) return *it->second;
   dropUnwritten(a, n);
   if (Loc *o = findOverlap(a, n))
-    finish(StError, src, "atomic access to %s (%lu bytes) overlaps %s location %s (%d bytes); mixed-size access is not supported",
+    fail(StError, src, "atomic access to %s (%lu bytes) overlaps %s location %s (%d bytes); mixed-size access is not supported",
            symbolize(a).c_str(), (unsigned long)n, o->racy ? "racy-scope" : "atomic", symbolize(o->addr).c_str(), o->size);
   return newLoc(a, n, false);
 }
@@ -168,12 +164,13 @@ Loc &racyUnit(uintptr_t b, const char *src) {
     if (e <= lo) continue;
     if (L.racy && b >= s && b < e) return L;
     if (L.racy) { if (e <= b) lo = std::max(lo, e); else hi = std::min(hi, s); continue; }
-    if (b >= s && b < e) finish(StError, src, "racy-scope access to %s overlaps atomic %s", symbolize(b).c_str(), symbolize(s).c_str());
+    if (b >= s && b < e) fail(StError, src, "racy-scope access to %s overlaps atomic %s", symbolize(b).c_str(), symbolize(s).c_str());
     if (e <= b) lo = std::max(lo, e); else hi = std::min(hi, s);
   }
   return newLoc(lo, hi - lo, true);
 }
 
+// ---------------------------------------------------------------- reads and writes
 int pos(const Loc &L, int w) {
   for (size_t i = L.mo.size(); i-- > 0;) // most queries are for a new one
     if (L.mo[i] == w) return i;
@@ -182,7 +179,6 @@ int pos(const Loc &L, int w) {
 
 static bool hbW(const WriteRec &w, const Thread &t) { return w.tid < 0 || t.vc.c[w.tid] >= w.clk; }
 
-// Oldest mo position thread t may still read (or must write after).
 int lowBound(const Loc &L, const Thread &t) {
   int lo = 0;
   for (int i = L.mo.size() - 1; i > 0; --i)
@@ -194,43 +190,16 @@ int lowBound(const Loc &L, const Thread &t) {
   return lo;
 }
 
-// The program's thread_local variables: their offset from `self` and size.
-static const std::pair<ptrdiff_t, size_t> tls = [] {
-  std::pair<ptrdiff_t, size_t> r{};
-  dl_iterate_phdr([](dl_phdr_info *i, size_t, void *r) { // the program comes first
-    for (int k = 0; k < i->dlpi_phnum; ++k)
-      if (i->dlpi_phdr[k].p_type == PT_TLS)
-        *(std::pair<ptrdiff_t, size_t> *)r = {(char *)i->dlpi_tls_data - (char *)&self, i->dlpi_phdr[k].p_memsz};
-    return 1;
-  }, &r);
-  return r;
-}();
-
-// Hash of what the test's code keeps for the current thread: its stack (its
-// locals, at -O0) and its thread_local variables.
-uint64_t localsHash() {
+std::vector<int> candidates(const Loc &L, const ReadUse &use, const char *src) {
   Thread &t = *self;
-  uint64_t h = 0;
-  auto add = [&h](const char *p, const char *end) {
-    for (uint64_t v = 0; p < end; p += 8) memcpy(&v, p, std::min<size_t>(8, end - p)), h = mix(h, v);
-  };
-  if (t.frame) add(t.frame, t.stackTop);
-  add((char *)&self + tls.first, (char *)&self + tls.first + tls.second);
-  return h;
-}
-
-std::vector<int> candidates(const Loc &L, const char *src, bool skipTaken) {
-  Thread &t = *self;
-  t.spin.now.locals = localsHash();
+  t.observe();
+  int newest = L.mo.size() - 1, lo = lowBound(L, t);
+  if (use.atLeast >= 0) lo = std::max(lo, pos(L, use.atLeast));
   std::vector<int> c;
-  int lo = lowBound(L, t);
-  if (t.id == futexTid && futexInWait)
-    if (auto it = futexSeen.find(L.addr); it != futexSeen.end()) lo = std::max(lo, pos(L, it->second));
-  for (int i = L.mo.size() - 1; i >= lo; --i)
-    if (i == (int)L.mo.size() - 1 || !(skipTaken && W[L.mo[i]].rmwTaken)) c.push_back(L.mo[i]);
+  for (int i = newest; i >= lo; --i)
+    if (i == newest || use.kind != ReadUse::Rmw || !W[L.mo[i]].rmwTaken) c.push_back(L.mo[i]);
   // Bound how often a thread reads stale values of L in a row, so spin loops
-  // eventually observe newer writes.
-  // Rereading the last write read is no loss if nothing else changed.
+  // eventually observe newer writes. Rereading the last write read is no loss if nothing else changed.
   if (c.size() > 1 && !t.spin.mayReadStale(L.addr)) {
     const Spin::Read &r = t.spin.last[L.addr];
     bool repeat = r.src == src && r.at == t.spin.now;
@@ -241,122 +210,93 @@ std::vector<int> candidates(const Loc &L, const char *src, bool skipTaken) {
   return c;
 }
 
-void applyRead(Loc &L, int w, int order, int ev, const char *src) {
+void applyRead(int ev, int w) {
   Thread &t = *self;
-  const WriteRec &wr = W[w];
   Event &e = S->events[ev];
+  Loc &L = *AllLocs[e.loc];
+  const WriteRec &wr = W[w];
   Ops.back().rw = w;
   e.rf = wr.ev;
-  if (wr.tid >= 0 && wr.tid != t.id) checkAnalysis(wr.tid, wr.ev, src, "this read reads a later write of it");
-  t.dep.join(wr.dep);
   e.stale = w != L.mo.back();
-  if (isAcq(order)) {
+  if (wr.tid >= 0 && wr.tid != t.id) checkAnalysis(wr.tid, wr.ev, e.src, "this read reads a later write of it");
+  t.dep.join(wr.dep);
+  if (isAcq(e.order)) {
     t.vc.join(wr.msg);
     e.sync = wr.relEv;
   } else {
     t.pendAcq.join(wr.msg);
     if (wr.relEv >= 0) t.pendRelEv = wr.relEv;
   }
-  uint32_t clk = t.vc.c[t.id];
-  if (!L.reads.empty() && L.reads.back().tid == t.id && L.reads.back().clk == clk) L.reads.back().w = w;
-  else L.reads.push_back({t.id, clk, w});
-  t.spin.read(L.addr, wr.val, src, w, e.stale);
+  if (!L.reads.empty() && L.reads.back().tid == t.id && L.reads.back().clk == t.clock()) L.reads.back().w = w;
+  else L.reads.push_back({t.id, t.clock(), w});
+  t.spin.read(L.addr, wr.val, e.src, w, e.stale);
 }
 
-// Adds a write to L's modification order; returns the write id.
-// rmwOf: the write an RMW read, or -1. rp: the index of the promise it read, or
-// -1. atEnd: place it last.
-int insertWrite(Loc &L, uint64_t v, int order, int ev, int rmwOf, bool atEnd, int rp) {
+// Chooses the index in L.mo for a new write. rmw: the open promise that the
+// write's RMW read, or null.
+static int choosePlace(Loc &L, const EarlierPromises &earlier, const Promise *rmw) {
+  int n = L.mo.size(), lo = lowBound(L, *self), hi = rmw && rmw->high >= 0 ? pos(L, rmw->high) : n;
+  std::vector<int> places;
+  for (int q = hi; q > lo; --q)
+    if ((q == n || !W[L.mo[q - 1]].rmwTaken) && earlier.mayWriteAt(q)) places.push_back(q);
+  if (places.empty()) discard("no place in modification order fits the promises");
+  filterPlaces(L, places);
+  return places[choose(places.size(), ChMo)];
+}
+
+int insertWrite(int ev, Place at) {
   Thread &t = *self;
-  const CertReq &q = S->certReq;
-  if (soloMask && t.lin == q.lin && L.addr == q.addr && L.size == (int)q.size && mask(v, L.size) == q.val) {
-    S->certOk = true;
-    finish(StOk, nullptr, "certified");
-  }
-  auto H = promisesBefore(L);
+  const Event &e = S->events[ev];
+  Loc &L = *AllLocs[e.loc];
+  certifyWrite(L, e.value);
+  EarlierPromises earlier(L);
   WriteRec w;
   w.tid = t.id;
-  w.clk = t.vc.c[t.id];
-  w.val = mask(v, L.size);
+  w.clk = t.clock();
+  w.val = e.value;
   w.ev = ev;
   w.dep = t.dep;
   w.dep.c[t.id] = ev + 1;
-  if (isRel(order)) { w.msg = t.vc; w.relEv = ev; }
-  else { w.msg = t.fenceRel; w.relEv = t.fenceRelEv; }
-  if (rmwOf >= 0) {
+  if (isRel(e.order)) w.msg = t.vc, w.relEv = ev;
+  else w.msg = t.fenceRel, w.relEv = t.fenceRelEv;
+  if (at.kind == Place::AfterWrite) {
     // Release sequence: an RMW passes on what the write it read released.
-    w.msg.join(W[rmwOf].msg);
-    if (w.relEv < 0) w.relEv = W[rmwOf].relEv;
-    W[rmwOf].rmwTaken = true;
+    WriteRec &r = W[at.id];
+    w.msg.join(r.msg);
+    if (w.relEv < 0) w.relEv = r.relEv;
+    r.rmwTaken = true;
   }
-  uint64_t prevNewest = W[L.mo.back()].val;
+  uint64_t newest = W[L.mo.back()].val;
   // Writes that change the newest value end a spin, unless they restore the
   // writer's earlier state. Plain writes count only through a later atomic
   // write or unlock, which others must see first.
-  bool restored = w.val != prevNewest && t.spin.wrote(L.addr, w.val, prevNewest);
+  bool restored = w.val != newest && t.spin.wrote(L.addr, w.val, newest);
+  int id = W.size(), n = L.mo.size(), p = n;
   W.push_back(w);
-  int id = W.size() - 1;
-  int n = L.mo.size(), p = rmwOf >= 0 ? pos(L, rmwOf) + 1 : n;
-  if (rmwOf < 0 && !atEnd) {
-    std::vector<int> ps;
-    int lo = lowBound(L, t), hi = rp >= 0 && Promises[rp].high >= 0 ? pos(L, Promises[rp].high) : n;
-    for (int q = hi; q > lo; --q)
-      if ((q == n || !W[L.mo[q - 1]].rmwTaken) && writeFits(L, H, q)) ps.push_back(q);
-    if (ps.empty()) finish(StDiscarded, nullptr, "no place in modification order fits the promises");
-    auto next = [&](int q) { return std::find_if(L.mo.begin() + q, L.mo.end(), [](int w) { return w < soloWrites; }); };
-    if (soloMask && !S->certEarly && std::erase_if(ps, [&](int q) { return next(q) != L.mo.end(); })) S->earlySkipped = true;
-    p = ps[choose(ps.size(), ChMo)];
-    if (soloMask && next(p) != L.mo.end()) {
-      EarlySet &e = S->early;
-      if (e.n < kMaxEarly) e.s[e.n] = {L.addr, W[id].val, (uint32_t)L.size, (uint32_t)*next(p)};
-      ++e.n;
-    }
+  if (at.kind == Place::AfterWrite) p = pos(L, at.id) + 1;
+  else if (at.kind != Place::Last) {
+    p = choosePlace(L, earlier, at.kind == Place::AfterPromise ? &Promises[at.id] : nullptr);
+    notePlace(L, id, p);
   }
   L.mo.insert(L.mo.begin() + p, id);
   Ops.back().ww = id;
-  boundBy(L, H, id);
-  madeEarly(L, id);
-  if (rp >= 0) Promises[rp].adj = true;
-  // A promise needs a writer that may depend on its read, and not a release (ownRelease).
-  if (t.lastInput >= 0 && !isRel(order)) noteValue(L, W[id].val, t.id);
-  markSpread();
-  if (!Promises.empty()) keepPromises(L, id);
+  earlier.precede(id);
+  promisesSeeWrite(L, id, e.order, at.kind == Place::AfterPromise ? at.id : -1);
   if (p == n) {
-    fromVal((void *)L.addr, W[id].val, L.size);
-    if (W[id].val != prevNewest) progress(restored ? &t : nullptr, L.addr);
+    fromVal((void *)L.addr, w.val, L.size);
+    if (w.val != newest) progress(restored ? &t : nullptr, L.addr);
   }
-  if (isRel(order)) t.vc.c[t.id]++;
+  if (isRel(e.order)) t.tick();
   return id;
 }
 
-bool scRecheck;  // a seq_cst read got its write: check the seq_cst order again
-bool mcaRecheck; // a read got a later write, or happens-before grew: check --model mca again
-
-// Ends the current operation; discards the execution if no seq_cst order
-// fits. Once the open promises are kept, checks the whole execution and
-// reports what was held back.
 void opDone() {
-  S->promisesOpen = !Promises.empty();
+  S->promisesOpen = promisesOpen();
   AOp &o = Ops.back();
   o.post = self->vc;
-  anySc |= o.sc;
-  anyScFence |= o.sc && o.fence;
-  if (anySc && (o.sc || anyScFence || scRecheck || allKept) && scCyclic())
-    finish(StDiscarded, nullptr, "no seq_cst total order is consistent with this execution");
-  scRecheck = false;
-  if (O.mca) {
-    // Only a read of an older write or a write placed before a newer one
-    // can close a cycle; the other edges follow execution order.
-    bool back = o.L && (o.ww >= 0 ? o.L->mo.back() != o.ww : o.rw >= 0 && o.L->mo.back() != o.rw);
-    if ((back || mcaRecheck || allKept) && mcaCyclic())
-      finish(StDiscarded, nullptr, "no single order of writes, as multi-copy-atomic hardware has, fits this execution");
-    mcaRecheck = false;
-  }
-  if (allKept) {
-    allKept = false;
-    if (incoherent()) finish(StDiscarded, nullptr, "the promised writes break coherence");
-    promisesKept();
-  }
+  bool kept = takeAllKept();
+  checkOrders(o, kept);
+  if (kept) promisesKept();
 }
 
 // Plain writes to bytes of a modelled location become non-atomic writes in its history.
@@ -368,7 +308,7 @@ void plainWriteLocs(uintptr_t a, uint64_t n, int ev) {
     if (L.addr + L.size <= a) continue;
     WriteRec w;
     w.tid = self->id;
-    w.clk = self->vc.c[self->id];
+    w.clk = self->clock();
     w.val = toVal((void *)L.addr, L.size); // real memory already holds the new bytes
     w.ev = ev;
     W.push_back(w);
@@ -393,13 +333,12 @@ bool mixedLoad(uintptr_t a, uint64_t n, int order, void *out, const char *src) {
   Loc *o = findOverlap(a, n);
   if (!o || o->racy) return false;
   access(a, n, false, true, src);
-  self->spin.now.locals = localsHash();
+  self->observe();
   for (it = Locs.lower_bound(overlapFrom(a)); it != Locs.end() && it->first < a + n; ++it) {
     Loc &L = *it->second;
     if (L.addr + L.size <= a || L.racy) continue;
     int w = L.mo.back();
-    int ev = logEv(EvLoad, order, &L, L.addr, L.size, W[w].val, src);
-    applyRead(L, w, order, ev, src);
+    applyRead(logAtomic(EvLoad, order, L, W[w].val, src), w);
     opDone();
   }
   memcpy(out, (void *)a, n); // memory holds the newest values

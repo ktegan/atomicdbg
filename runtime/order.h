@@ -1,11 +1,17 @@
-// Checks of the execution so far against the model as a whole.
+// Checks the execution so far against the model as a whole: the seq_cst
+// order, --model mca, and coherence with promises kept.
 #pragma once
 #include "memory.h"
 
 namespace adbg {
 
-bool scCyclic();   // no total order of the seq_cst operations fits
-bool mcaCyclic();  // --model mca: no single order of all operations fits
-bool incoherent(); // coherence or RMW atomicity is violated, with all promises kept
+// Discards the execution if no order fits. Called at the end of each operation
+// (`last`). kept: it kept the last open promise, so coherence is checked too.
+void checkOrders(const AOp &last, bool kept);
+
+// Earlier operations changed: a read got a later write, or happens-before
+// grew. The next checkOrders looks at the whole execution again. sc: also at
+// the seq_cst order.
+void ordersChanged(bool sc);
 
 } // namespace adbg

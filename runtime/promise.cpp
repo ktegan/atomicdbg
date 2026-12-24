@@ -1,44 +1,37 @@
-// --model c++ drops RC11's requirement that sb and rf be acyclic. A load, RMW
-// or CAS may read a value from a promise: a write that has not executed yet.
-// An execution with promises counts if
-//  * a later write keeps each promise (keepPromises);
-//  * the writing thread could have promised the value. Running alone from the
-//    first read, it must write it (certified). This rules out out-of-thin-air
-//    values;
-//  * the execution, with all promises kept, satisfies coherence, RMW atomicity
-//    (incoherent) and the seq_cst order (scCyclic). Failures found while
-//    promises are open are reported only then.
-// A keeping write may carry a release. It synchronizes with a reader that
-// acquires only if the release came before the acquire (lateSync).
-//
-// The rest prunes the search.
+// Three things prune the search.
 //  * Promises are for sb/rf cycles only. If a later write does not depend on
 //    the read, the search reaches the same execution by running that write
 //    first (mayDepend).
 //  * The values offered for a location are those written to it in earlier
-//    executions (S->offers), by threads that had read something. The search
-//    repeats while it finds new ones that some load could take (S->asked).
+//    executions (offers.h), by threads that had read something. The search
+//    repeats while it finds new ones that some load could take.
 //  * Each promised write has bounds on its place in modification order
-//    (Promise::low, high, adj, before). They stop accesses after a promised
-//    read from reading or writing what coherence would reject at the end.
-//    Without them, loops after a promised read run on through stale values.
+//    (EarlierPromises). Without them, loops after a promised read run on
+//    through stale values.
 #include "promise.h"
 
 #include "analysis.h"
 #include "certify.h"
+#include "choice.h"
 #include "execution.h"
 #include "graph.h"
 #include "offers.h"
-#include "snapshot.h"
+#include "order.h"
+#include "sched.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace adbg {
 
 std::vector<Promise> Promises;
 static int nextPromise;
-static std::vector<KeptRead> Kept;    // reads of kept promises and the writes that kept them
-bool allKept;
+struct KeptRead { int tid, ev, w; }; // thread tid's read at ev got write w
+static std::vector<KeptRead> Kept;
+static bool allKept;
+
+bool promisesOpen() { return !Promises.empty(); }
+bool takeAllKept() { return std::exchange(allKept, false); }
 
 bool mayWrite(int u, int tid, uint32_t clk) {
   auto after = [&](const Thread &x) { return x.vc.c[tid] >= clk; };
@@ -49,7 +42,7 @@ bool mayWrite(int u, int tid, uint32_t clk) {
   }
   const Thread &x = *T[u];
   return x.st != Finished && !after(x) && !(x.joining >= 0 && after(*T[x.joining])) &&
-         !(x.st == Blocked && (x.wait == WParked || (x.wait == WJoin && after(*T[x.waitTid]))));
+         !(x.st == Blocked && (x.wait.kind == WParked || (x.wait.kind == WJoin && after(*T[x.wait.tid]))));
 }
 
 // Whether thread u spawned, in some execution, a thread that does not exist yet.
@@ -59,7 +52,6 @@ static bool maySpawn(int u) {
 
 static bool mayDepend(int u, const Promise &p);
 
-// The current thread passes on what it may depend on.
 void markSpread() {
   for (Promise &p : Promises) p.spread = p.spread || mayDepend(self->id, p);
 }
@@ -70,9 +62,9 @@ void markSpread() {
 // Also discards it once a promise stays open for --promise-events events.
 void checkKeepable() {
   for (const Promise &p : Promises) {
-    if (O.promiseEvents && !S->certifying && S->nevents - p.rd[0].ev > (uint32_t)O.promiseEvents) {
+    if (O.promiseEvents && S->mode != Mode::Certify && S->nevents - p.rd[0].ev > (uint32_t)O.promiseEvents) {
       S->capped |= CapPromise;
-      finish(StDiscarded, nullptr, "a promise stayed open for --promise-events events");
+      discard("a promise stayed open for --promise-events events");
     }
     bool live = p.spread, can = false;
     for (int u = 0; u < nthreads && !live; ++u) live = (T[u]->st != Finished || !T[u]->joined) && mayDepend(u, p);
@@ -80,43 +72,33 @@ void checkKeepable() {
     for (int u = 0; u < nthreads && live && !can; ++u)
       can = mayWrite(u, p.rd[0].tid, p.rd[0].clk) && (!(p.cannot >> u & 1) || maySpawn(u)) &&
             !(p.high >= 0 && lowBound(*p.L, *T[u]) >= pos(*p.L, p.high));
-    if (!can) finish(StDiscarded, nullptr, "a promised value can no longer be written");
+    if (!can) discard("a promised value can no longer be written");
   }
 }
 
-std::vector<int> promisesBefore(const Loc &L) {
-  std::vector<int> r;
+EarlierPromises::EarlierPromises(Loc &L) : L(L) {
   for (size_t i = 0; i < Promises.size(); ++i)
-    if (Promises[i].L == &L && self->vc.c[Promises[i].rd[0].tid] >= Promises[i].rd[0].clk) r.push_back(i);
-  return r;
+    if (Promises[i].L == &L && self->vc.c[Promises[i].rd[0].tid] >= Promises[i].rd[0].clk) H.push_back(i);
 }
 
-bool readFits(const Loc &L, const std::vector<int> &H, int w) {
-  for (int i : H) {
+bool EarlierPromises::mayRead(int w) const {
+  return std::none_of(H.begin(), H.end(), [&](int i) {
     const Promise &p = Promises[i];
-    if (pos(L, w) <= pos(L, p.low) || (p.adj && pos(L, w) < pos(L, p.high))) return false;
-  }
-  return true;
+    return pos(L, w) <= pos(L, p.low) || (p.adj && pos(L, w) < pos(L, p.high));
+  });
 }
 
-bool writeFits(const Loc &L, const std::vector<int> &H, int q) {
-  for (int i : H)
-    if (q <= pos(L, Promises[i].adj ? Promises[i].high : Promises[i].low)) return false;
-  return true;
+bool EarlierPromises::mayWriteAt(int q) const {
+  return std::none_of(H.begin(), H.end(), [&](int i) { return q <= pos(L, Promises[i].adj ? Promises[i].high : Promises[i].low); });
 }
 
-void boundBy(const Loc &L, const std::vector<int> &H, int w) {
+void EarlierPromises::precede(int w) const {
   for (int i : H)
     if (Promises[i].high < 0 || pos(L, w) < pos(L, Promises[i].high)) Promises[i].high = w;
 }
 
-// Promise reads count as stale reads: a thread reads at most O.staleRepeat
-// stale or promised values of a location in a row (see candidates).
-bool promiseBudget(const Loc &L) {
-  return self->spin.mayReadStale(L.addr);
-}
-
-bool precedes(int b, const Promise &a) {
+// Whether the write of promise b comes before that of a.
+static bool precedes(int b, const Promise &a) {
   for (auto [x, strict] : a.before) {
     if (x == b) return true;
     for (const Promise &q : Promises)
@@ -125,28 +107,60 @@ bool precedes(int b, const Promise &a) {
   return false;
 }
 
-int readPromise(Loc &L, const std::vector<int> &H, int k, uint64_t v, int order, int ev) {
+// The promises in H that the access may read too: ones whose write can still
+// follow what the access must see and every other promise in H. An access that
+// writes also needs it unread by RMWs.
+std::vector<int> EarlierPromises::joinable(const ReadUse &use) const {
+  std::vector<int> J;
+  if (!use.mayTakePromise) return J;
+  for (int k : H) {
+    const Promise &p = Promises[k];
+    if ((use.writes(p.val) && p.adj) || (p.high >= 0 && lowBound(L, *self) >= pos(L, p.high))) continue;
+    if (std::any_of(H.begin(), H.end(), [&](int j) { return j != k && precedes(p.id, Promises[j]); })) continue;
+    J.push_back(k);
+  }
+  // Promised values count as stale ones: a thread reads at most
+  // --stale-repeat of either in a row.
+  if (!J.empty() && !self->spin.mayReadStale(L.addr)) S->capped |= CapStale, J.clear();
+  return J;
+}
+
+std::vector<PromisedValue> EarlierPromises::values(const std::vector<int> &c, const ReadUse &use) const {
+  auto J = joinable(use);
+  std::vector<uint64_t> known;
+  // A write taken by an RMW can only be read without writing: a promise may still give its value.
+  for (int w : c)
+    if (!use.writes(W[w].val) || !W[w].rmwTaken) known.push_back(W[w].val);
+  for (int j : J) known.push_back(Promises[j].val);
+  std::vector<PromisedValue> r;
+  if (use.mayTakePromise)
+    for (uint64_t v : offeredVals(L, self->spin.mayReadStale(L.addr) && (int)H.size() < O.staleRepeat, known)) r.push_back({v, -1});
+  for (int j : J) r.push_back({Promises[j].val, j});
+  return r;
+}
+
+int EarlierPromises::read(const PromisedValue &v, int ev) const {
   Thread &t = *self;
-  int low = L.mo[lowBound(L, t)];
-  Reader r{t.id, t.vc.c[t.id], ev, (int)Ops.size() - 1, t.opChoice, t.opNev, t.opHash};
+  int low = L.mo[lowBound(L, t)], k = v.promise;
+  Reader r{t.id, t.clock(), ev, (int)Ops.size() - 1, t.op};
   bool fresh = k < 0; // a new promise's write is newer than those of H; a joined one's may equal them
   if (fresh) {
-    Promises.push_back({nextPromise++, &L, v, {r}, low});
-    k = Promises.size() - 1;
+    k = Promises.size();
+    Promises.push_back({nextPromise++, &L, v.val, {r}, low});
   } else {
     Promises[k].rd.push_back(r);
     if (pos(L, low) > pos(L, Promises[k].low)) Promises[k].low = low;
   }
   for (int j : H)
     if (j != k) Promises[k].before.push_back({Promises[j].id, fresh});
-  t.spin.readPromised(L.addr, v, S->events[ev].src);
+  t.spin.readPromised(L.addr, v.val, S->events[ev].src);
   if (fresh) certifyNew(Promises[k]);
   return k;
 }
 
 void promisesKept() {
   releaseHeldValues();
-  releaseDeferred();
+  reportDeferred();
 }
 
 // Whether thread u's next write may depend on p's first read through sb and
@@ -182,12 +196,12 @@ static void orderKept(Loc &L, const Promise &p, int id) {
     for (auto [b, strict] : p.before) {
       if (b != q.id) continue;
       if (q.adj) { // q's write stays right before its RMW
-        if (pos(L, id) < pos(L, q.high)) finish(StDiscarded, nullptr, "promises on one location cannot be ordered");
+        if (pos(L, id) < pos(L, q.high)) discard("promises on one location cannot be ordered");
       } else if (q.high < 0 || pos(L, id) < pos(L, q.high)) q.high = id, q.highEq = !strict;
       else if (q.high == id) q.highEq &= !strict;
     }
     if (q.high >= 0 && (pos(L, q.low) > pos(L, q.high) || (q.low == q.high && !(q.lowEq && q.highEq))))
-      finish(StDiscarded, nullptr, "promises on one location cannot be ordered");
+      discard("promises on one location cannot be ordered");
   }
 }
 
@@ -196,7 +210,7 @@ static void orderKept(Loc &L, const Promise &p, int id) {
 // a write is never promised: hardware orders the thread's reads before it.
 static bool ownRelease(const WriteRec &w, const Promise &p) {
   if (w.relEv <= p.rd[0].ev || S->events[w.relEv].tid != w.tid) return false;
-  if (unpromisedLoad) S->capped |= CapLateSync;
+  if (loadedUnpromised()) S->capped |= CapLateSync;
   return true;
 }
 
@@ -214,7 +228,7 @@ static bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
   // at another read. Loads of racy locations, or of atomics over 16 bytes,
   // take no promises. With such loads the search is not complete.
   if (relEv > at) {
-    if (unpromisedLoad) S->capped |= CapLateSync;
+    if (loadedUnpromised()) S->capped |= CapLateSync;
     return false;
   }
   Thread &t = *T[tid];
@@ -225,8 +239,7 @@ static bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
     if (rel || E.kind == EvUnlock || E.kind == EvSpawn || E.kind == EvNotify || E.kind == EvWait || (E.kind == EvEnd && t.joined))
       return false;
   }
-  for (const Deferred &d : deferred)
-    if (d.st == StRace && d.raceTid == tid && d.raceEv > at && msg.c[d.tid] >= d.clk) return false;
+  if (racedWith(tid, at, msg)) return false;
   // An acq_rel fence or RMW at `at` also releases msg, through the writes
   // that carry its release: none may have been read by another thread yet.
   for (const WriteRec &x : W)
@@ -245,15 +258,15 @@ static bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
       Ops[i].post.join(msg);
     }
   // Races of the thread's later accesses with what now happens before them are gone.
-  std::erase_if(deferred, [&](const Deferred &d) {
-    return d.st == StRace && d.tid == tid && d.failEvent > at && msg.c[d.raceTid] >= d.raceClk;
-  });
+  dropRaces(tid, at, msg);
   S->events[at].sync = relEv;
-  scRecheck = mcaRecheck = true;
+  ordersChanged(true);
   return true;
 }
 
-void keepPromises(Loc &L, int id) {
+// The write id on L, just placed, may keep open promises. Each one that it
+// fits is a choice.
+static void keepPromises(Loc &L, int id) {
   const WriteRec &w = W[id];
   int q = pos(L, id);
   // Used if w releases. acq: the readers of p that acquire it now, as (thread,
@@ -318,8 +331,7 @@ void keepPromises(Loc &L, int id) {
       Ops[r.op].rw = id;
       Kept.push_back({r.tid, r.ev, id});
       if (r.tid != w.tid) checkAnalysis(w.tid, w.ev, S->events[r.ev].src, "a promised read reads a later write of it");
-      scRecheck |= Ops[r.op].sc;
-      mcaRecheck = true;
+      ordersChanged(Ops[r.op].sc);
       L.reads.push_back({r.tid, r.clk, id});
     }
     Promise kept = std::move(p);
@@ -327,9 +339,40 @@ void keepPromises(Loc &L, int id) {
     orderKept(L, kept, id);
     i = 0; // promises tried before may now fit
     allKept = Promises.empty();
-    refold = true;
+    eventsChanged();
   }
   for (Promise &p : Promises) p.lowEq = p.highEq = false;
+}
+
+void promisesSeeWrite(Loc &L, int id, int order, int promise) {
+  madeEarly(L, id);
+  if (promise >= 0) Promises[promise].adj = true;
+  // A promise needs a writer that may depend on its read, and not a release (ownRelease).
+  if (self->lastInput >= 0 && !isRel(order)) noteValue(L, W[id].val, self->id);
+  markSpread();
+  if (promisesOpen()) keepPromises(L, id);
+}
+
+uint64_t promisesHash() {
+  uint64_t h = 0;
+  for (const Promise &p : Promises) {
+    uint64_t ph = mix(mix(eventId(p.rd[0].ev), p.val), mix(writeId(p.low) ^ p.rd.size() << 32 ^ (uint64_t)p.adj << 49, writeId(p.high)));
+    for (auto [b, strict] : p.before)
+      for (const Promise &q : Promises)
+        if (q.id == b) ph += mix(eventId(q.rd[0].ev), strict);
+    ph += mix(p.cannot, 11) + p.base;
+    for (const Promise::Need &n : p.needs) {
+      uint64_t nh = 0;
+      for (auto &set : n.sets) {
+        uint64_t sh = 0;
+        for (const EarlyStore &e : set) sh += mix(mix(e.addr, e.val), writeId(e.next));
+        nh += mix(sh);
+      }
+      ph += mix(nh, n.k);
+    }
+    h += mix(ph);
+  }
+  return h;
 }
 
 } // namespace adbg

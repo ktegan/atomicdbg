@@ -2,7 +2,7 @@
 #pragma once
 #include "shared.h"
 
-#include <vector>
+#include <cstddef>
 
 namespace adbg {
 
@@ -18,13 +18,18 @@ constexpr size_t kFound = 1 << 20;
 extern Found *found;       // shared with the explorer and the --jobs workers
 extern uint32_t searchGen; // current search
 
-extern std::vector<std::pair<int, uint32_t>> evId; // event -> (thread, index in thread)
-extern bool refold; // a kept promise changed events that may be folded already
-
 // Records the current state; true if it was explored before with at most as
 // many preemptions used.
 bool seenState();
 // Records the finished execution; true if the search found its graph before.
 bool foundBefore();
+
+// Names event ev in a hash by its thread and its index in it, so that the name
+// does not depend on the interleaving.
+uint64_t eventId(int ev);
+// The same for write w.
+uint64_t writeId(int w);
+// Kept promises changed events that may be in a thread's hash already.
+void eventsChanged();
 
 } // namespace adbg

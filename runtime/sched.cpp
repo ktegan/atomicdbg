@@ -1,185 +1,276 @@
-// Picks the thread that runs next. Blocking, waking, spinning and virtual time.
 #include "sched.h"
 
 #include "access.h"
 #include "certify.h"
+#include "choice.h"
 #include "execution.h"
-#include "futex.h"
 #include "graph.h"
 #include "interpose.h"
-#include "snapshot.h"
+#include "promise.h"
+#include "switch.h"
 #include "symbols.h"
+
+#include <cstring>
+#include <link.h>
 
 namespace adbg {
 
 Thread *T[kMaxThreads];
 int nthreads;
 constinit thread_local Thread *self;
-std::atomic<int> g_turn;
 int preemptions;
-int idleRounds;              // scheduling rounds in which every thread was spinning
+int idleRounds;
 
-static const char *waitDesc(Thread *t) {
-  static char buf[128];
-  switch (t->wait) {
-  case WJoin: snprintf(buf, sizeof buf, "joining T%d", t->waitTid); break;
-  case WAll: snprintf(buf, sizeof buf, "waiting for all threads to finish"); break;
-  case WMutex: snprintf(buf, sizeof buf, "waiting for mutex %s", symbolize((uintptr_t)t->waitObj).c_str()); break;
-  case WCond: snprintf(buf, sizeof buf, "waiting on condition variable %s", symbolize((uintptr_t)t->waitObj).c_str()); break;
-  case WFutex: snprintf(buf, sizeof buf, "waiting for a notify on %s", symbolize((uintptr_t)t->waitObj).c_str()); break;
-  case WParked: snprintf(buf, sizeof buf, "stopped at a failure"); break;
-  default: snprintf(buf, sizeof buf, "?");
+static std::string describe(const Wait &w) {
+  auto obj = [&] { return symbolize((uintptr_t)w.obj); };
+  switch (w.kind) {
+  case WNone: break;
+  case WJoin: return "joining T" + std::to_string(w.tid);
+  case WAll: return "waiting for all threads to finish";
+  case WLock: return "waiting for mutex " + obj();
+  case WCond: return "waiting on condition variable " + obj();
+  case WFutex: return "waiting for a notify on " + obj();
+  case WParked: return "stopped at a failure";
   }
-  return buf;
+  return "?";
 }
 
+// No thread can go on.
 [[noreturn]] static void stuck() {
-  if (!Promises.empty()) finish(StDiscarded, nullptr, "a promised value was never written");
+  if (promisesOpen()) discard("a promised value was never written");
   std::string m;
   bool spin = false;
   for (int i = 0; i < nthreads; ++i) {
-    Thread *t = T[i];
-    if (t->st == Finished) continue;
-    if (t->st == Runnable) { spin = true; m += "T" + std::to_string(i) + " spinning; "; }
-    else m += "T" + std::to_string(i) + " " + waitDesc(t) + "; ";
+    const Thread &t = *T[i];
+    if (t.st == Finished) continue;
+    spin |= t.st == Runnable;
+    m += "T" + std::to_string(i) + " " + (t.st == Runnable ? "spinning" : describe(t.wait)) + "; ";
   }
   if (spin)
-    finish(StLivelock, self->lastSrc, "no thread can make progress: %s(spinning threads keep reading values no other thread will change)", m.c_str());
-  finish(StDeadlock, self->lastSrc, "deadlock: %s", m.c_str());
+    fail(StLivelock, self->lastSrc, "no thread can make progress: %s(spinning threads keep reading values no other thread will change)", m.c_str());
+  fail(StDeadlock, self->lastSrc, "deadlock: %s", m.c_str());
 }
 
-int64_t vclock; // ns the test's clocks have advanced (see clockNow)
+static void timeOut(Thread &t);
 
-static void timeOut(Thread *t);
+// ---------------------------------------------------------------- picking a thread
+// A thread that may run next.
+struct Alt {
+  int tid;
+  enum { Ready, Spinner, Timeout } how;
+  bool preempts; // it counts for the preemption bound
+};
 
-// Picks the thread that performs the next operation and hands it the turn.
-// Called by the current thread before each visible operation.
-// commutes: the current thread's next step gives the same graph before or
-// after any step of the others, up to thread numbers. So it needs no choice.
-void pickNext(bool countSteps, bool commutes) {
-  Thread *t = self;
-  if (!Promises.empty()) checkKeepable();
-  if (countSteps && ++S->steps > O.maxSteps)
-    finish(StBound, nullptr, "execution exceeded %lu steps", (unsigned long)O.maxSteps);
-  // With a preemption bound it stays a choice: the order decides what the bound cuts off.
-  if (commutes && O.bound < 0 && t->st == Runnable && !t->spin.kind) return;
-  // The state is checked once per new event: without one it is the state
-  // already recorded at the previous scheduling point of this execution, or
-  // of the one whose choices it replays.
-  if (S->nevents != S->checkedAt) {
-    S->checkedAt = S->nevents;
-    if (!S->random && !S->certifying && S->nchoices >= S->prefixLen && S->nevents > S->checkedTo && seenState())
-      finish(StDiscarded, nullptr, "reached an already explored state");
-  }
-  // Spinning threads yield. A yield spinner may also continue, at the cost of
-  // a preemption; a pure spinner would only repeat itself.
-  // A blocked thread with a deadline may time out: for free when no other
-  // thread can run, otherwise at the cost of a preemption.
-  int alts[kMaxThreads], n = 0, spin[kMaxThreads], ns = 0, tmo[kMaxThreads], nt = 0;
-  auto may = [](int i) { return !soloMask || soloMask >> i & 1; };
-  bool cur = t->st == Runnable && !t->spin.kind && may(t->id);
-  if (cur) alts[n++] = t->id;
-  bool canPreempt = !cur || O.bound < 0 || preemptions < O.bound;
+// Lists the alternatives and returns how many there are. None: only spinning
+// threads can run, and each goes round again for free (idleRound).
+static int alternatives(Alt (&alts)[kMaxThreads]) {
+  const Thread &t = *self;
+  bool cur = t.st == Runnable && !t.spin.kind && mayRun(t.id);
+  int n = 0;
+  if (cur) alts[n++] = {t.id, Alt::Ready, false};
   for (int i = 0; i < nthreads; ++i) {
-    Thread &u = *T[i];
-    if (!may(i)) continue;
-    if (u.st == Blocked && u.timed) { tmo[nt++] = i; continue; }
-    if (u.st != Runnable) continue;
-    if (!u.spin.kind) {
-      if (i == t->id) continue;
-      if (canPreempt) alts[n++] = i;
-      else S->boundHit = true;
-    } else if (u.spin.kind == Spin::Yield) {
-      if (O.bound < 0 ? u.spin.continued < kSpinCap : preemptions < O.bound) spin[ns++] = i;
-      else if (O.bound < 0) S->capped |= CapSpin;
-      else S->boundHit = true;
-    }
-  }
-  bool freeTimeouts = n == 0 && ns == 0;
-  if (freeTimeouts)
-    for (int k = 0; k < nt; ++k) alts[n++] = tmo[k];
-  if (n == 0) {
-    // Only spinning threads remain. Let each go round again. It is a livelock
-    // once pure spinners have reread all their locations and nothing changed.
-    // With a thread parked at a failure, the others run only to keep the
-    // promises. Yield spinners then get kSpinCap rounds.
-    bool anySpin = false, pure = true, fresh = false;
-    for (int i = 0; i < nthreads; ++i)
-      if (Spin &sp = T[i]->spin; T[i]->st == Runnable && sp.kind && may(i)) {
-        anySpin = true;
-        pure &= sp.kind == Spin::Pure;
-        fresh |= sp.idleRound();
-      }
-    if (anySpin && !pure && parked && ++idleRounds > kSpinCap) {
-      S->capped |= CapSpin;
-      stuck();
-    }
-    if (!anySpin || (pure && !fresh && ++idleRounds > kSpinLimit)) stuck();
-    return pickNext(false);
-  }
-  for (int k = 0; k < ns; ++k) alts[n + k] = spin[k];
-  int nc = 0; // charged timeouts
-  for (int k = 0; k < nt && !freeTimeouts; ++k) {
-    if (O.bound < 0 ? T[tmo[k]]->timeouts < kSpinCap : preemptions < O.bound) alts[n + ns + nc++] = tmo[k];
-    else if (O.bound < 0) S->capped |= CapSpin;
+    if (i == t.id || !mayRun(i) || T[i]->st != Runnable || T[i]->spin.kind) continue;
+    if (!cur || S->bound < 0 || preemptions < S->bound) alts[n++] = {i, Alt::Ready, cur};
     else S->boundHit = true;
   }
-  int pick = choose(n + ns + nc, ChSched), next = alts[pick];
-  if (pick >= n + ns) ++preemptions;
-  else if (pick >= n) {
-    // Others stall while it runs: one preemption covers a run of spin reads.
-    ++preemptions;
-    T[next]->spin.resume();
-  } else if (cur && next != t->id) ++preemptions;
-  if (next != t->id) t->spin.freeReads = 0;
-  if (T[next]->st == Blocked) timeOut(T[next]);
-  if (next == t->id) return;
-  switchTo(T[next]);
+  bool ready = n;
+  // The next two cost a preemption. Without a bound each thread has its own
+  // limit: how often in a row it did the same.
+  auto affordable = [](int inARow) {
+    if (S->bound < 0 ? inARow < kSpinCap : preemptions < S->bound) return true;
+    if (S->bound < 0) S->capped |= CapSpin;
+    else S->boundHit = true;
+    return false;
+  };
+  // A spinning thread yields. One that changes something may also go on.
+  for (int i = 0; i < nthreads; ++i)
+    if (mayRun(i) && T[i]->st == Runnable && T[i]->spin.kind == Spin::Yield && affordable(T[i]->spin.continued)) alts[n++] = {i, Alt::Spinner, true};
+  if (!ready && n) return 0;
+  // A wait with a deadline may time out: for free if no thread can run.
+  bool free = !ready;
+  for (int i = 0; i < nthreads; ++i)
+    if (mayRun(i) && T[i]->st == Blocked && T[i]->wait.timed && (free || affordable(T[i]->timeouts))) alts[n++] = {i, Alt::Timeout, !free};
+  return n;
 }
 
-// A thread's start commutes, so its first operation needs no choice of its own.
-void schedulingPoint(bool drain, bool commutes) {
-  if (drain && self && !self->nt.empty()) ntDrain();
-  if (self && !Promises.empty() && !soloMask) recertify();
-  if (self && !self->started) self->started = commutes = true;
-  if (!self || self->id != futexTid) pickNext(true, commutes);
-  if (self && !self->str.empty()) strRepeat();
-  if (self) opStart();
+// Only spinning threads remain: lets each go round again. It is a livelock once
+// pure spinners have reread all their locations and nothing changed. With a
+// thread stopped at a failure, the others run only to keep the promises.
+// Spinners that change something then get kSpinCap rounds.
+static void idleRound() {
+  bool any = false, pure = true, fresh = false;
+  for (int i = 0; i < nthreads; ++i)
+    if (Spin &sp = T[i]->spin; T[i]->st == Runnable && sp.kind && mayRun(i)) {
+      any = true;
+      pure &= sp.kind == Spin::Pure;
+      fresh |= sp.idleRound();
+    }
+  if (any && !pure && threadStopped() && ++idleRounds > kSpinCap) {
+    S->capped |= CapSpin;
+    stuck();
+  }
+  if (!any || (pure && !fresh && ++idleRounds > kSpinLimit)) stuck();
 }
 
-// Records where the current thread's operation starts (see certified).
-void opStart() {
+// Discards the execution if its state was explored before. Looks once per new
+// event: without one it is the state recorded at the previous scheduling point
+// of this execution, or of the one whose choices it replays.
+static void checkState() {
+  if (S->nevents == S->checkedAt) return;
+  S->checkedAt = S->nevents;
+  if (S->mode == Mode::Search && S->nchoices >= S->prefixLen && S->nevents > S->checkedTo && seenState())
+    discard("reached an already explored state");
+}
+
+// Picks the thread that performs the next operation and hands it the turn.
+// Returns when the current thread has the turn again.
+// step: the current thread is at an operation, which counts for --max-steps.
+// commutes: see schedCommuting.
+static void pickNext(bool step, bool commutes) {
   Thread &t = *self;
-  t.opChoice = S->nchoices;
-  t.opNev = t.nev;
-  t.opHash = choiceHash;
-  const CertReq &q = S->certReq;
-  if (S->certifying && !soloMask && !(q.mask >> t.id & 1) && t.id == q.rtid && t.nev == q.nev) startSolo();
+  if (promisesOpen()) checkKeepable();
+  if (step && ++S->steps > O.maxSteps) cutOff("execution exceeded %lu steps", (unsigned long)O.maxSteps);
+  // With a preemption bound it stays a choice: the order decides what the bound cuts off.
+  if (commutes && S->bound < 0 && t.st == Runnable && !t.spin.kind) return;
+  checkState();
+  Alt alts[kMaxThreads];
+  int n;
+  while (!(n = alternatives(alts))) idleRound();
+  const Alt &a = alts[choose(n, ChSched)];
+  Thread &next = *T[a.tid];
+  preemptions += a.preempts;
+  // Others stall while a spinner goes on: one preemption covers a run of spin reads.
+  if (a.how == Alt::Spinner) next.spin.resume();
+  if (a.how == Alt::Timeout) timeOut(next);
+  if (&next == &t) return;
+  t.spin.freeReads = 0;
+  switchTo(&next);
 }
 
-void block(WaitKind k, const void *obj, int tid) {
+// ---------------------------------------------------------------- scheduling points
+static int noSwitch; // how many NoSwitch exist
+NoSwitch::NoSwitch() { ++noSwitch; }
+NoSwitch::~NoSwitch() { --noSwitch; }
+
+static void schedulingPoint(NtStores nt, bool commutes) {
+  if (nt == NtStores::Land) ntDrain();
+  certifyStep();
+  // A thread's start commutes, so its first operation needs no choice of its own.
+  if (!self->started) self->started = commutes = true;
+  if (!noSwitch) pickNext(true, commutes);
+  strRepeat();
+  operationStarts();
+}
+
+void sched(NtStores nt) { schedulingPoint(nt, false); }
+void schedCommuting() { schedulingPoint(NtStores::Land, true); }
+
+// ---------------------------------------------------------------- blocking
+void block(const Wait &w) {
   self->st = Blocked;
-  self->wait = k;
-  self->waitObj = obj;
-  self->waitTid = tid;
-  pickNext(false);
+  self->wait = w;
+  pickNext(false, false);
 }
 
 void wake(Thread *t) {
   t->st = Runnable;
-  t->wait = WNone;
-  t->waitObj = nullptr;
-  t->timed = t->timedOut = false;
+  t->wait = {};
+  t->timedOut = false;
   t->timeouts = 0;
 }
 
-// During a test, clocks show the time the run started plus vclock, the same in
-// every execution. Timeouts advance vclock to their deadline, and so does
-// reading a clock again with no event in between (by 1 ms), so that loops
-// polling a clock end.
+void park() {
+  self->st = Blocked;
+  self->wait = {.kind = WParked};
+  for (;;) pickNext(false, false);
+}
+
+void leaveToOthers() { pickNext(false, false); }
+
+bool blockUntil(Wait w, const timespec *abs) {
+  if (abs) w.timed = true, w.deadline = ns(*abs);
+  block(w);
+  // The thread can tell a timeout from a wakeup.
+  if (self->timedOut) self->timedOutAt = mix(self->timedOutAt, self->nev);
+  return self->timedOut;
+}
+
+std::vector<Thread *> waiters(WaitKind k, const void *obj) {
+  std::vector<Thread *> r;
+  for (int i = 0; i < nthreads; ++i)
+    if (T[i]->st == Blocked && T[i]->wait.kind == k && T[i]->wait.obj == obj) r.push_back(T[i]);
+  return r;
+}
+
+bool othersFinished() {
+  return std::all_of(T + 1, T + nthreads, [](const Thread *t) { return t->st == Finished; });
+}
+
+// ---------------------------------------------------------------- spinning
+// The program's thread_local variables: their offset from `self` and size.
+static const std::pair<ptrdiff_t, size_t> tls = [] {
+  std::pair<ptrdiff_t, size_t> r{};
+  dl_iterate_phdr([](dl_phdr_info *i, size_t, void *r) { // the program comes first
+    for (int k = 0; k < i->dlpi_phnum; ++k)
+      if (i->dlpi_phdr[k].p_type == PT_TLS)
+        *(std::pair<ptrdiff_t, size_t> *)r = {(char *)i->dlpi_tls_data - (char *)&self, i->dlpi_phdr[k].p_memsz};
+    return 1;
+  }, &r);
+  return r;
+}();
+
+// Its stack (its locals, at -O0) and its thread_local variables.
+void Thread::observe() {
+  uint64_t h = 0;
+  auto add = [&h](const char *p, const char *end) {
+    for (uint64_t v = 0; p < end; p += 8) memcpy(&v, p, std::min<size_t>(8, end - p)), h = mix(h, v);
+  };
+  if (frame) add(frame, stackTop);
+  add((char *)&self + tls.first, (char *)&self + tls.first + tls.second);
+  spin.now.locals = h;
+}
+
+bool spuriousWake(const void *obj) {
+  self->observe();
+  Spin &spin = self->spin;
+  auto &r = spin.spurious[obj];
+  bool spurious = r.n < O.spurious && choose(2, ChWake) == 1;
+  if (r.n >= O.spurious && r.at != spin.now) S->capped |= CapSpurious;
+  r.note(spurious, spin.now);
+  return spurious;
+}
+
+void retryMaySucceed() {
+  idleRounds = 0;
+  self->spin.idle.clear();
+}
+
+// If the change only restored the writer's earlier state, such as a guard
+// cleared after a poll, the writer keeps spinning. Such a change delays a
+// livelock report only if another thread can run, as that one may wait for the
+// value in between.
+void progress(const Thread *restorer, uintptr_t a) {
+  for (int i = 0; i < nthreads; ++i) {
+    Thread &x = *T[i];
+    if (&x == restorer) continue;
+    if (!restorer || x.st == Runnable) idleRounds = 0;
+    x.spin.changed(self->spin, a);
+  }
+}
+
+// ---------------------------------------------------------------- virtual time
+int64_t vclock;
 static int64_t clockBase[kClocks];
-int64_t ns(const timespec &ts) { return ts.tv_sec * 1000000000ll + ts.tv_nsec; }
+constexpr int64_t kSecond = 1000000000;
+int64_t ns(const timespec &ts) { return ts.tv_sec * kSecond + ts.tv_nsec; }
+timespec toTimespec(int64_t t) { return {t / kSecond, t % kSecond}; }
 int64_t clockNow(clockid_t c) { return (c >= 0 && c < kClocks ? clockBase[c] : 0) + vclock; }
+
+int64_t readClock(clockid_t c) {
+  if (self->clockEv == S->nevents) vclock += kSecond / 1000;
+  self->clockEv = S->nevents;
+  return clockNow(c);
+}
 
 void initClocks() {
   for (int c = 0; c < kClocks; ++c) {
@@ -188,51 +279,12 @@ void initClocks() {
   }
 }
 
-static void timeOut(Thread *t) {
-  int64_t now = clockNow(t->dlClock);
-  if (t->deadline > now) vclock += t->deadline - now;
-  int n = t->timeouts + 1;
-  wake(t);
-  t->timedOut = true;
-  t->timeouts = n;
-}
-
-// Blocks until woken or, if abs is set, until the deadline; true on timeout.
-bool blockUntil(WaitKind k, const void *obj, const timespec *abs, clockid_t clk) {
-  if (abs) {
-    self->timed = true;
-    self->dlClock = clk;
-    self->deadline = ns(*abs);
-  }
-  block(k, obj, -1);
-  if (self->timedOut) { // the thread can tell a timeout from a wakeup
-    self->timedOutAt = mix(self->timedOutAt, self->nev);
-  }
-  return self->timedOut;
-}
-
-// Whether the current wait on obj returns spuriously: up to --spurious times in a row.
-bool spuriousWake(const void *obj) {
-  auto &sp = self->spin.spurious[obj];
-  bool spurious = false;
-  if (sp.n < O.spurious) spurious = choose(2, ChWake) == 1;
-  else if (sp.at != self->spin.now) S->capped |= CapSpurious;
-  sp = {spurious ? sp.n + 1 : 0, self->spin.now};
-  return spurious;
-}
-
-// Something changed that spinning threads may be waiting for. If the change only
-// restored the writer's earlier state, such as a guard cleared after a poll,
-// pass the writer: it keeps spinning. Such a change delays a livelock report
-// only if another thread can run, as that one may wait for the value in between.
-// a: address of the atomic write that changed it, if any.
-void progress(const Thread *restorer, uintptr_t a) {
-  for (int i = 0; i < nthreads; ++i) {
-    Thread &x = *T[i];
-    if (&x == restorer) continue;
-    if (!restorer || x.st == Runnable) idleRounds = 0;
-    x.spin.changed(self->spin, a);
-  }
+static void timeOut(Thread &t) {
+  vclock += std::max<int64_t>(0, t.wait.deadline - clockNow(t.wait.clock));
+  int n = t.timeouts + 1;
+  wake(&t);
+  t.timedOut = true;
+  t.timeouts = n;
 }
 
 } // namespace adbg

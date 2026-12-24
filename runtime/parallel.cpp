@@ -17,7 +17,9 @@
 #include "graph.h"
 #include "offers.h"
 #include "snapshot.h"
+#include "tables.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -134,7 +136,7 @@ static void donate(uint32_t &floor) {
   memset(discarded, 0, sizeof discarded);
   uint32_t floor;
   while (takeItem(floor)) {
-    dropSnaps(0);
+    dropSnapshots(0);
     S->prefixLen = floor;
     for (;;) {
       for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= C->spawners[k].load(std::memory_order_relaxed);
@@ -198,44 +200,6 @@ done:
   _exit(0);
 }
 
-// Adds a worker's findings to S.
-static void mergeWorker(const Shared &w) {
-  S->boundHit |= w.boundHit;
-  S->capped |= w.capped;
-  S->nondeterministic |= w.nondeterministic;
-  S->hbChecks += w.hbChecks;
-  for (int k = 0; k < kMaxIgnore; ++k) S->ignored[k] += w.ignored[k];
-  for (const char *c : w.covered)
-    for (size_t h = (uintptr_t)c >> 3, n = 0; c && n < kMaxLocs; ++h, ++n) {
-      const char *&d = S->covered[h % kMaxLocs];
-      if (d == c) break;
-      if (!d) { d = c; break; }
-    }
-  for (const AnalysedRead &a : w.analysed)
-    if (a.src) noteRead(a.src, a.bits);
-  for (int i = 0; i < w.nreach; ++i) {
-    int k = 0;
-    while (k < S->nreach && S->reach[k].name != w.reach[i].name) ++k;
-    if (k < S->nreach) S->reach[k].hit |= w.reach[i].hit;
-    else if (S->nreach < kMaxReach) S->reach[S->nreach++] = w.reach[i];
-  }
-  for (uint32_t i = 0; i < w.noutcomes; ++i) addOutcome(w.outcomes[i]);
-  S->outcomesFull |= w.outcomesFull;
-  for (const WideVal &v : w.wide)
-    if (WideVal *d = v.key ? wideSlot(v.key) : nullptr; d && !d->key) *d = v;
-  for (const CertEntry &c : w.certs)
-    for (uint32_t i = c.key % kMaxCerts, n = 0; c.key && n < kMaxCerts; ++n, i = (i + 1) % kMaxCerts) {
-      if (S->certs[i].key == c.key) break;
-      if (!S->certs[i].key) { S->certs[i] = c; break; }
-    }
-  for (const OfferSet &f : w.newOffers)
-    for (uint32_t i = 0; f.addr && i < f.n; ++i) addValue(S->newOffers, f.addr, f.size, f.vals[i], f.tids[i]);
-  for (const Asked &x : w.asked)
-    if (x.addr) noteAsked(x.addr, x.size, x.tids);
-  S->askedFull |= w.askedFull;
-  for (int k = 0; k < kMaxThreads; ++k) S->spawners[k] |= w.spawners[k];
-}
-
 // The checkpoint: the search state between explore's bounds and rounds.
 struct Checkpoint {
   char magic[8];
@@ -250,7 +214,7 @@ struct Checkpoint {
   uint64_t certRuns, certifications;
   uint32_t nitems, poolUsed;
 };
-constexpr char kMagic[8] = "adbgck4";
+constexpr char kMagic[8] = "adbgck5";
 int ckDone = -2;
 bool ckHit = true;
 bool resuming;
@@ -365,10 +329,7 @@ void searchParallel(const Test &t, int outFd, Search &r, double deadline) {
     fflush(nullptr);
     pid_t pids[kMaxJobs], self = getpid();
     for (int j = 0; j < O.jobs; ++j) {
-      memcpy(Sw[j], S, sizeof(Shared));
-      Sw[j]->hbChecks = 0;
-      memset(Sw[j]->ignored, 0, sizeof Sw[j]->ignored);
-      memset(Sw[j]->newOffers, 0, sizeof Sw[j]->newOffers);
+      startWorkerCopy(*Sw[j]);
       if ((pids[j] = fork()) == 0) worker(t, j, deadline, self);
     }
     bool cut = false, lost = false;
