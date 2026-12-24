@@ -19,8 +19,9 @@ enum Cap : uint16_t {
   CapOffers = 8,       // values offered per location, or rounds of offers
   CapCert = 16,        // executions per certification
   CapPromise = 32,     // --promise-events
-  CapLateSync = 64,    // releases not promised, after a load that takes no promises
+  CapUnpromised = 64,  // values that an earlier read cannot be offered: see noteUnpromised
   CapUnconfirmed = 128, // crashed or timed out while a promise was open
+  CapMixed = 512,       // older values for loads that overlap atomics of other sizes
   CapUnseen = 256       // a call that the runtime does not see into: see TestOut::unseen
 };
 // How an execution ended. StAssert to StHang are failures of the test, which

@@ -1,9 +1,13 @@
 #include "access.h"
 
+#include "analysis.h"
+#include "atomics.h"
+
 #include "certify.h"
 #include "choice.h"
 #include "execution.h"
 #include "hb.h"
+#include "offers.h"
 #include "sched.h"
 #include "symbols.h"
 
@@ -159,11 +163,10 @@ void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
     sched(NtStores::Stay);
     Loc &L = racyUnit(b, src);
     access(b, std::min<uint64_t>(L.addr + L.size, a + n) - b, false, true, src);
-    auto c = candidates(L, {ReadUse::Load}, src);
-    int w = c[choose(c.size(), ChRead)];
-    uint64_t v = W[w].val;
-    applyRead(logAtomic(EvLoad, Relaxed, L, v, src), w);
-    opDone();
+    // The analysis has no verdict on plain reads. But after a read that it
+    // cleared, nothing that the thread does reaches another thread.
+    int verdict = self->clearedEv >= 0 ? NoPromises : 0;
+    uint64_t v = readLoc(L, Relaxed, {ReadUse::Load, mayTakePromise(verdict, src)}, src);
     for (; b < a + n && b < L.addr + L.size; ++b) out[b - a] = (uint8_t)(v >> (8 * (b - L.addr)));
   }
 }
@@ -174,7 +177,9 @@ static int racyStore(Loc &L, uintptr_t b, uintptr_t e, const uint8_t *in, const 
   access(b, e - b, true, true, src);
   // The other bytes of a partly written unit keep their newest values,
   // so the write goes last in modification order.
-  last |= b != L.addr || e != L.addr + L.size;
+  bool partial = b != L.addr || e != L.addr + L.size;
+  if (partial) noteUnpromised(L, true);
+  last |= partial;
   uint64_t v = W[L.mo.back()].val;
   for (uintptr_t x = b; x < e; ++x) {
     int sh = 8 * (x - L.addr);

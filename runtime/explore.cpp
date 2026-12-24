@@ -61,8 +61,9 @@ static std::vector<Limit> limitsHit(const Search &s) {
   add(S->capped & CapOffers, "offers", n(kMaxOfferVals) + " values per location and " + n(kMaxRounds) + " rounds for later writes (--model " + O.model + ")");
   add(S->capped & CapPromise, "promise-events", n(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
   add(S->capped & CapCert, "certification", n(kCertRuns) + " executions per certification (--model " + O.model + ")");
-  add(S->capped & CapLateSync, "late-sync", "releases not promised (racy loads and loads over 16 bytes take no promises)");
+  add(S->capped & CapUnpromised, "unpromised", "some loads that never read later writes (of atomics over 16 bytes, of mixed sizes, or of parts of a --granule unit)");
   add(S->capped & CapUnconfirmed, "unconfirmed", "executions that crashed or timed out before a later write's value was written");
+  add(S->capped & CapMixed, "mixed-size", "loads of mixed sizes that read only the newest value");
   add(S->capped & CapUnseen, "unseen-call", "what the " + std::string(S->unseen) + " does to shared memory (not modelled)");
   return l;
 }

@@ -144,7 +144,10 @@ static Loc &newLoc(uintptr_t a, int n, bool racy) {
 // Drops overlapping atomic locations that still hold only their initial
 // value: nothing has synchronized through them.
 static void dropUnwritten(uintptr_t a, uint64_t n) {
-  for (Loc *o; (o = findOverlap(a, n)) && !o->racy && o->mo.size() == 1;) eraseLocs(o->addr, o->size);
+  for (Loc *o; (o = findOverlap(a, n)) && !o->racy && o->mo.size() == 1;) {
+    noteUnpromised(*o, true);
+    eraseLocs(o->addr, o->size);
+  }
 }
 
 Loc &atomicLoc(uintptr_t a, uint64_t n, const char *src) {
@@ -342,7 +345,9 @@ bool mixedLoad(uintptr_t a, uint64_t n, int order, void *out, const char *src) {
     Loc &L = *it->second;
     if (L.addr + L.size <= a || L.racy) continue;
     int w = L.mo.back();
+    if (lowBound(L, *self) < (int)L.mo.size() - 1) S->capped |= CapMixed;
     applyRead(logAtomic(EvLoad, order, L, W[w].val, src), w);
+    L.reads.back().mixed = true;
     opDone();
   }
   memcpy(out, (void *)a, n); // memory holds the newest values

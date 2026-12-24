@@ -1,7 +1,7 @@
 // The atomic operations: for the entry points, and for what the runtime does
 // in place of the kernel or the C library. Each is a scheduling point.
 #pragma once
-#include <cstdint>
+#include "memory.h"
 
 namespace adbg {
 
@@ -12,5 +12,8 @@ void atomicStore(void *p, uint64_t n, int order, const void *in, const char *src
 // op: an RmwOp.
 void atomicRmw(void *p, uint64_t n, int op, int order, int verdict, const void *in, void *out, const char *src);
 void atomicFence(int order, const char *src);
+
+// A load of all of L: chooses the write or promise it reads, and returns the value.
+uint64_t readLoc(Loc &L, int order, const ReadUse &use, const char *src);
 
 } // namespace adbg

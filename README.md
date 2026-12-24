@@ -297,8 +297,10 @@ details: the models, load buffering, spinning, and what the search skips.
   writes that have already executed. The load-buffering outcome (`r1 = r2 = 1`
   in LB) then never appears, although the C++ standard allows it. With
   `--model c++`:
-  - Loads of racy scopes, and of atomics over 16 bytes, never read later
-    writes. If a search may have needed that, it says it is not complete.
+  - Some loads never read later writes: those of atomics over 16 bytes, those
+    that overlap atomics of other sizes, and racy ones if the write covers only
+    part of a `--granule` unit. If a search may have needed that, the PASS line
+    says so.
   - It follows the promising semantics, with the differences listed in
     `validate/cat/CHANGES.md`.
   - The C++ axioms allow more, because the standard only recommends against
@@ -378,6 +380,9 @@ details: the models, load buffering, spinning, and what the search skips.
   time. Rattle's x86 model makes the same assumption as atomicdbg.
 - **Large atomics:** atomics of more than 8 bytes support load, store,
   exchange and compare-exchange, as libatomic does; up to 256 bytes.
+- **Mixed sizes:** a load that overlaps atomics of other sizes, as in
+  `std::shared_ptr`, reads the newest value of each. The PASS line says so if
+  it could have read an older one. Other accesses of mixed sizes are errors.
 - **Uninstrumented code:** object files and libraries linked into a test are
   invisible to the checker, as are atomics in system libraries other than
   the ones [modelled](docs/how-it-works.md). The same holds for inline assembly

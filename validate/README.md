@@ -66,6 +66,9 @@ GenMC (optional, for `genmc_diff.py` and `bounds.py`): built from source into
 that reads a report refuses one about another model. It prints a note if the
 report was made at another commit.
 
+`herd_diff.py --racy` checks racy scopes in the same way. Each location with
+only relaxed loads and stores becomes a plain variable accessed in racy scopes.
+
 RMWs placed before other accesses (as in a seqlock writer), which diy7 does
 not generate:
 

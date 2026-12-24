@@ -209,9 +209,7 @@ static void orderKept(Loc &L, const Promise &p, int id) {
 // release, or follows a release fence). As in the promising semantics, such
 // a write is never promised: hardware orders the thread's reads before it.
 static bool ownRelease(const WriteRec &w, const Promise &p) {
-  if (w.relEv <= p.rd[0].ev || S->events[w.relEv].tid != w.tid) return false;
-  if (loadedUnpromised()) S->capped |= CapLateSync;
-  return true;
+  return w.relEv > p.rd[0].ev && S->events[w.relEv].tid == w.tid;
 }
 
 // A write executed only now releases msg (from event relEv). Thread tid
@@ -223,14 +221,10 @@ static bool ownRelease(const WriteRec &w, const Promise &p) {
 static bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
   // A release after `at` would happen before what the thread ran since. The
   // runtime does not see all of that, for example the end of a stack frame.
-  // The search reaches the execution by running the release first instead. A release is never
-  // promised, as in the promising semantics, so the cycle then needs a promise
-  // at another read. Loads of racy locations, or of atomics over 16 bytes,
-  // take no promises. With such loads the search is not complete.
-  if (relEv > at) {
-    if (loadedUnpromised()) S->capped |= CapLateSync;
-    return false;
-  }
+  // The search reaches the execution by running the release first instead. A
+  // release is never promised, as in the promising semantics, so the cycle
+  // then needs a promise at another read.
+  if (relEv > at) return false;
   Thread &t = *T[tid];
   for (uint32_t e = at + 1; e < S->nevents; ++e) {
     const Event &E = S->events[e];
@@ -348,7 +342,10 @@ void promisesSeeWrite(Loc &L, int id, int order, int promise) {
   madeEarly(L, id);
   if (promise >= 0) Promises[promise].adj = true;
   // A promise needs a writer that may depend on its read, and not a release (ownRelease).
-  if (self->lastInput >= 0 && !isRel(order)) noteValue(L, W[id].val, self->id);
+  if (self->lastInput >= 0 && !isRel(order)) {
+    noteValue(L, W[id].val, self->id);
+    noteUnpromised(L, false);
+  }
   markSpread();
   if (promisesOpen()) keepPromises(L, id);
 }

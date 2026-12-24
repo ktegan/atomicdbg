@@ -5,6 +5,9 @@ Each case returns (ok, detail). Run through tests/run.py.
 import contextlib, json, os, pathlib, platform, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "validate"))
+import adbg_run, litmus
+
 ADBG = ROOT / "adbg"
 FIX = ROOT / "tests" / "tools"
 
@@ -324,6 +327,20 @@ def json_output():
         ok = (counted and "poll" in kinds and "?" not in kinds and {'a "b"': 0} in rs["quoted"]["outcomes"] and rs["quoted"]["message"] == ""
               and rs["steps"]["result"] == "incomplete" and "20 steps" in rs["steps"]["message"] and all(g["base_model"] == "rc11" for g in gs))
         return ok, out
+
+
+def racy_scopes_as_atomics():
+    # plain variables in racy scopes in place of relaxed atomics change nothing
+    models = [ROOT / "validate" / "models"]
+    plain, racy = ({t.name: (tag, t.source) for tag, t in litmus.load(models, *f)[0].items()} for f in ((), (litmus.racy,)))
+    diffs = []
+    with tempfile.TemporaryDirectory() as d:
+        for model in "c++", "aarch64":
+            a, b = (adbg_run.run_tests(dict(tests[n] for n in racy), model, pathlib.Path(d)) for tests in (plain, racy))
+            for n in racy:
+                x, y = ((r.status, r.states, r.executions, r.exhaustive) for r in (a[plain[n][0]], b[racy[n][0]]))
+                if x != y: diffs.append(f"{model} {n}: {x} with atomics, {y} in racy scopes")
+    return len(racy) > 40 and not diffs, "\n".join(diffs)
 
 
 def explain_data_race():
@@ -686,7 +703,7 @@ def nothing_left_running():
     return not left, "\n".join(left)
 
 CASES = [analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
-         weaken_cost, weaken_crlf_utf8, weaken_leaves_only_sources, uninstrumented_warning, opt_flag, axioms_selftest, checks_selftest, json_output, explain_data_race, seqlock_cases,
+         weaken_cost, weaken_crlf_utf8, weaken_leaves_only_sources, uninstrumented_warning, opt_flag, axioms_selftest, checks_selftest, json_output, racy_scopes_as_atomics, explain_data_race, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, graphs_consistent_locks, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,

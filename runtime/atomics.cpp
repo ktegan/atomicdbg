@@ -58,6 +58,14 @@ static Place performRead(const EarlierPromises &earlier, const ReadChoice &c, in
   return {Place::AfterWrite, c.w};
 }
 
+uint64_t readLoc(Loc &L, int order, const ReadUse &use, const char *src) {
+  EarlierPromises earlier(L);
+  auto c = chooseRead(L, earlier, use, src);
+  performRead(earlier, c, logAtomic(EvLoad, order, L, c.val(), src));
+  opDone();
+  return c.val();
+}
+
 void atomicLoad(void *p, uint64_t n, int order, int verdict, void *out, const char *src, int atLeast) {
   uintptr_t a = (uintptr_t)p;
   ntBefore(a, n);
@@ -68,11 +76,7 @@ void atomicLoad(void *p, uint64_t n, int order, int verdict, void *out, const ch
   if (!mixedLoad(a, n, order, out, src)) {
     Loc &L = atomicLoc(a, n, src);
     access(a, n, false, true, src);
-    EarlierPromises earlier(L);
-    auto c = chooseRead(L, earlier, use, src);
-    performRead(earlier, c, logAtomic(EvLoad, order, L, c.val(), src));
-    opDone();
-    fromVal(out, c.val(), n);
+    fromVal(out, readLoc(L, order, use, src), n);
   }
   hbPost(src);
 }

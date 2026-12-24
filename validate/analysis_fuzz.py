@@ -53,6 +53,7 @@ class Gen:
         self.nloc = rng.choice([2, 2, 3, 3, 4])
         self.storage = rng.choice(["global", "local", "struct", "heap"])
         self.features.add("storage_" + self.storage)
+        self.racy = rng.random() < 0.3  # whether some accesses are to a plain variable in racy scopes
         self.nthreads = rng.choice([2, 2, 3, 3, 3])  # including main
         self.helpers = []   # helper function definitions
         self.nhelper = 0
@@ -87,6 +88,12 @@ class Gen:
                       [5, 4, 2, 1, 1, 2 if depth < 2 else 0, 0 if ctx.get("inloop") else 2,
                        2 if depth < 2 else 0, 1])[0]
         if k in ("load", "store", "rmw", "cas"): self.budget -= 1
+        if k in ("load", "store") and self.racy and r.random() < 0.4:
+            self.features.add("racy_" + k)
+            if k == "store": return [f"{{ long v = {self.value(ctx)}; ADBG_RACY_SCOPE(); racy = v; }}"]
+            ctx["regs"].append(reg := f"r{ctx['nreg'][0]}")
+            ctx["nreg"][0] += 1
+            return [f"{{ long v; {{ ADBG_RACY_SCOPE(); v = racy; }} {reg} = v; }}"]
         i = r.randrange(self.nloc)
         if k == "load":
             reg = f"r{ctx['nreg'][0]}"
@@ -196,6 +203,7 @@ class Gen:
         chain = r.random() < 0.15
         out = ["#include <atomicdbg.h>", "#include <atomic>", "#include <thread>", "#include <pthread.h>",
                "#include <cstring>", "using namespace std;"]
+        if self.racy: out.append("static long racy;")
         out += ["static auto *volatile p_create = pthread_create;", "static auto *volatile p_join = pthread_join;"]
         fields = " ".join(f"atomic<int> a{i}{{0}};" for i in range(n))
         out.append(f"struct Shared {{ {fields} }};")

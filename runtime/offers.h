@@ -17,8 +17,10 @@ void noteValue(Loc &L, uint64_t v, int tid);
 void releaseHeldValues();
 void dropHeldValues(); // for a certification
 
-// Whether this execution loaded a location that takes no promises: racy ones,
-// and atomics over kMaxPromised bytes.
-bool loadedUnpromised();
+// The current thread is about to write L. If an earlier read by another thread
+// might read this write, but cannot be offered its value, notes that as a limit
+// of the search. partial: a racy write to part of L. Its value has bytes that
+// other writes may change before the write executes, so an offer may not match.
+void noteUnpromised(const Loc &L, bool partial);
 
 } // namespace adbg

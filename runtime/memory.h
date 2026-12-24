@@ -32,6 +32,7 @@ struct ReadRec {
   int tid;
   uint32_t clk;
   int w;
+  bool mixed = false; // part of a mixedLoad
 };
 
 struct Loc {

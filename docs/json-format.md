@@ -23,7 +23,7 @@ same fields except `locations`, `events`, `edges` and `output`.
 | `complete` | true when the search finished |
 | `exhaustive` | true when the search finished and no limit cut off an execution. The limits are the preemption bound, `--max-steps`, `--promise-events`, and the caps on stale reads, spurious failures, spinning and later-write values |
 | `limits[]` | for a passing test: the caps the search ran into, with the text of the PASS line, e.g. `2 stale reads in a row (--stale-repeat)` |
-| `limit_kinds[]` | for a passing test: a fixed name for each entry of `limits`: `bound max-steps stale-repeat spurious spin offers promise-events certification late-sync unconfirmed unseen-call` |
+| `limit_kinds[]` | for a passing test: a fixed name for each entry of `limits`: `bound max-steps stale-repeat spurious spin offers promise-events certification unpromised unconfirmed mixed-size unseen-call` |
 | `promise_analysis` | with `--model c++`, `mca` or a hardware name: `{cleared, may, uncovered}`, how many reads need no later writes' values, may need them, and are not covered by the analysis |
 | `how` | for a passing test: how far the search went (`exhaustive`, `exhaustive up to ...`, `stopped at --max-execs, ...`) |
 | `hb_query` | `{a, b, checks}` when `--hb` was given |

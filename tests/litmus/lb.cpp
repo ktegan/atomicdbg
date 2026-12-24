@@ -572,3 +572,50 @@ ADBG_TEST(lb_equal_stores_cxx) {
   t1.join(), t2.join();
   ADBG_ASSERT(!(r1 == 1 && a == 1 && b == 0), "the second store keeps the promise");
 }
+
+// Racy loads read later writes too.
+// args lb_racy_cxx: --model c++ --bound -1
+// expect lb_racy_cxx: exhaustive
+ADBG_TEST(lb_racy_cxx) {
+  long x = 0, y = 0, a = 0, b = 0;
+  thread t([&] { long v; { ADBG_RACY_SCOPE(); v = x; } b = v; { ADBG_RACY_SCOPE(); y = 1; } });
+  { ADBG_RACY_SCOPE(); a = y; }
+  { ADBG_RACY_SCOPE(); x = 1; }
+  t.join();
+  ADBG_REACHABLE(a == 1 && b == 1, "(1,1)");
+}
+
+// Reads that cannot take a later write's value, which is a limit of the
+// search: of atomics over 16 bytes, of part of a racy unit, and of another
+// size than the write.
+// args lb_wide_cxx: --model c++ --bound -1
+// expect lb_wide_cxx: bounded
+ADBG_TEST(lb_wide_cxx) {
+  atomic<P32> x{P32{0, 0}}, y{P32{0, 0}};
+  thread t([&] { x.load(RLX); y.store(P32{1, 1}, RLX); });
+  y.load(RLX);
+  x.store(P32{1, 1}, RLX);
+  t.join();
+}
+
+// args lb_part_of_unit_cxx: --model c++ --bound -1
+// expect lb_part_of_unit_cxx: bounded
+ADBG_TEST(lb_part_of_unit_cxx) {
+  alignas(8) int x[2] = {0, 0};
+  alignas(8) atomic<int> y{0};
+  thread t([&] { { ADBG_RACY_SCOPE(); (void)*(volatile int *)x; } y.store(1, memory_order_release); });
+  x[1] = y.load(RLX);
+  { ADBG_RACY_SCOPE(); x[0] = 1; }
+  t.join();
+}
+
+// args lb_mixed_sizes_cxx: --model c++ --bound -1
+// expect lb_mixed_sizes_cxx: bounded
+ADBG_TEST(lb_mixed_sizes_cxx) {
+  union alignas(8) U { atomic<int> half[2]; atomic<long> all; U() : all(0) {} } x;
+  atomic<int> y{0};
+  thread t([&] { y.load(RLX); x.half[0].store(1, RLX); });
+  x.all.load(RLX);
+  y.store(1, memory_order_release);
+  t.join();
+}

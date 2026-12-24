@@ -161,6 +161,9 @@ def main():
     ap.add_argument("--cache", metavar="FILE",
                     help="JSON lines of finished results, appended as they finish and reused by a rerun "
                          "(atomicdbg's only at the same git revision with a clean tree)")
+    ap.add_argument("--racy", action="store_true",
+                    help="check racy scopes: atomicdbg gets plain variables in racy scopes for the locations with only relaxed "
+                         "loads and stores. Tests without any are left out")
     ap.add_argument("--adbg-from", metavar="REPORT",
                     help="take atomicdbg's results for tests without RMWs from an earlier --report of another "
                          "hardware model instead of running them (they differ only in RMWs)")
@@ -169,9 +172,9 @@ def main():
     model = a.arch or a.model
     cat = a.cat or (None if a.arch else CATS[model])
     expected = verdict.expected(pathlib.Path(a.expected or ROOT / f"validate/expected-{model}.txt"))
-    tests, unsupported = litmus.load(a.paths)
+    tests, unsupported = litmus.load(a.paths, litmus.racy) if a.racy else litmus.load(a.paths)
     known = without_rmws(a.adbg_from, tests) if a.adbg_from else {}
-    herd, ours = run_all(tests, model, cat, a.arch, a.jobs, Cache(a.cache, model, cat, not a.no_check), known, not a.no_check)
+    herd, ours = run_all(tests, model, cat, a.arch, a.jobs, Cache(a.cache, model, cat, (not a.no_check, a.racy)), known, not a.no_check)
 
     diffs, results, counts = [], {}, collections.Counter()
     for tag, t in tests.items():

@@ -234,7 +234,7 @@ The README has the commands and the limitations.
       that moment. With it off, a run gives the same result each time.
   - **Mixed sizes:** a load that overlaps atomic locations of other sizes
     (as `std::shared_ptr` reads both counts at once) reads the newest value
-    of each. Atomic locations never written are dropped when a differently
+    of each. If it could have read an older one, that is a limit of the search. Atomic locations never written are dropped when a differently
     sized access covers them.
   - **Race detection:** plain accesses go through FastTrack-style race
     detection.

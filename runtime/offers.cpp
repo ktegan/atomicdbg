@@ -11,7 +11,7 @@ namespace adbg {
 struct Held { Loc *L; uint64_t v; int tid; };
 static std::vector<Held> heldVals;
 
-static bool takesPromises(const Loc &L) { return !L.racy && L.size <= (int)kMaxPromised; }
+static bool takesPromises(const Loc &L) { return L.size <= (int)kMaxPromised; }
 
 void noteValue(Loc &L, uint64_t v, int tid) {
   if (!O.cxx || runningAlone() || !takesPromises(L)) return;
@@ -25,12 +25,16 @@ void releaseHeldValues() {
 }
 void dropHeldValues() { heldVals.clear(); }
 
-static bool unpromised;
-bool loadedUnpromised() { return unpromised; }
+void noteUnpromised(const Loc &L, bool partial) {
+  // A thread that has read nothing can write before the read instead.
+  if (!O.cxx || runningAlone() || self->lastInput < 0) return;
+  partial |= !takesPromises(L);
+  for (const ReadRec &r : L.reads)
+    if ((partial || r.mixed) && self->vc.c[r.tid] < r.clk) S->capped |= CapUnpromised;
+}
 
 std::vector<uint64_t> offeredVals(const Loc &L, bool mayTake, const std::vector<uint64_t> &known) {
   std::vector<uint64_t> r;
-  if (O.cxx && !takesPromises(L)) unpromised = true;
   if (!O.cxx || runningAlone() || !takesPromises(L)) return r;
   uint32_t started = 0, later = 0; // threads that may still write, by whether they exist
   for (int u = 0; u < kMaxThreads; ++u)

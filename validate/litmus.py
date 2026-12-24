@@ -174,15 +174,32 @@ def translate(t, tag):
     return "\n".join(out)
 
 
+def racy(t):
+    """Test t with plain variables, accessed in racy scopes, for the atomic
+    locations that it only loads and stores with relaxed order. None if it has
+    no such location. The outcomes should be the same."""
+    relaxed = r"\batomic_(load|store)_explicit\(\s*{}\s*((?:,[^,()]*)?),\s*memory_order_relaxed\s*\)"
+    names = {var: ty for _, params, _ in t.threads for ty, var in params}
+    names = [v for v, ty in names.items() if ty == "atomic_int" and not (v in t.init and t.init[v][0])
+             and all(len(re.findall(rf"\b{v}\b", b)) == len(re.findall(relaxed.format(v), b)) for _, _, b in t.threads)]
+    if not names: return None
+    threads = []
+    for n, params, body in t.threads:
+        for v in names: body = re.sub(relaxed.format(v), rf"racy_\1({v}\2)", body)
+        threads.append(Thread(n, [("long" if v in names else ty, v) for ty, v in params], body))
+    return dataclasses.replace(t, threads=threads)
+
+
 def find(paths):
     """The .litmus files among paths and below the directories among them."""
     return sorted(p for x in map(pathlib.Path, paths) for p in ([x] if x.suffix == ".litmus" else x.rglob("*.litmus")))
 
 
-def load(paths):
+def load(paths, change=lambda t: t):
     """The tests among paths, as {tag: Test}, and {name: why} for those that
     cannot be translated. A tag is unique and an identifier; it names the
-    test's ADBG_TEST."""
+    test's ADBG_TEST. change may alter a test before its translation, or give
+    None to leave it out."""
     tests, unsupported = {}, {}
     for f in find(paths):
         name = f.stem
@@ -190,6 +207,7 @@ def load(paths):
             t = parse(f.read_text())
             name = t.name
             tag = f"t{len(tests)}_{ident(name)[:60]}"
+            if not (t := change(t)): continue
             t.file, t.source = f, translate(t, tag)
             tests[tag] = t
         except Unsupported as e:
@@ -226,4 +244,9 @@ def holds(cond, states):
     return any(eval(e, {"__builtins__": {}}, {"s": dict(s)}) for s in states)
 
 
-PRELUDE = "#include <stdatomic.h>\n#include <atomicdbg.h>\n#include <thread>\n"
+PRELUDE = """#include <stdatomic.h>
+#include <atomicdbg.h>
+#include <thread>
+static inline long racy_load(long *p) { ADBG_RACY_SCOPE(); return *p; }
+static inline void racy_store(long *p, long v) { ADBG_RACY_SCOPE(); *p = v; }
+"""
