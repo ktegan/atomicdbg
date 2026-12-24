@@ -50,7 +50,7 @@ The README has the commands and the limitations.
     - With a preemption bound, the analysis can change which executions are
       found: reading a later write's value can save a preemption. Without a
       bound, the executions found are the same.
-    - `validate/fuzz.py` compares results with and without it, on generated
+    - `validate/analysis_fuzz.py` compares results with and without it, on generated
       programs and the litmus corpus. It also checks that planted bugs in the
       analysis are caught.
 

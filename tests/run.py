@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs tests/litmus/*.cpp and examples/*_test.cpp and checks each test's result,
 then the `// reorder` expectations in tests/reorder/*.cpp and the tool checks in
-tests/tools.py. Arguments filter by file or case name.
+tests/tools.py. Arguments filter by a part of a case's name as printed, such
+as mp.cpp, mp.cpp::mp_release or tools.py::weaken.
 
 Each test is expected to pass unless the file has a line
     // expect <test_name>: <status>
@@ -18,17 +19,17 @@ import json, os, pathlib, re, shlex, subprocess, sys, threading, time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADBG = ROOT / "adbg"
 sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "validate")]
-import checker, tools
+import adbg_run, tools
 
 
 def check(f, extra=()):
     """Runs `adbg check`; returns ({test: status}, end of the output)."""
     try:
-        res, out, err = checker.check(f, "--quiet", *extra)
+        results, output = adbg_run.check(f, "--quiet", *extra)
     except subprocess.TimeoutExpired:
         return {}, "timed out after 600 s"
-    ok = lambda how: "exhaustive" if how == "exhaustive" else "cut_off" if "not exhaustive" in how else "bounded"
-    return {t: ok(r["how"]) if r["status"] == "ok" else r["status"] for t, r in res.items()}, (err or out).strip()[-300:]
+    extent = lambda r: "exhaustive" if r.exhaustive else "bounded" if r.complete else "cut_off"
+    return {t: extent(r) if r.status == "ok" else r.status for t, r in results.items()}, output.strip()[-300:]
 
 
 def matches(status, want):
@@ -42,13 +43,15 @@ def main():
     subprocess.run([sys.executable, str(ADBG), "build"], check=True)
     times = load_times()
     cases, jobs, follow = [], {}, {}
-    for f in filter(lambda f: wanted(str(f)), files):
+    for f in files:
         src = f.read_text()
         expect = dict(re.findall(r"//\s*expect\s+(\w+):\s*(\w+)", src))
         args = dict(re.findall(r"//\s*args\s+(\w+):\s*(.*)", src))
-        keys = []
-        for name in re.findall(r"ADBG_TEST\((\w+)\)", src):
+        keys, names = [], re.findall(r"ADBG_TEST\((\w+)\)", src)
+        if stray := {*expect, *args} - set(names): sys.exit(f"{f}: expect or args for {', '.join(stray)}, which is no test")
+        for name in names:
             key = f"{f.relative_to(ROOT)}::{name}"
+            if not wanted(key): continue
             cases.append((key, name, expect.get(name, "ok")))
             jobs[key] = lambda f=f, a=["--test", name, *shlex.split(args.get(name, ""))]: check(f, a)
             keys.append(key)
@@ -81,6 +84,7 @@ def main():
         bad += not ok
         print(f"{'ok  ' if ok else 'BAD '} tests/tools.py::{c.__name__}")
         if not ok: print("     " + detail.strip()[-600:].replace("\n", "\n     "))
+        else: print("".join(f"     {l.strip()}\n" for l in detail.splitlines() if l.startswith("  not checked:")), end="")
     print(f"\n{total - bad}/{total} as expected")
     return 1 if bad or not total else 0
 
@@ -98,7 +102,8 @@ def load_times():
 def run_jobs(jobs, follow, times):
     """Runs jobs ({key: fn}) on all cores, longest first by the last run's times
     (new jobs first of all). The jobs in follow[key] wait for job key.
-    Returns {key: result} and records the times."""
+    Returns {key: result}, with the exception as the result of a job that
+    raised one, and records the times."""
     waiting = {k for v in follow.values() for k in v}
     ready = [k for k in jobs if k not in waiting]
     results, left, cv = {}, len(jobs), threading.Condition()

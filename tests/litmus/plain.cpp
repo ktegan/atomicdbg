@@ -76,7 +76,7 @@ ADBG_TEST(reused_stack) {
 // libstdc++ frees exception objects without instrumentation. glibc may give
 // that memory to another thread's allocation (std::thread's state), although
 // the free does not happen before it. It is new memory all the same. (From
-// validate/hard.py; the heap and thread_local use set glibc's arenas up.)
+// validate/analysis_probes.py; the heap and thread_local use set glibc's arenas up.)
 namespace reuse {
 static atomic<int> X, *gp;
 struct Holder {

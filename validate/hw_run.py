@@ -2,23 +2,26 @@
 """Runs C11 litmus tests on this machine with litmus7, compiled by gcc -O2.
 atomicdbg must allow every final state observed.
 
-  validate/hw_run.py --report REPORT.json [--runs N] [--size N] [TEST.litmus | DIR]...
+  validate/hw_run.py --adbg-from REPORT.json [--runs N] [--size N] [TEST.litmus | DIR]...
 
 REPORT.json comes from `validate/herd_diff.py --arch x86 --report ...`, or
-aarch64 or riscv on such a machine. Its `results[test].adbg` are the states
-atomicdbg allows under --model x86. If the hardware shows a state that
+aarch64 or riscv on such a machine. It has the states atomicdbg allows. If the
+hardware shows a state that
 atomicdbg forbids, the model has a bug. States that atomicdbg allows and the
 hardware never showed are listed as "allowed, not seen".
+
+validate/expected-hw.txt lists the tests that litmus7 cannot run.
 """
 import argparse, json, os, pathlib, platform, re, subprocess, sys, tempfile
 
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
-import litmus
+import litmus, report, verdict
 
-MACH = {"x86_64": "x86_64", "aarch64": "aarch64", "riscv64": "riscv"}
+MACH = {"x86_64": "x86_64", "aarch64": "aarch64", "riscv64": "riscv"}  # litmus7's names
+MODEL = {"x86_64": "x86", "aarch64": "aarch64", "riscv64": "riscv"}
 
 
 def run_litmus7(files, work, runs, size, jobs):
+    """({test: {state: times seen}}, {test: how often its condition held})"""
     gen = subprocess.run(["litmus7", "-mach", MACH[platform.machine()], "-c11", "true", "-a", str(jobs),
                           "-r", str(runs), "-s", str(size), "-o", str(work)] + [str(f) for f in files],
                          check=True, capture_output=True, text=True)
@@ -35,54 +38,49 @@ def run_litmus7(files, work, runs, size, jobs):
         elif l.startswith("Histogram"):
             hist = True
         elif hist and (m := re.match(r"(\d+)\s*[*:]>(.*)", l)):
-            cur[litmus.fmt(litmus.state(m[2]))] = int(m[1])
+            cur[litmus.state(m[2])] = int(m[1])
         else:
             hist = False
     return res, obs
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("paths", nargs="*")
-    ap.add_argument("--report", required=True)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("paths", nargs="*", help="run only these of the report's tests")
+    ap.add_argument("--adbg-from", metavar="REPORT", required=True, help="atomicdbg's outcomes: a --report of herd_diff.py")
     ap.add_argument("--runs", type=int, default=10)
     ap.add_argument("--size", type=int, default=100000)
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--batch", type=int, default=200)
-    ap.add_argument("--out", help="write the comparison as JSON")
+    ap.add_argument("--report", metavar="FILE", help="write the comparison as JSON")
     ap.add_argument("--conditions", action="store_true", help="print how often each test's condition held")
     a = ap.parse_args()
-    rep = json.loads(pathlib.Path(a.report).read_text())
-    results = {k: v for k, v in rep["results"].items() if v["adbg_status"] == "ok"}
-    if a.paths:
-        want = {p.stem for p in litmus.find(a.paths)}
-        results = {k: v for k, v in results.items() if pathlib.Path(v["file"]).stem in want}
-    names = sorted(results)
-    seen, obs = {}, {}
+    ours = report.load(a.adbg_from, [MODEL[platform.machine()]])
+    want = {f.resolve() for f in litmus.find(a.paths)}
+    allowed = {name: t for name, t in sorted(ours.tests.items()) if t.status == "ok" and (not a.paths or t.file.resolve() in want)}
+    names, seen, observations = list(allowed), {}, {}
     for i in range(0, len(names), a.batch):
         with tempfile.TemporaryDirectory() as tmp:
-            files = [results[n]["file"] for n in names[i:i + a.batch]]
-            st, ob = run_litmus7(files, pathlib.Path(tmp), a.runs, a.size, a.jobs)
-            seen.update(st), obs.update(ob)
+            found = run_litmus7([allowed[n].file for n in names[i:i + a.batch]], pathlib.Path(tmp), a.runs, a.size, a.jobs)
+        seen |= {n: states for n, states in found[0].items() if states}
+        observations |= found[1]
         print(f"  {min(i + a.batch, len(names))}/{len(names)} tests run", file=sys.stderr)
-    bad, unseen, missing = [], 0, []
-    for n in names:
-        if n not in seen: missing.append(n); continue
-        allowed = set(results[n]["adbg"])
-        for st, cnt in seen[n].items():
-            if st not in allowed: bad.append((n, st, cnt))
-        unseen += len(allowed - set(seen[n]))
-    print(f"{platform.machine()} hardware vs atomicdbg --model {rep['model']}: {len(names) - len(missing)} tests run, "
-          f"{sum(sum(v.values()) for v in seen.values())} iterations")
-    print(f"  states seen that atomicdbg forbids: {len(bad)}")
-    for n, st, cnt in bad[:30]: print(f"    MODEL BUG  {n}: {st} seen {cnt} times")
-    print(f"  states atomicdbg allows that were not seen: {unseen}")
-    if missing: print(f"  tests that did not build or run: {len(missing)} (e.g. {missing[:3]})")
-    if a.conditions:
-        for n in names: print(f"  condition {obs.get(n, '?'):<22} {n}")
-    if a.out:
-        pathlib.Path(a.out).write_text(json.dumps(dict(seen=seen, observations=obs, bad=bad, missing=missing), indent=1))
-    return 1 if bad or len(missing) == len(names) else 0
+    ran = [n for n in names if n in seen]
+    known = verdict.expected(pathlib.Path(__file__).parent / "expected-hw.txt")
+    missing = [n for n in names if n not in seen]
+    new = [n for n in missing if n not in known]
+    problems = [f"atomicdbg forbids an outcome of {n}: {litmus.fmt(s)} seen {times} times"
+                for n in ran for s, times in seen[n].items() if s not in allowed[n].states]
+    print(f"{platform.machine()} hardware vs atomicdbg --model {ours.model}: {len(ran)} tests run, "
+          f"{sum(sum(seen[n].values()) for n in ran)} iterations")
+    print(f"  states atomicdbg allows that were not seen: {sum(len(allowed[n].states - seen[n].keys()) for n in ran)}")
+    for n in names if a.conditions else (): print(f"  condition {observations.get(n, '?'):<22} {n}")
+    if a.report:
+        text = {n: {litmus.fmt(s): times for s, times in states.items()} for n, states in seen.items()}
+        pathlib.Path(a.report).write_text(json.dumps(dict(seen=text, observations=observations, bad=problems, missing=missing), indent=1))
+    for n in new[:10]: print(f"  not built or not run: {n}")
+    expected = "in expected-hw.txt"
+    return verdict.finish(len(ran), problems, {"not built or not run": len(new), expected: len(missing) - len(new)}, allowed=[expected])
 
 
 if __name__ == "__main__":

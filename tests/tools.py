@@ -59,9 +59,10 @@ def weaken_shared_line():
 
 
 def weaken_non_exhaustive():
+    # the search of the original does not finish, so nothing can be compared with it
     d = FIX / "weaken_line"
     rc, out = adbg("weaken", d / "test.cpp", "--target", d / "mp.h", "--max-execs", 1)
-    return weakened(out) in (0, None), out
+    return rc == 1 and weakened(out) is None and "their search did not finish" in out, out
 
 
 def weaken_cost():
@@ -275,7 +276,7 @@ def uninstrumented_warning():
         obj = tmp / "lib.o"
         subprocess.run(["clang++", "-std=c++20", "-c", str(d / "lib.cpp"), "-o", str(obj)], check=True)
         rc, out = adbg("check", d / "test.cpp", obj)
-        return "uninstrumented" in out.lower(), out
+        return "uninstrumented" in out.lower() and re.search(r"^(PASS|FAIL)", out, re.M) is not None, out
     finally:
         shutil.rmtree(tmp)
 
@@ -306,9 +307,34 @@ def axioms_selftest():
     return rc == 0, out[-500:]
 
 
+def checks_selftest():
+    rc, out = py(ROOT / "validate" / "test_checks.py")
+    return rc == 0, out[-1500:]
+
+
+def json_output():
+    # quotes in names, a look at a lock, and what the message says for a pass and for a test that never finished
+    with tempfile.TemporaryDirectory() as d:
+        graphs, results = pathlib.Path(d) / "g.jsonl", pathlib.Path(d) / "r.jsonl"
+        _, out = adbg("check", FIX / "graphs" / "json.cpp", "--max-steps", 20, "--graphs", graphs, "--results", results)
+        gs = [json.loads(l) for l in graphs.read_text().splitlines()]
+        rs = {r["test"]: r for r in map(json.loads, results.read_text().splitlines())}
+        kinds = {e["kind"] for g in gs for e in g["events"]}
+        counted = all(sum(g["test"] == t for g in gs) == r["executions"] - r["pruned"] for t, r in rs.items())
+        ok = (counted and "poll" in kinds and "?" not in kinds and {'a "b"': 0} in rs["quoted"]["outcomes"] and rs["quoted"]["message"] == ""
+              and rs["steps"]["result"] == "incomplete" and "20 steps" in rs["steps"]["message"] and all(g["base_model"] == "rc11" for g in gs))
+        return ok, out
+
+
+def explain_data_race():
+    # the order that is missing between the conflicting accesses
+    rc, out = adbg("explain", FIX / "graphs" / "race.cpp")
+    return re.search(r"store relaxed .* as release\n +then the conflicting accesses are ordered", out) is not None, out[-1500:]
+
+
 def seqlock_cases():
     # atomicdbg against the file's expectations, and against GenMC if it is built
-    rc, out = py(ROOT / "validate" / "cases.py", ROOT / "examples" / "seqlock_cases.c")
+    rc, out = py(ROOT / "validate" / "genmc_diff.py", ROOT / "examples" / "seqlock_cases.c")
     return rc == 0, out[-800:]
 
 
@@ -323,7 +349,7 @@ def graphs_consistent_cxx():
         g = pathlib.Path(d) / "g.jsonl"
         adbg("check", FIX / "graphs" / "lb_xchg.cpp", "--model", "c++", "--bound", "-1", "--graphs", g)
         if not g.exists(): return False, "no graphs written"
-        rc, out = py(ROOT / "validate" / "check.py", g)
+        rc, out = py(ROOT / "validate" / "check_graphs.py", g)
         return rc == 0 and " 0 inconsistent" in out, out[-500:]
 
 
@@ -332,7 +358,7 @@ def graphs_consistent_locks():
     with tempfile.TemporaryDirectory() as d:
         g = pathlib.Path(d) / "g.jsonl"
         _, run = adbg("check", FIX / "graphs" / "locks.cpp", "--graphs", g)
-        rc, out = py(ROOT / "validate" / "check.py", g)
+        rc, out = py(ROOT / "validate" / "check_graphs.py", g)
         return run.count("PASS") == 2 and rc == 0 and " 0 inconsistent" in out, run + out[-500:]
 
 
@@ -571,8 +597,8 @@ def mixed_size_counted_once():
 def model_bounds():
     # validate/models: one litmus test per point where the models differ. Checks atomicdbg's verdicts, and
     # those of herd7 and GenMC if they are installed
-    r = subprocess.run([sys.executable, ROOT / "validate" / "bounds.py"], capture_output=True, text=True)
-    return r.returncode == 0, r.stdout + r.stderr[-2000:]
+    rc, out = py(ROOT / "validate" / "bounds.py")
+    return rc == 0, out[-2000:]
 
 
 def jobs_same_result():
@@ -650,7 +676,8 @@ def nothing_left_running():
     for f, t in (("sync.cpp", "thread_results"), ("sync.cpp", "unprotected_counter"), ("coherence.cpp", "lb_relaxed")) * 4:
         p = subprocess.Popen([sys.executable, str(ADBG), "check", str(ROOT / "tests" / "litmus" / f), "--test", t, "--model", "c++"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        p.wait(timeout=600)
+        rc = p.wait(timeout=600)
+        if rc != (t != "thread_results"): left.append(f"{t}: exit status {rc}")
         time.sleep(0.3)
         for q in filter(str.isdigit, os.listdir("/proc")):
             try: stat = pathlib.Path(f"/proc/{q}/stat").read_text().rsplit(")", 1)[1].split()
@@ -659,7 +686,7 @@ def nothing_left_running():
     return not left, "\n".join(left)
 
 CASES = [analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
-         weaken_cost, weaken_crlf_utf8, weaken_leaves_only_sources, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
+         weaken_cost, weaken_crlf_utf8, weaken_leaves_only_sources, uninstrumented_warning, opt_flag, axioms_selftest, checks_selftest, json_output, explain_data_race, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, graphs_consistent_locks, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,

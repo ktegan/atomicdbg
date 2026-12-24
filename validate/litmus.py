@@ -1,18 +1,44 @@
 """herd7 C litmus tests: parsing and translation to atomicdbg tests.
 
+A state is a frozenset of (name, value). A name is a location, or
+thread:register.
+
 Supports the C11 subset: atomic_* calls with explicit orders, fences, plain
 int accesses, locals and control flow. Kernel-style tests (READ_ONCE,
 smp_mb, spin_lock, ...) follow the Linux kernel model, not C++, and are
 rejected.
 """
-import pathlib, re
+import dataclasses, itertools, pathlib, re, typing
 
 KERNEL = re.compile(r"\b(READ_ONCE|WRITE_ONCE|smp_\w+|spin_\w+|rcu_\w+|synchronize_rcu|xchg\w*|cmpxchg\w*|atomic_(add|sub|inc|dec)(_\w+)?\b(?!_explicit))")
 VALUE = re.compile(r"(-?\d+)")
 
 
 class Unsupported(Exception):
-    pass
+    """The test uses something that a translation cannot express."""
+
+
+class Thread(typing.NamedTuple):
+    number: int
+    params: list  # (type, location) for each pointer parameter
+    body: str
+
+
+@dataclasses.dataclass
+class Test:
+    """A parsed litmus test. A name in it is a location, or `thread:register`."""
+    name: str
+    init: dict      # {location: (type or "", value)}
+    threads: list
+    kind: str       # "exists", "~exists" or "forall"
+    cond: str       # the final condition, without kind
+    observed: list  # the names whose final values herd7 prints
+    file: pathlib.Path | None = None  # set by load()
+    source: str = ""                  # its ADBG_TEST, set by load()
+
+    def registers(self, thread):
+        """The observed registers of a thread, given by number."""
+        return [name.split(":")[1] for name in self.observed if name.startswith(f"{thread}:")]
 
 
 def strip_comments(s):
@@ -33,8 +59,7 @@ def match_brace(s, i):
 
 
 def parse(text):
-    """Returns dict(name, init{var: (type, value)}, threads[(n, params[(type, var)], body)],
-    kind ('exists' | '~exists' | 'forall'), cond, observed [names herd prints])."""
+    """The Test in a .litmus file's text."""
     s = strip_comments(text)
     m = re.match(r'\s*C\s+(\S+)\s*(?:"[^"]*"\s*)?', s)
     if not m: raise Unsupported("not a C litmus test")
@@ -65,7 +90,7 @@ def parse(text):
         b = m.end()
         if s[b] != "{": raise Unsupported("thread body")
         e = match_brace(s, b)
-        threads.append((int(m.group(1)), params, s[b + 1:e - 1]))
+        threads.append(Thread(int(m.group(1)), params, s[b + 1:e - 1]))
         i = e
     if not threads: raise Unsupported("no threads")
     rest = s[i:]
@@ -79,13 +104,14 @@ def parse(text):
     for tok in re.findall(r"(\d+:\w+|\[?[A-Za-z_]\w*\]?)\s*!?=", cond):
         tok = tok.strip("[]")
         if tok not in observed: observed.append(tok)
-    body = " ".join(t[2] for t in threads)
+    body = " ".join(t.body for t in threads)
     if KERNEL.search(body): raise Unsupported("Linux kernel primitives")
     if re.search(r"\b(spin|lock|unlock|mutex)\w*\s*\(", body): raise Unsupported("locks")
-    return dict(name=name, init=init, threads=threads, kind=kind, cond=cond, observed=observed)
+    return Test(name, init, threads, kind, cond, observed)
 
 
 def ident(name):
+    """name as an identifier."""
     return re.sub(r"\W", "_", name)
 
 
@@ -109,9 +135,9 @@ def thread_body(params, body, regs):
 def translate(t, tag):
     """C++ source for litmus test t as ADBG_TEST `tag`, observing what herd prints."""
     types = {}
-    for _, params, _ in t["threads"]:
+    for _, params, _ in t.threads:
         for ty, var in params: types.setdefault(var, ty)
-    for var, (ty, _) in t["init"].items():
+    for var, (ty, _) in t.init.items():
         if ty: types.setdefault(var, ty.rstrip("*").strip())
         else: types.setdefault(var, "int")
     out = [f"namespace ns_{tag} {{"]
@@ -119,10 +145,8 @@ def translate(t, tag):
         if "*" in ty: raise Unsupported("pointer-valued locations")
         ty = types[var] = re.sub(r"\b(const|volatile)\b", "", ty).strip()  # the threads' parameters keep them
         out.append(f"{ty} {var};")
-    regs = {}
-    for n, params, body in t["threads"]:
-        rs = [o.split(":")[1] for o in t["observed"] if o.split(":")[0] == str(n) and ":" in o]
-        regs[n] = rs
+    for n, params, body in t.threads:
+        rs = t.registers(n)
         for r in rs: out.append(f"long long out_{n}_{r};")
         sig = ", ".join(f"{ty} *{var}" for ty, var in params)
         save = "".join(f" out_{n}_{r} = {r};" for r in rs)
@@ -130,15 +154,15 @@ def translate(t, tag):
         out.append(f"void P{n}({sig}) {{\n{body}\n{save}\n}}")
     out.append(f"}}\nADBG_TEST({tag}) {{\n  using namespace ns_{tag};")
     for var, ty in types.items():
-        v = t["init"].get(var, ("", 0))[1]
+        v = t.init.get(var, ("", 0))[1]
         out.append(f"  atomic_store_explicit(&{var}, {v}, memory_order_relaxed);" if "atomic" in ty else f"  {var} = {v};")
-    for n, params, _ in t["threads"]:
+    for n, params, _ in t.threads:
         out.append(f"  std::thread t{n}(P{n}" + "".join(f", &{var}" for _, var in params) + ");")
-    for n, _, _ in t["threads"]: out.append(f"  t{n}.join();")
-    for o in t["observed"]:
+    for n, _, _ in t.threads: out.append(f"  t{n}.join();")
+    for o in t.observed:
         if ":" in o:
             n, r = o.split(":")
-            if r not in regs.get(int(n), []): raise Unsupported(f"register {o}")
+            if int(n) not in (x.number for x in t.threads): raise Unsupported(f"register {o}")
             out.append(f'  ADBG_OBSERVE("{o}", out_{n}_{r});')
         elif o in types:
             ty = types[o]
@@ -155,9 +179,38 @@ def find(paths):
     return sorted(p for x in map(pathlib.Path, paths) for p in ([x] if x.suffix == ".litmus" else x.rglob("*.litmus")))
 
 
-def state(text):
-    """'1:r0=0; [x]=1;' -> frozenset of (name, value)."""
-    return frozenset((k.strip().strip("[]"), int(v)) for k, v in (kv.split("=") for kv in text.split(";") if kv.strip()))
+def load(paths):
+    """The tests among paths, as {tag: Test}, and {name: why} for those that
+    cannot be translated. A tag is unique and an identifier; it names the
+    test's ADBG_TEST."""
+    tests, unsupported = {}, {}
+    for f in find(paths):
+        name = f.stem
+        try:
+            t = parse(f.read_text())
+            name = t.name
+            tag = f"t{len(tests)}_{ident(name)[:60]}"
+            t.file, t.source = f, translate(t, tag)
+            tests[tag] = t
+        except Unsupported as e:
+            unsupported[name] = str(e)
+    return tests, unsupported
+
+
+def assembly(arch, t, columns, inits, locations, cond):
+    """A litmus test for herd7's architecture `arch`, with test t's name and
+    kind. columns has the lines of each thread, the first being its name."""
+    inits = [*inits, *(f"{x}={v};" for x, (_, v) in t.init.items() if v)]
+    width = [max(map(len, c)) + 1 for c in columns]
+    rows = itertools.zip_longest(*columns, fillvalue="")
+    body = [" " + "|".join(f" {x:<{w}}" for x, w in zip(row, width)) + ";" for row in rows]
+    return "\n".join([f"{arch} {t.name}\n{{\n{' '.join(inits)}\n}}", *body, f"locations [{'; '.join(locations)};]", f"{t.kind} {cond}", ""])
+
+
+def state(text, rename=lambda name: name):
+    """The state '1:r0=0; [x]=1;'. rename gives a name to use instead, or None to leave a value out."""
+    pairs = ((rename(k.strip().strip("[]")), v) for k, v in (kv.split("=") for kv in text.split(";") if kv.strip()))
+    return frozenset((k, int(v)) for k, v in pairs if k is not None)
 
 
 def fmt(st):

@@ -7,7 +7,7 @@ outcomes and the number of distinct executions must be the same. Stops at the
 first difference, at a failure of the analysis's run-time check, or when the
 time is up.
 
-  validate/fuzz.py OUTDIR [--hours 36] [--jobs N] [--seed S]
+  validate/analysis_fuzz.py OUTDIR [--hours 36] [--jobs N] [--seed S]
 
 Phases:
   mutants  each planted analysis bug (ADBG_ANALYSIS_MUTANT) must be caught
@@ -22,18 +22,16 @@ structs, lambdas capturing by reference, struct fields, heap objects, struct
 copies, threads that do or do not pass results on, and dependencies through a
 join.
 """
-import argparse, concurrent.futures, json, os, pathlib, random, subprocess, sys, threading, time
+import argparse, concurrent.futures, dataclasses, json, os, pathlib, random, subprocess, sys, threading, time
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "validate"))
-import checker, litmus
+import adbg_run, litmus, verdict
 
-ADBG = ROOT / "adbg"
-MAIN = pathlib.Path(os.environ.get("ADBG_CORPUS_ROOT", ROOT))  # checkout whose build/ holds the corpora
-CORPORA = [MAIN / "build/litmus/gen", MAIN / "build/litmus/rmw", MAIN / "build/herdtools7-src/gen/tests/C",
-           MAIN / "build/herdtools7-src/herd/tests/instructions/C"]
-PROMISE_CAPS = ["(--model c++)", "(--promise-events)"]
+ROOT = adbg_run.ROOT
+CORPUS = [ROOT / "build" / d for d in ("litmus/gen", "litmus/rmw", "herdtools7-src/gen/tests/C", "herdtools7-src/herd/tests/instructions/C")]
+PROMISE_CAPS = {"offers", "certification", "promise-events"}  # limit kinds
 RUN_TIMEOUT = 300
+SEARCH = ["--bound", "-1", "--max-execs", "50000"]
+PHASES = ("mutants", "base", "fuzz")
 
 
 # ---------------------------------------------------------------- generator
@@ -83,6 +81,7 @@ class Gen:
         return str(self.r.choice([1, 2]))
 
     def stmt(self, ctx, depth):
+        """A random statement of the function described by ctx, nested `depth` deep."""
         r, L = self.r, ctx["loc"]
         k = r.choices(["load", "store", "rmw", "cas", "fence", "if", "loop", "helper", "result"],
                       [5, 4, 2, 1, 1, 2 if depth < 2 else 0, 0 if ctx.get("inloop") else 2,
@@ -191,6 +190,7 @@ class Gen:
         return [spawn("J", joiner), writer, join("J"), join("W")]
 
     def program(self):
+        """The text of a random test program."""
         r = self.r
         n = self.nloc
         chain = r.random() < 0.15
@@ -280,82 +280,76 @@ class Gen:
 
 # ---------------------------------------------------------------- running
 
-def adbg_check(src, extra, env, timeout=RUN_TIMEOUT):
-    try:
-        res, out, err = checker.check(src, "--std=c++23", "--model", "c++", *extra, timeout=timeout, env=env)
-    except subprocess.TimeoutExpired:
-        return None, "timeout"
-    for v in res.values(): v["outcomes"] = sorted(" ".join(sorted(o.split())) for o in v["outcomes"])
-    return res, out + err
+@dataclasses.dataclass
+class Comparison:
+    """One test's Results with the promise analysis and without it. None: adbg gave no result."""
+    fast: adbg_run.Result | None
+    slow: adbg_run.Result | None
+    difference: str = ""     # how they disagree
+    inconclusive: str = ""   # why they cannot be compared
+    subset: bool = False     # only checked that the run without the analysis found nothing new
+
+    @property
+    def caught(self):
+        """Whether this shows a wrong analysis, rather than a crash of adbg."""
+        return bool(self.difference and self.fast and self.slow)
 
 
 def compare(fast, slow):
-    """None if the runs agree, else what differs."""
-    if fast["status"] != slow["status"]:
-        return f"verdict: with the analysis {fast['status']}, without {slow['status']}"
-    if fast["status"] != "ok": return None  # a failure: same kind
-    if fast["outcomes"] != slow["outcomes"]:
-        return f"outcomes: only with the analysis {sorted(set(fast['outcomes']) - set(slow['outcomes']))}, " \
-               f"only without {sorted(set(slow['outcomes']) - set(fast['outcomes']))}"
-    if fast["execs"] != slow["execs"]:
-        return f"executions: {fast['execs']} with the analysis, {slow['execs']} without"
-    return None
+    """The Comparison of two Results of one test, with the analysis (fast) and without it (slow)."""
+    c = Comparison(fast, slow)
+    if not fast or not slow:
+        c.difference = "missing result"
+        return c
+    new = lambda a, b: sorted(map(litmus.fmt, a.states - b.states))
+    for r in fast, slow:
+        if r.status == "error" and "promise analysis is wrong" in r.message: c.difference = "run-time check: " + r.message
+    if c.difference: return c
+    passed = fast.status == slow.status == "ok"
+    capped = PROMISE_CAPS & set(slow.limits) - set(fast.limits)
+    if any(r.status == "ok" and not r.complete for r in (fast, slow)): c.inconclusive = "--max-execs"
+    # Which executions fit in a preemption bound depends on where values from
+    # later writes are offered: they stand in for preemptions.
+    elif "bound" in {*fast.limits, *slow.limits}: c.inconclusive = "preemption bound"
+    # A cap on promises that only the search without the analysis hit can only
+    # have hidden executions from it.
+    elif capped and passed:
+        c.subset = True
+        if extra := new(slow, fast): c.difference = f"outcomes only without the analysis (which hit {sorted(capped)}): {extra}"
+    # A hang is a wall-clock limit on one execution: load can trip it.
+    elif "hang" in (fast.status, slow.status) and fast.status != slow.status: c.inconclusive = "hang"
+    elif fast.status != slow.status: c.difference = f"verdict: with the analysis {fast.status}, without {slow.status}"
+    elif passed and fast.states != slow.states:
+        c.difference = f"outcomes: only with the analysis {new(fast, slow)}, only without {new(slow, fast)}"
+    elif passed and fast.executions != slow.executions:
+        c.difference = f"executions: {fast.executions} with the analysis, {slow.executions} without"
+    return c
 
 
-def differential(src, extra, env, timeout=RUN_TIMEOUT):
-    """Runs src both ways. Returns (results per test, differences, raw outputs)."""
-    fast, out_f = adbg_check(src, extra, env, timeout)
-    slow, out_s = adbg_check(src, [*extra, "--no-promise-analysis"], env, timeout)
-    diffs, results = {}, {}
-    if fast is None or slow is None:
-        return None, {}, (out_f, out_s)
-    if not fast and not slow:
-        return {}, {}, (out_f, out_s)  # did not build
-    for t in set(fast) | set(slow):
-        f, s = fast.get(t), slow.get(t)
-        if f is None or s is None:
-            diffs[t] = "missing result"
-            continue
-        for x in (f, s):
-            if x["status"] == "error" and "promise analysis is wrong" in x.get("detail", ""):
-                diffs[t] = "run-time check: " + x["detail"]
-        if t in diffs: continue
-        limited = "stopped at --max-execs" in f.get("how", "") or "stopped at --max-execs" in s.get("how", "")
-        if limited:
-            results[t] = dict(fast=f, slow=s, inconclusive="--max-execs")
-            continue
-        # Which executions fit in a preemption bound depends on where values
-        # from later writes are offered: they stand in for preemptions.
-        if " preemptions" in f.get("how", "") + s.get("how", ""):
-            results[t] = dict(fast=f, slow=s, inconclusive="preemption bound")
-            continue
-        # Caps on promises that only the search without the analysis hit can
-        # only have hidden executions from it.
-        capped = [c for c in PROMISE_CAPS if c in s.get("how", "") and c not in f.get("how", "")]
-        if capped and f["status"] == s["status"] == "ok":
-            extra_slow = sorted(set(s["outcomes"]) - set(f["outcomes"]))
-            if extra_slow: diffs[t] = f"outcomes only without the analysis (which hit {capped}): {extra_slow}"
-            results[t] = dict(fast=f, slow=s, subset=True)
-            continue
-        # A hang is a wall-clock limit on one execution: load can trip it.
-        if "hang" in (f["status"], s["status"]) and f["status"] != s["status"]:
-            results[t] = dict(fast=f, slow=s, inconclusive="hang")
-            continue
-        d = compare(f, s)
-        if d: diffs[t] = d
-        results[t] = dict(fast=f, slow=s)
-    return results, diffs, (out_f, out_s)
+def differential(src, options, env=None, timeout=RUN_TIMEOUT):
+    """Checks a file with the promise analysis and without it. Returns
+    ({test: Comparison}, the two outputs). The first is None after a timeout,
+    and empty if the file did not build."""
+    try:
+        (fast, out_fast), (slow, out_slow) = (
+            adbg_run.check(src, "--std=c++23", "--model", "c++", *options, *off, timeout=timeout, env=env) for off in ((), ("--no-promise-analysis",)))
+    except subprocess.TimeoutExpired:
+        return None, ("timeout", "")
+    return {t: compare(fast.get(t), slow.get(t)) for t in fast | slow}, (out_fast, out_slow)
 
 
 # ---------------------------------------------------------------- driver
 
 class Fuzz:
+    """The phases of a run, and its report, log and saved differences in OUTDIR."""
     def __init__(self, a):
         self.a = a
         self.out = pathlib.Path(a.outdir)
         self.out.mkdir(parents=True, exist_ok=True)
         self.work = self.out / "work"
         self.work.mkdir(exist_ok=True)
+        # Built tests are not reused: keep few of them, away from the user's.
+        os.environ.update(ADBG_CACHE=str(self.work / "cache"), ADBG_CACHE_MB="500")
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.start = time.time()
@@ -369,11 +363,6 @@ class Fuzz:
 
     def saver(self):
         while not self.stop.wait(60):
-            for b in (ROOT / "build" / "tests").glob("test-*"):  # built tests are not reused
-                try:
-                    if b.stat().st_mtime < time.time() - 900: b.unlink()
-                except OSError:
-                    pass
             try:
                 self.save()
             except OSError as e:
@@ -399,7 +388,7 @@ class Fuzz:
     def phase(self, name):
         return self.rep["phases"].setdefault(name, dict(tests=0, compared=0, files=0))
 
-    def record(self, phase, src, results, diffs, outs, extra, features=(), env=None):
+    def record(self, phase, src, results, outs, extra, features=()):
         """Accounts one differential run; stops the search on a difference."""
         with self.lock:
             p = self.phase(phase)
@@ -417,30 +406,26 @@ class Fuzz:
             self.failed_builds = 0
             for f in features: self.rep["features"][f] = self.rep["features"].get(f, 0) + 1
             if features: p["programs"] = p.get("programs", 0) + 1
-            for t, r in results.items():
+            for c in results.values():
                 p["tests"] += 1
-                if "inconclusive" in r:
-                    k = r["inconclusive"].split(":")[0]
-                    self.rep["inconclusive"][k] = self.rep["inconclusive"].get(k, 0) + 1
+                if c.inconclusive:
+                    self.rep["inconclusive"][c.inconclusive] = self.rep["inconclusive"].get(c.inconclusive, 0) + 1
                     continue
+                if not c.fast or not c.slow: continue
                 p["compared"] += 1
-                if r.get("subset"):
-                    p["subset_only"] = p.get("subset_only", 0) + 1
-                if r["fast"]["status"] == "ok":
-                    self.rep["executions_compared"] += r["fast"]["execs"] + r["slow"]["execs"]
-                an = r["fast"].get("analysis")
-                if an:
-                    for i in range(3): self.rep["verdicts"][i] += an[i]
-                    self.rep["tests_pruning"] += an[0] > 0
-        if diffs:
+                if c.subset: p["subset_only"] = p.get("subset_only", 0) + 1
+                if c.fast.status == "ok": self.rep["executions_compared"] += c.fast.executions + c.slow.executions
+                if c.fast.analysis:
+                    for i in range(3): self.rep["verdicts"][i] += c.fast.analysis[i]
+                    self.rep["tests_pruning"] += c.fast.analysis[0] > 0
+        if diffs := {t: c.difference for t, c in results.items() if c.difference}:
             d = self.out / f"difference-{len(self.rep['differences'])}"
             d.mkdir(exist_ok=True)
             (d / src.name).write_text(src.read_text())
             (d / "with-analysis.txt").write_text(outs[0])
             (d / "without-analysis.txt").write_text(outs[1])
-            (d / "how.txt").write_text(f"adbg check {src.name} --std=c++23 --model c++ {' '.join(extra)}\n"
-                                       f"env {env and {k: v for k, v in env.items() if k.startswith('ADBG_')}}\n"
-                                       + "\n".join(f"{t}: {why}" for t, why in diffs.items()) + "\n")
+            (d / "how.txt").write_text(f"adbg check {src.name} --std=c++23 --model c++ {' '.join(extra)}\n" +
+                                       "\n".join(f"{t}: {why}" for t, why in diffs.items()) + "\n")
             with self.lock:
                 self.rep["differences"].append(dict(phase=phase, dir=str(d), diffs=diffs))
             self.note(f"DIFFERENCE in {phase}: {diffs} -> {d}")
@@ -457,29 +442,32 @@ class Fuzz:
         """Search settings for a generated test: exhaustive, plus one variation."""
         r = random.Random(seed * 7 + 1)
         alt = r.choice([["--stale-repeat", "1"], ["--stale-repeat", "3"], ["--model", "power"]])
-        return [["--bound", "-1", "--max-execs", "50000"], ["--bound", "-1", "--max-execs", "50000", *alt]]
+        return [SEARCH, SEARCH + alt]
 
-    def run_generated(self, phase, seed, env=None):
+    def run_generated(self, seed):
+        """Checks the program for a seed."""
         f, feats = self.gen(seed)
-        found = False
         for i, extra in enumerate(self.configs(seed)):
-            res, diffs, outs = differential(f, extra, env)
-            if env is None:
-                self.record(phase, f, res, diffs, outs, extra, feats if i == 0 else (), env)
-            if diffs: found = True; break
-        if not found and env is None: f.unlink(missing_ok=True)
-        return found, f
+            res, outs = differential(f, extra)
+            self.record("fuzz", f, res, outs, extra, feats if i == 0 else ())
+            if any(c.difference for c in (res or {}).values()): return
+        f.unlink(missing_ok=True)
+
+    def catches(self, mutant, seed):
+        """Whether the program for a seed shows a planted analysis bug."""
+        f, _ = self.gen(seed)
+        env = {**os.environ, "ADBG_ANALYSIS_MUTANT": str(mutant)}
+        return any(c.caught for extra in self.configs(seed) for c in (differential(f, extra, env)[0] or {}).values())
 
     # Each planted bug must make some generated test differ.
     def mutants(self):
         budget = self.a.mutant_tests
         for m in map(int, self.a.mutants.split(",")):
-            env = {**os.environ, "ADBG_ANALYSIS_MUTANT": str(m)}
             t0, caught = time.time(), None
             with concurrent.futures.ThreadPoolExecutor(self.a.jobs) as ex:
-                futs = {ex.submit(self.run_generated, "mutant", 10_000_000 * m + i, env): i for i in range(budget)}
+                futs = {ex.submit(self.catches, m, 10_000_000 * m + i): i for i in range(budget)}
                 for fu in concurrent.futures.as_completed(futs):
-                    if fu.cancelled() or not fu.result()[0]: continue
+                    if fu.cancelled() or not fu.result(): continue
                     caught = futs[fu] if caught is None else min(caught, futs[fu])
                     for x in futs: x.cancel()
             self.rep["mutants"][str(m)] = dict(caught=caught is not None, test_index=caught, budget=budget,
@@ -488,33 +476,23 @@ class Fuzz:
             self.save()
 
     def base(self):
+        """The phase that compares the repository's tests and the litmus corpus."""
         files = [ROOT / "examples" / f for f in os.listdir(ROOT / "examples") if f.endswith("_test.cpp")]
         files += sorted((ROOT / "tests" / "litmus").glob("*.cpp"))
-        jobs = [(f, ["--bound", "-1", "--max-execs", "50000"]) for f in files]
-        tests = []
-        for d in CORPORA:
-            for p in sorted(d.rglob("*.litmus")) if d.exists() else []:
-                try:
-                    t = litmus.parse(p.read_text())
-                    tag = "t" + str(len(tests)) + "_" + litmus.ident(t["name"])[:60]
-                    tests.append(litmus.translate(t, tag))
-                except litmus.Unsupported:
-                    pass
-        for i in range(0, len(tests), 20):
-            f = self.work / f"corpus_{i}.cpp"
-            f.write_text(litmus.PRELUDE + "\n".join(tests[i:i + 20]))
-            jobs.append((f, ["--bound", "-1", "--max-execs", "50000"]))
+        tests = [t.source for t in litmus.load(self.a.corpus)[0].values()]
         self.note(f"base: {len(files)} test files, {len(tests)} litmus tests")
+        for i in range(0, len(tests), 20):
+            files.append(f := self.work / f"corpus_{i}.cpp")
+            f.write_text(litmus.PRELUDE + "\n".join(tests[i:i + 20]))
 
-        def one(job):
+        def one(f):
             if self.stop.is_set() or time.time() > self.deadline: return
-            f, extra = job
-            res, diffs, outs = differential(f, extra, None, timeout=1800)
-            self.record("base", f, res, diffs, outs, extra)
+            res, outs = differential(f, SEARCH, timeout=1800)
+            self.record("base", f, res, outs, SEARCH)
             if res is None: self.note(f"base: {f.name} timed out")
 
         with concurrent.futures.ThreadPoolExecutor(self.a.jobs) as ex:
-            list(ex.map(one, jobs))
+            list(ex.map(one, files))
         self.save()
 
     def fuzz(self):
@@ -524,7 +502,7 @@ class Fuzz:
                 with self.lock:
                     s = seed[0]
                     seed[0] += 1
-                self.run_generated("fuzz", s)
+                self.run_generated(s)
         ts = [threading.Thread(target=worker) for _ in range(self.a.jobs)]
         for t in ts: t.start()
         for t in ts: t.join()
@@ -570,7 +548,8 @@ def main():
     ap.add_argument("--hours", type=float, default=36)
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--phases", default="mutants,base,fuzz")
+    ap.add_argument("--phases", default=",".join(PHASES))
+    ap.add_argument("--corpus", nargs="*", type=pathlib.Path, default=CORPUS, metavar="DIR", help="litmus tests for the base phase (default: those in build/)")
     ap.add_argument("--mutants", default="1,2,3,4,5,6,7,8,9", help="planted bugs to search for")
     ap.add_argument("--mutant-tests", type=int, default=300, help="generated tests per planted bug at most")
     ap.add_argument("--print", type=int, metavar="SEED", help="print the program generated for SEED and exit")
@@ -582,9 +561,12 @@ def main():
     if a.print is not None:
         print(Gen(random.Random(a.print)).program())
         return 0
+    phases = a.phases.split(",")
+    if unknown := set(phases) - set(PHASES): ap.error(f"no such phase: {', '.join(sorted(unknown))}")
+    if "base" in phases and (absent := [str(d) for d in a.corpus if not d.exists()]): ap.error(f"no corpus {', '.join(absent)}: see --corpus")
     z = Fuzz(a)
-    subprocess.run([sys.executable, str(ADBG), "build"], check=True)
-    for ph in a.phases.split(","):
+    subprocess.run([sys.executable, str(adbg_run.ADBG), "build"], check=True)
+    for ph in phases:
         if z.stop.is_set() or time.time() > z.deadline: break
         z.note(f"phase {ph}")
         getattr(z, ph)()
@@ -592,8 +574,14 @@ def main():
     z.save()
     (z.out / "report.md").write_text(summary(z.rep))
     print(summary(z.rep), end="")
-    missed = [m for m, v in z.rep.get("mutants", {}).items() if not v.get("caught")] if "mutants" in a.phases else []
-    return 1 if z.rep["differences"] or missed else 0
+    planted = z.rep["mutants"]
+    problems = [f"{d['phase']}: {why} in {t}: {d['dir']}" for d in z.rep["differences"] for t, why in d["diffs"].items()]
+    problems += [f"planted bug {m} was not caught" for m, r in planted.items() if not r["caught"]]
+    if "stopped" in z.rep: problems.append("stopped early: " + z.rep["stopped"])
+    not_run = [ph for ph in phases if ph != "mutants" and not z.rep["phases"].get(ph, {}).get("compared")]
+    if "mutants" in phases and len(planted) < len(a.mutants.split(",")): not_run.append("mutants")
+    problems += [f"phase {ph} was not finished" if ph == "mutants" else f"phase {ph} compared nothing" for ph in not_run]
+    return verdict.finish(sum(p["compared"] for p in z.rep["phases"].values()) + len(planted), problems)
 
 
 if __name__ == "__main__":

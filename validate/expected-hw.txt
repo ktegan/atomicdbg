@@ -1,0 +1,2 @@
+# Tests that litmus7 cannot run (test name, not_run, then the reason).
+C05 not_run litmus7 does not build tests of __int128_t

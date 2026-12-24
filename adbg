@@ -23,7 +23,7 @@ def check(args, *extra):
     """Compiles and runs the tests. Returns the exit status: 0 if they pass."""
     build_tool()
     files = [pathlib.Path(f).resolve() for f in args.files]
-    cache = BUILD / "tests"
+    cache = pathlib.Path(os.environ.get("ADBG_CACHE", BUILD / "tests"))
     cache.mkdir(parents=True, exist_ok=True)
     exe = compile_test(files, Compiler.of(args), args.opt, cache)
     p = runner.spawn([str(exe), *runner.runtime_args(args), *extra])
@@ -55,14 +55,7 @@ def cmd_explain(args):
             check(args, "--quiet")
             if not report.exists(): sys.exit("adbg: no report was written")
             g = json.loads(report.read_text())
-    if g.get("tests", 1) > 1: sys.exit(f"adbg: explain needs one test: choose one of the {g['tests']} with --test")
-    if g.get("result") == "incomplete": sys.exit(f"adbg: nothing to explain: every execution was cut off ({g.get('message', '')})")
-    if g.get("status", "ok") == "ok":
-        explain.claim(g)
-        return 0
-    g["model"] = g.get("base_model", args.model)  # hardware names are checked as mca
-    explain.explain(g)
-    return 0
+    explain.explain_report(g)
 
 
 def cmd_reorder(args):
@@ -144,7 +137,7 @@ def main():
     p.add_argument("--json", metavar="FILE", help="write a JSON report of the last test, with the failing execution")
     p.add_argument("--results", metavar="FILE", help="append each test's result to FILE, one JSON object per line")
     p.add_argument("--graphs", metavar="FILE",
-                   help="append each execution's graph to FILE, one JSON object per line (see validate/check.py)")
+                   help="append each execution's graph to FILE, one JSON object per line (see validate/check_graphs.py)")
     p.add_argument("--quiet", action="store_true", help="print no outcomes")
     p.add_argument("--stats", action="store_true", help="count runs: executions, discarded runs by reason, certification runs")
     add_compile_options(p)

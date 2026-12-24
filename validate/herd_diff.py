@@ -4,157 +4,159 @@
 For each test, herd7 lists the final states the reference model allows, and
 says whether a data race makes the test undefined. atomicdbg must list the same
 states, or report the race. It searches exhaustively, and records states with
-ADBG_OBSERVE.
+ADBG_OBSERVE. Each execution it explores is also checked against the axioms
+(axioms.py).
 
   validate/herd_diff.py [--model rc11|c++] [--cat FILE] [--jobs N] DIR_OR_FILE...
   validate/herd_diff.py --arch aarch64|x86|riscv DIR_OR_FILE...
 
-"unsound" means atomicdbg finds a state that herd7 does not. "incomplete" means
-it misses one.
-
 With --arch, herd7 runs its model of that architecture, on the test compiled
-with the standard mappings (asm.py). atomicdbg runs with --model ARCH, and must
-allow every state the hardware model allows. It may allow more, because the
-compiler may reorder.
+with the standard mappings (mappings.py). atomicdbg runs with --model ARCH, and
+must allow every state the hardware model allows. It may allow more, because
+the compiler may reorder.
 
 validate/expected-MODEL.txt lists the known differences with their reasons. Any
-other difference makes the run fail.
+other difference makes the run fail. classify() names the kinds of difference.
 """
-import argparse, concurrent.futures, hashlib, json, os, pathlib, re, subprocess, sys, tempfile, threading
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
-import asm, axioms, checker, litmus
+import argparse, collections, concurrent.futures, dataclasses, hashlib, json, os, pathlib, re, sys, tempfile, threading
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+import adbg_run, herd7, litmus, mappings, report, verdict
+
+ROOT = adbg_run.ROOT
 CATS = {"rc11": "rc11-cpp20.cat", "c++": "cpp20-promising.cat"}
-CHUNK = 40
-RMW = re.compile(r"\batomic_(exchange|fetch_|compare_exchange)")  # the hardware models differ only in RMWs
-TIMEOUT = 3600  # seconds for one adbg run (a chunk, or one test)
-CHECKERS = None  # process pool for check_graphs: the axioms are pure Python
+CHUNK = 40  # tests per program
+RMW = re.compile(r"\batomic_(exchange|fetch_|compare_exchange)")
+HARMLESS = {"not_translated", "allows_more_than_hardware", "race_extra"}  # with --arch
 
 
-def check_graphs(path, tests):
-    """{test: [first problem of each inconsistent graph]} and the count of
-    cut-off lines in a graph file."""
-    bad, unreadable = {}, 0
-    for line in open(path):
-        try:
-            g = json.loads(line)
-        except json.JSONDecodeError:  # cut off: the writing child was killed
-            unreadable += 1
-            continue
-        if g["test"] in tests and (probs := axioms.Graph(g).check(g["model"], g["status"])):
-            bad.setdefault(g["test"], []).append(probs[0]["message"])
-    return bad, unreadable
+def classify(herd, ours, arch=None):
+    """(kind, details) of the comparison of herd7's Answer, or the exception
+    that stands for it, with atomicdbg's Result. The kinds are
+    match                      the same states, or the same data race
+    unsound                    atomicdbg finds a state that herd7 does not
+    incomplete                 atomicdbg misses a state
+    race_missed, race_extra    only one of them reports a data race
+    count_differs              the same states, but another number of executions
+    not_exhaustive             atomicdbg's search was limited
+    inconsistent_graph         an execution of atomicdbg breaks an axiom
+    graphs_unchecked           not every execution was checked against the axioms
+    herd_error, adbg_STATUS    there is no result to compare
+    and with --arch
+    not_translated             there is no mapping for the test
+    hardware_allows_more       atomicdbg misses a state of the hardware model
+    allows_more_than_hardware  atomicdbg finds a state that the hardware model does not"""
+    if ours.inconsistent: return "inconsistent_graph", ours.inconsistent[0]
+    if ours.unchecked: return "graphs_unchecked", f"{ours.unchecked} of {ours.executions}"
+    if isinstance(herd, litmus.Unsupported): return "not_translated", str(herd)
+    if isinstance(herd, herd7.Error): return "herd_error", str(herd)
+    race = ours.status == "data_race"
+    if herd.undefined: return ("match", "") if race else ("race_missed", ours.status)
+    if race: return "race_extra", ""
+    if ours.status != "ok": return "adbg_" + ours.status, ours.message
+    extra, missing = ours.states - herd.states, herd.states - ours.states
+    states = "; ".join([f"atomicdbg only: {litmus.fmt(s)}" for s in extra] + [f"herd7 only: {litmus.fmt(s)}" for s in missing])
+    if extra and not arch: return "unsound", states
+    if not ours.exhaustive: return "not_exhaustive", ours.how
+    if missing: return "hardware_allows_more" if arch else "incomplete", states
+    if extra: return "allows_more_than_hardware", states
+    if not arch and None not in (ours.executions, herd.executions) and ours.executions != herd.executions:
+        return "count_differs", f"atomicdbg {ours.executions} executions, herd7 {herd.executions}"
+    return "match", ""
 
 
-def herd(path, cat, t=None, arch=None, work=None):
-    """States herd7 allows and its number of executions. With arch, test t is translated to that
-    architecture first and register names are mapped back."""
-    names = {}
-    if arch:
-        try:
-            text, names = asm.translate(t, arch)
-        except litmus.Unsupported as e:
-            return dict(error=f"not translated to {arch}: {e}", unsupported=True)
-        path = work / (litmus.ident(t["name"]) + f".{arch}.litmus")
-        path.write_text(text)
-    r = subprocess.run(["herd7", "-I", str(ROOT / "validate/cat")] + (["-model", cat] if cat else []) + [str(path)],
-                       capture_output=True, text=True, timeout=600)
-    lines = r.stdout.splitlines()
-    for i, l in enumerate(lines):
-        if l.startswith("States "):
-            n = int(l.split()[1])
-            try:
-                states = {frozenset((names.get(k, k), v) for k, v in litmus.state(x)) for x in lines[i + 1:i + 1 + n]}
-            except ValueError:  # a symbolic value: it depends only on itself
-                return dict(error="a value out of thin air")
-            pn = re.search(r"Positive: (\d+) Negative: (\d+)", r.stdout)
-            return dict(states=states, undef=any(x.strip() in ("Undef", "Flag *undef*") for x in lines),
-                        execs=pn and int(pn[1]) + int(pn[2]))
-    return dict(error=(r.stderr or r.stdout).strip()[-300:])
-
-
-def run_adbg(tests, model, work, check):
-    """tests: [(tag, source)]. Returns {tag: result}. With check, every
-    execution graph is also checked against the axioms (axioms.py)."""
-    src = litmus.PRELUDE + "\n".join(s for _, s in tests)
-    f = work / f"{tests[0][0]}.cpp"
-    f.write_text(src)
-    graphs = work / f"{tests[0][0]}.jsonl"
-    graphs.unlink(missing_ok=True)
+def run_herd(t, cat, arch, work):
+    """herd7's Answer for test t, or the exception that says why there is none."""
     try:
-        found, out, err = checker.check(f, "--std=c++23", "--bound", -1, "--model", model, "--max-execs", 200000,
-                                        *(["--graphs", graphs] if check else []), timeout=TIMEOUT)
-    except subprocess.TimeoutExpired:  # run the tests one by one to find the slow ones
-        graphs.unlink(missing_ok=True)
-        if len(tests) == 1: return {tests[0][0]: dict(status="timeout", detail=f"no result after {TIMEOUT} s")}
-        res = {}
-        for t in tests:
-            r2 = run_adbg([t], model, work, check)
-            res["_unreadable"] = res.get("_unreadable", 0) + r2.pop("_unreadable", 0)
-            res.update(r2)
-        return res
-    res = {}
-    for t, v in found.items():
-        res[t] = dict(status=v["status"], detail=v["detail"])
-        if v["status"] == "ok": res[t].update(states={litmus.state(o) for o in v["outcomes"]}, how=v["how"], execs=v["execs"])
-    if check and graphs.exists():
-        bad, res["_unreadable"] = CHECKERS.submit(check_graphs, str(graphs), set(res)).result()
-        for t, msgs in bad.items(): res[t]["inconsistent"] = msgs
-        graphs.unlink()  # can be hundreds of MB
-    missing = [t for t, _ in tests if t not in res]
-    if missing and len(tests) > 1:  # a compile error: split to find it
-        h = len(tests) // 2
-        for part in (tests[:h], tests[h:]):
-            r2 = run_adbg(part, model, work, check)
-            res["_unreadable"] = res.get("_unreadable", 0) + r2.pop("_unreadable", 0)
-            res.update(r2)
-    elif missing:
-        res[tests[0][0]] = dict(status="build_error", detail=(err + out)[-500:])
-    return res
+        if not arch: return herd7.run(t.file, cat)
+        text, names = mappings.translate(t, arch)
+        path = work / f"{litmus.ident(t.name)}.{arch}.litmus"
+        path.write_text(text)
+        return herd7.run(path, cat, lambda name: names.get(name, name))
+    except (litmus.Unsupported, herd7.Error) as e:
+        return e
 
 
 class Cache:
-    """Results by kind ("herd" or "adbg") and test file contents, kept in a JSON lines file."""
+    """Finished answers, in a JSON lines file. herd7's depend on the test, the
+    model and the translation. atomicdbg's are kept only at a clean revision."""
+    TYPES = {t.__name__: t for t in (adbg_run.Result, herd7.Answer, herd7.Error, litmus.Unsupported)}
 
     def __init__(self, path, model, cat, check):
-        self.path, self.lock, self.d = path and pathlib.Path(path), threading.Lock(), {}
-        rev = subprocess.run(["git", "-C", str(ROOT), "describe", "--always", "--dirty"], capture_output=True, text=True).stdout.strip()
-        tr = [(ROOT / "validate" / f).read_bytes() for f in ("asm.py", "litmus.py")]  # the translation to herd7's input
-        if cat:  # and the model with the files it includes
-            tr += [p.read_bytes() for p in sorted((ROOT / "validate" / "cat").glob("*.cat"))]
-            if pathlib.Path(cat).exists(): tr.append(pathlib.Path(cat).read_bytes())
-        self.ctx = {"herd": repr((model, cat, tr)), "adbg": repr((model, check, rev)) if rev and "dirty" not in rev else None}
+        self.path, self.lock, self.found = path and pathlib.Path(path), threading.Lock(), {}
+        files = [ROOT / "validate" / f for f in ("mappings.py", "litmus.py", "herd7.py")]
+        if cat: files += [*sorted(herd7.CAT.glob("*.cat")), *filter(pathlib.Path.exists, [pathlib.Path(cat)])]
+        rev = report.revision()
+        self.context = {"herd": repr((model, cat, [f.read_bytes() for f in files])),
+                        "adbg": repr((model, check, rev)) if rev and "dirty" not in rev else None}
         if self.path and self.path.exists():
-            for l in self.path.read_text().splitlines():
-                try: k, v = json.loads(l)
+            for line in self.path.read_text().splitlines():
+                try: key, value = json.loads(line)
                 except ValueError: continue  # a line cut off by a restart
-                self.d[k] = v
+                self.found[key] = value
 
-    def key(self, kind, f):
-        ctx = self.ctx[kind]
-        return ctx and hashlib.sha1(repr((kind, ctx, pathlib.Path(f).read_bytes())).encode()).hexdigest()
+    def key(self, side, t):
+        context = self.context[side]
+        return context and hashlib.sha1(repr((side, context, t.file.read_bytes())).encode()).hexdigest()
 
-    def get(self, kind, f):
-        v = self.d.get(self.key(kind, f)) if self.path else None
-        return v and {**v, "states": {frozenset(map(tuple, s)) for s in v["states"]}} if v and "states" in v else v
+    def get(self, side, t):
+        """The answer of `side`, "herd" or "adbg", for test t, or None."""
+        if not (found := self.found.get(self.key(side, t))): return None
+        name, value = found
+        if isinstance(value, str): return self.TYPES[name](value)
+        return self.TYPES[name](**{**value, "states": frozenset(map(litmus.state, value["states"]))})
 
-    def put(self, kind, f, r):
-        if self.path and r.get("status") != "timeout" and (k := self.key(kind, f)):
-            v = {**r, "states": [sorted(s) for s in r["states"]]} if "states" in r else r
-            with self.lock, self.path.open("a") as out: out.write(json.dumps([k, v]) + "\n")
-        return r
+    def put(self, side, t, answer):
+        """Keeps an answer that another run would give too."""
+        if not self.path or not (key := self.key(side, t)): return
+        if isinstance(answer, adbg_run.Result) and (answer.status == "timeout" or answer.unchecked): return
+        value = str(answer)
+        if not isinstance(answer, Exception):
+            value = {**dataclasses.asdict(answer), "states": sorted(map(litmus.fmt, answer.states))}
+        with self.lock, self.path.open("a") as out: out.write(json.dumps([key, [type(answer).__name__, value]]) + "\n")
+
+
+def run_all(tests, model, cat, arch, jobs, cache, known, check):
+    """({tag: herd7's Answer or an exception}, {tag: atomicdbg's Result}). known has Results to use as they are."""
+    herd, ours = {}, dict(known)
+    # On disk, as the graphs are large. Python checks the axioms, so that needs processes.
+    with (tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp, concurrent.futures.ProcessPoolExecutor(jobs) as pool,
+          concurrent.futures.ThreadPoolExecutor(jobs) as ex):
+        work = pathlib.Path(tmp)
+
+        def one_herd(tag):
+            if (r := cache.get("herd", tests[tag])) is None: cache.put("herd", tests[tag], r := run_herd(tests[tag], cat, arch, work))
+            herd[tag] = r
+
+        def some_adbg(tags):
+            for tag, r in adbg_run.run_tests({t: tests[t].source for t in tags}, model, work, pool if check else None).items():
+                cache.put("adbg", tests[tag], r)
+                ours[tag] = r
+
+        for tag, t in tests.items():
+            if tag not in ours and (r := cache.get("adbg", t)) is not None: ours[tag] = r
+        todo = [t for t in tests if t not in ours]
+        jobs = [ex.submit(one_herd, t) for t in tests]
+        jobs += [ex.submit(some_adbg, todo[i:i + CHUNK]) for i in range(0, len(todo), CHUNK)]
+        for j in concurrent.futures.as_completed(jobs): j.result()
+    return herd, ours
+
+
+def without_rmws(path, tests):
+    """Results of tests without RMWs from a Report on another hardware model: the models differ only in RMWs."""
+    old = report.load(path, mappings.ARCHS).tests
+    return {tag: adbg_run.Result(r.status, how=r.how, executions=r.executions, states=r.states) for tag, t in tests.items()
+            if not RMW.search(t.file.read_text()) and (r := old.get(t.name))}
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="+")
     ap.add_argument("--model", default="rc11", choices=sorted(CATS))
-    ap.add_argument("--arch", choices=sorted(asm.ARCHS), help="compare with herd7's model of this hardware")
+    ap.add_argument("--arch", choices=sorted(mappings.ARCHS), help="compare with herd7's model of this hardware")
     ap.add_argument("--cat", help="herd7 model (default: validate/cat/ for --model)")
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--expected", help="known differences (default validate/expected-MODEL.txt)")
-    ap.add_argument("--report", help="write the full comparison as JSON")
+    ap.add_argument("--report", metavar="FILE", help="write the full comparison as JSON")
     ap.add_argument("--no-check", action="store_true", help="do not check each execution graph against the axioms")
     ap.add_argument("--cache", metavar="FILE",
                     help="JSON lines of finished results, appended as they finish and reused by a rerun "
@@ -163,96 +165,33 @@ def main():
                     help="take atomicdbg's results for tests without RMWs from an earlier --report of another "
                          "hardware model instead of running them (they differ only in RMWs)")
     a = ap.parse_args()
-    if a.arch: a.model = a.arch
-    cat = a.cat or (None if a.arch else CATS[a.model])
-    files = litmus.find(a.paths)
-    exp_file = pathlib.Path(a.expected or ROOT / f"validate/expected-{a.model}.txt")
-    expected = {}
-    if exp_file.exists():
-        for l in exp_file.read_text().splitlines():
-            l = l.split("#")[0].strip()
-            if l: name, kind, _ = l.split(None, 2); expected[name] = kind
+    if a.adbg_from and not a.arch: ap.error("--adbg-from needs --arch")
+    model = a.arch or a.model
+    cat = a.cat or (None if a.arch else CATS[model])
+    expected = verdict.expected(pathlib.Path(a.expected or ROOT / f"validate/expected-{model}.txt"))
+    tests, unsupported = litmus.load(a.paths)
+    known = without_rmws(a.adbg_from, tests) if a.adbg_from else {}
+    herd, ours = run_all(tests, model, cat, a.arch, a.jobs, Cache(a.cache, model, cat, not a.no_check), known, not a.no_check)
 
-    tests, unsupported = {}, {}
-    for f in files:
-        try:
-            t = litmus.parse(f.read_text())
-        except litmus.Unsupported as e:
-            unsupported[f.stem] = str(e); continue
-        tag = "t" + str(len(tests)) + "_" + litmus.ident(t["name"])[:60]
-        try:
-            tests[tag] = (t, f, litmus.translate(t, tag))
-        except litmus.Unsupported as e:
-            unsupported[t["name"]] = str(e)
+    diffs, results, counts = [], {}, collections.Counter()
+    for tag, t in tests.items():
+        h, r = herd[tag], ours[tag]
+        answered = isinstance(h, herd7.Answer)
+        results[t.name] = report.Test(t.file, r.status, r.how, r.executions, r.states, h.executions if answered else None,
+                                      h.states if answered else frozenset())
+        kind, info = classify(h, r, a.arch)
+        counts[kind] += 1
+        if kind != "match": diffs.append(dict(test=t.name, file=str(t.file), kind=kind, info=info, expected=expected.get(t.name)))
+    if a.report: report.Report(model, cat, results, dict(counts), diffs, unsupported).save(a.report)
 
-    cache = Cache(a.cache, a.model, cat, not a.no_check)
-    global CHECKERS
-    CHECKERS = concurrent.futures.ProcessPoolExecutor(a.jobs)
-    with CHECKERS, concurrent.futures.ThreadPoolExecutor(a.jobs) as ex, tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp:  # on disk: graphs are large
-        def herd_cached(t, f):
-            if (r := cache.get("herd", f)) is None: r = cache.put("herd", f, herd(f, cat, t, a.arch, pathlib.Path(tmp)))
-            return r
-        hf = {tag: ex.submit(herd_cached, t, f) for tag, (t, f, _) in tests.items()}
-        adbg = {}
-        for tag, (_, f, _) in tests.items():
-            if (r := cache.get("adbg", f)) is not None: adbg[tag] = r
-        if a.adbg_from:
-            old = json.loads(pathlib.Path(a.adbg_from).read_text())["results"]
-            for tag, (t, f, _) in tests.items():
-                if tag not in adbg and not RMW.search(f.read_text()) and (r := old.get(t["name"])):
-                    adbg[tag] = dict(status=r["adbg_status"], states={litmus.state(x) for x in r["adbg"]}, how=r.get("adbg_how", "exhaustive"))
-        tags = [t for t in tests if t not in adbg]
-        chunks = [tags[i:i + CHUNK] for i in range(0, len(tags), CHUNK)]
-        af = [ex.submit(run_adbg, [(t, tests[t][2]) for t in c], a.model, pathlib.Path(tmp), not a.no_check) for c in chunks]
-        for x in concurrent.futures.as_completed(af):
-            r = x.result()
-            adbg["_unreadable"] = adbg.get("_unreadable", 0) + r.pop("_unreadable", 0)
-            for t, v in r.items():
-                if t in tests: cache.put("adbg", tests[t][1], v)
-            adbg.update(r)
-        hres = {t: x.result() for t, x in hf.items()}
-
-    counts, diffs, results = {}, [], {}
-    for tag, (t, f, _) in tests.items():
-        h, d, name = hres[tag], adbg.get(tag, dict(status="missing")), t["name"]
-        results[name] = dict(file=str(f), adbg_status=d["status"], adbg_how=d.get("how", ""),
-                             adbg_execs=d.get("execs"), herd_execs=h.get("execs"),
-                             adbg=sorted(litmus.fmt(x) for x in d.get("states", ())),
-                             herd=sorted(litmus.fmt(x) for x in h.get("states", ())))
-        if h.get("unsupported"): kind, info = "not_translated", h["error"]
-        elif "error" in h: kind, info = "herd_error", h["error"]
-        elif h["undef"]: kind, info = ("match", "") if d["status"] == "data_race" else ("race_missed", d["status"])
-        elif d["status"] == "data_race": kind, info = "race_extra", ""
-        elif d["status"] != "ok": kind, info = "adbg_" + d["status"], d.get("detail", "")
-        else:
-            extra, missing = d["states"] - h["states"], h["states"] - d["states"]
-            if a.arch:  # the hardware model must not allow more than atomicdbg
-                kind = "hardware_allows_more" if missing else "allows_more_than_hardware" if extra else "match"
-            else:
-                kind = "unsound" if extra else "incomplete" if missing else "match"
-            info = "; ".join([f"atomicdbg only: {litmus.fmt(s)}" for s in extra] + [f"herd only: {litmus.fmt(s)}" for s in missing])
-            if d.get("how", "exhaustive") != "exhaustive": kind, info = "not_exhaustive", d["how"]
-            if kind == "match" and not a.arch and None not in (d.get("execs"), h.get("execs")) and d["execs"] != h["execs"]:
-                kind, info = "count_differs", f"atomicdbg {d['execs']} executions, herd7 {h['execs']}"
-        if d.get("inconsistent"): kind, info = "inconsistent_graph", d["inconsistent"][0]
-        counts[kind] = counts.get(kind, 0) + 1
-        if kind != "match": diffs.append(dict(test=name, file=str(f), kind=kind, info=info, expected=expected.get(name)))
-
-    print(f"herd7 {cat or a.arch} vs atomicdbg --model {a.model}: {len(tests)} tests, {len(unsupported)} not translated")
-    for k, n in sorted(counts.items()): print(f"  {k}: {n}")
-    if adbg.get("_unreadable"): print(f"  execution graphs cut off and not checked: {adbg['_unreadable']}")
-    benign = {"not_translated", "allows_more_than_hardware"}
-    if a.arch: benign.add("race_extra")  # a C++ data race stays undefined behaviour; hardware models have no races
-    new = [x for x in diffs if x["expected"] != x["kind"] and x["kind"] not in benign]
-    for x in new[:40]: print(f"  NEW {x['kind']}  {x['test']}  {x['info'][:300]}")
-    if len(new) > 40: print(f"  ... {len(new) - 40} more")
-    gone = sorted(set(expected) & set(results) - {x["test"] for x in diffs})
-    for g in gone: print(f"  expected difference no longer seen: {g}")
-    if a.report:
-        pathlib.Path(a.report).write_text(json.dumps(dict(cat=cat, model=a.model, counts=counts, diffs=diffs,
-                                                          unsupported=unsupported, results=results), indent=1))
-    if not tests: print("  no tests found")
-    return 1 if new or adbg.get("_unreadable") or not tests else 0
+    print(f"herd7 {cat or a.arch} vs atomicdbg --model {model}: {len(tests)} tests, {len(unsupported)} outside the supported C subset")
+    for kind, n in sorted(counts.items()): print(f"  {kind}: {n}")
+    if not a.no_check: print(f"  execution graphs checked: {sum(r.graphs or 0 for r in ours.values())}")
+    differs = {d["test"] for d in diffs}
+    for name in sorted(expected.keys() & results.keys() - differs): print(f"  expected difference no longer seen: {name}")
+    new = [d for d in diffs if d["expected"] != d["kind"] and not (a.arch and d["kind"] in HARMLESS)]
+    none = {"not_translated", "herd_error"} | {k for k in counts if k.startswith("adbg_")}
+    return verdict.finish(sum(n for k, n in counts.items() if k not in none), [f"{d['kind']}  {d['test']}  {d['info'][:300]}" for d in new])
 
 
 if __name__ == "__main__":

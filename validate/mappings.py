@@ -1,6 +1,6 @@
-"""Translates straight-line C11 litmus tests (litmus.parse) to AArch64, x86-64
-and RISC-V litmus tests with the standard mappings of C++ atomics, as GCC and
-Clang compile them (https://www.cl.cam.ac.uk/~pes20/cpp/cpp0xmappings.html):
+"""Translates straight-line C11 litmus tests to AArch64, x86-64 and RISC-V with
+the standard mappings of C++ atomics, as GCC and Clang compile them
+(https://www.cl.cam.ac.uk/~pes20/cpp/cpp0xmappings.html):
 
   AArch64: load relaxed LDR, acquire/seq_cst LDAR; store relaxed STR,
            release/seq_cst STLR; fence acquire DMB ISHLD, relaxed nothing, others DMB ISH;
@@ -11,10 +11,10 @@ Clang compile them (https://www.cl.cam.ac.uk/~pes20/cpp/cpp0xmappings.html):
            store release fence rw,w; sw; seq_cst store the same;
            fence acquire fence r,rw, release fence rw,w, acq_rel fence.tso,
            seq_cst fence rw,rw; RMWs amoswap.w/amoadd.w with .aq/.rl/.aqrl.
-
-Returns (litmus text, {asm register name: C register name}).
 """
 import re
+
+import litmus
 from litmus import Unsupported
 
 ORD = r"memory_order_(\w+)"
@@ -30,6 +30,8 @@ STMTS = [
 
 
 def ops(body):
+    """The statements of a thread, as dicts: k is the kind (load, store, xchg,
+    add or fence), o the order, x the location, r the register, v the value."""
     out = []
     for s in filter(None, (x.strip() for x in body.split(";"))):
         for kind, rx in STMTS:
@@ -50,6 +52,10 @@ def ops(body):
 ACQ = {"acquire", "consume", "acq_rel", "seq_cst"}
 REL = {"release", "acq_rel", "seq_cst"}
 
+
+# For each architecture: the code of thread n, whose statements are ops() and
+# whose parameters point to locs. Returns its lines, the initial values of its
+# registers, and {C register: machine register}.
 
 def aarch64(n, code, locs):
     addr = {x: f"X{10 + i}" for i, x in enumerate(locs)}
@@ -120,32 +126,25 @@ def riscv(n, code, locs):
     return lines, init, regs
 
 
-ARCHS = {"aarch64": ("AArch64", aarch64), "x86": ("X86_64", x86), "riscv": ("RISCV", riscv)}
+ARCHS = {  # {name: (herd7's name, how a thread is compiled)}
+    "aarch64": ("AArch64", aarch64),
+    "x86": ("X86_64", x86),
+    "riscv": ("RISCV", riscv),
+}
 
 
 def translate(t, arch):
-    head, fn = ARCHS[arch]
-    cols, inits, names = [], [], {}
-    for n, params, body in t["threads"]:
-        locs = [v for _, v in params]
-        lines, init, regs = fn(n, ops(body), locs)
-        cols.append([f"P{n}"] + lines)
+    """Test t for herd7's model of arch, and {register: its C name}, both as thread:register."""
+    head, compile_thread = ARCHS[arch]
+    columns, inits, names = [], [], {}
+    for n, params, body in t.threads:
+        lines, init, regs = compile_thread(n, ops(body), [v for _, v in params])
+        columns.append([f"P{n}"] + lines)
         if init: inits.append(init)
         for c, a in regs.items(): names[f"{n}:{a}"] = f"{n}:{c}"
-    for var, (_, v) in t["init"].items():
-        if v: inits.append(f"{var}={v};")
-    rows = max(len(c) for c in cols)
-    width = [max(len(x) for x in c) + 1 for c in cols]
-    body = []
-    for i in range(rows):
-        body.append(" " + "|".join(f" {(c[i] if i < len(c) else ''):<{w}}" for c, w in zip(cols, width)) + ";")
-    back = {v: k for k, v in names.items()}
-    obs = []
-    for o in t["observed"]:
-        if ":" in o and o not in back: raise Unsupported(f"register {o} not written")
-        obs.append(back.get(o, o))
-    cond = t["cond"]
-    for c, a in back.items(): cond = re.sub(rf"\b{re.escape(c)}\b", a, cond)
-    text = f"{head} {t['name']}\n{{\n{' '.join(inits)}\n}}\n" + "\n".join(body) + \
-           f"\nlocations [{'; '.join(obs)};]\n{t['kind']} {cond}\n"
-    return text, names
+    registers = {c: a for a, c in names.items()}
+    for o in t.observed:
+        if ":" in o and o not in registers: raise Unsupported(f"register {o} not written")
+    cond = t.cond
+    for c, a in registers.items(): cond = re.sub(rf"\b{re.escape(c)}\b", a, cond)
+    return litmus.assembly(head, t, columns, inits, [registers.get(o, o) for o in t.observed], cond), names

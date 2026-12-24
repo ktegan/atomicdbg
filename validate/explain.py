@@ -8,8 +8,8 @@ The relations come from axioms.py, which shares no code with the runtime.
   validate/explain.py REPORT.json            (adbg check --json)
   validate/explain.py GRAPHS.jsonl --line N  (adbg check --graphs)
 """
-import argparse, json, sys, pathlib
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import argparse, copy, itertools, json, pathlib, sys
+
 import axioms
 
 
@@ -46,7 +46,6 @@ def sync_reason(G, s, d):
 
 def with_fence(g, after, order):
     """g with a fence of `order` inserted right after event `after` in its thread."""
-    import copy
     h = copy.deepcopy(g)
     ev = h["events"]
     k = after + 1
@@ -62,11 +61,10 @@ def with_fence(g, after, order):
 
 
 def strengthenings(g, limit=6):
-    """Changes that make execution g inconsistent with the model: one memory
-    order made stronger or one fence added, or else two such changes in
-    different threads."""
-    import itertools
-    model = g.get("model", "c++")
+    """Changes that rule out the failing execution g, or that remove its data
+    race: one memory order made stronger or one fence added, or else two such
+    changes in different threads."""
+    model, racy = g["base_model"], g["status"] == "data_race"
     up = {"load": ["acquire", "seq_cst"], "store": ["release", "seq_cst"], "rmw": ["acq_rel", "seq_cst"],
           "fence": ["acq_rel", "seq_cst"]}
     rank = {"relaxed": 0, "consume": 1, "acquire": 1, "release": 1, "acq_rel": 2, "seq_cst": 3}
@@ -80,7 +78,6 @@ def strengthenings(g, limit=6):
         h = g
         for kind, i, o in sorted(changes, key=lambda c: -c[1]):  # fences from the end keep indexes valid
             if kind == "order":
-                import copy
                 h = copy.deepcopy(h)
                 h["events"][i]["order"] = o
         for kind, i, o in sorted(changes, key=lambda c: -c[1]):
@@ -88,8 +85,10 @@ def strengthenings(g, limit=6):
         return h
 
     def breaks(changes):
-        probs = [p for p in axioms.Graph(apply(changes)).check(model, "ok") if p["axiom"] != "race"]
-        return probs[0]["message"] if probs else None
+        G = axioms.Graph(apply(changes))
+        problems = [p for p in G.check(model) if p["axiom"] != "race"]
+        if problems: return problems[0]["message"]
+        return "the conflicting accesses are ordered by happens-before" if racy and not G.races() else None
 
     def name(c):
         kind, i, o = c
@@ -121,12 +120,12 @@ MODEL_TEXT = {
 
 def claim(g, out=print):
     """What a passing run establishes, and what it does not cover."""
-    model = g.get("base_model", g.get("model", "rc11"))
+    model = g["base_model"]
     out(f"{g.get('test', '')}: PASS, {g.get('executions', '?')} executions")
     if not g.get("complete"):
         out("  Not exhaustive: the search was stopped, so this shows only that the executions explored pass.")
     else:
-        lim = g.get("limits", [] if g.get("exhaustive") else ["the limits on the PASS line"])
+        lim = g["limits"]
         out(f"  Claim: in every execution allowed by {MODEL_TEXT.get(model, model)}"
             + (", within these limits: " + "; ".join(lim) if lim else "") + ",")
         out("  no assertion fails, no data race on non-atomic data occurs, no thread deadlocks or livelocks.")
@@ -136,22 +135,20 @@ def claim(g, out=print):
     for ig in g.get("ignored", []): out(f"    executions matching --ignore {ig['spec']} ({ig['executions']} skipped)")
     out("    code outside the instrumented sources (libraries linked as they are)")
     out("    inputs and thread counts other than those the test uses")
-    if g.get("outcomes"):
-        out(f"  {len(g['outcomes'])} outcome(s){'' if g.get('outcomes_complete', True) else ' (table full)'}:")
+    if g["outcomes"]:
+        out(f"  {len(g['outcomes'])} outcome(s){'' if g['outcomes_complete'] else ' (table full)'}:")
         for o in g["outcomes"]: out("    " + " ".join(f"{k}={v};" for k, v in o.items()))
 
 
 def explain(g, out=print):
+    """What happened in execution g, of a report or a --graphs file."""
     G = axioms.Graph(g)
     ev = G.ev
     out(f"Execution: {g.get('test', '')} ({g.get('status', '?')}, model {g.get('model', '?')})")
-    by_tid = {}
-    for i, e in enumerate(ev):
-        if e["kind"] in ("start", "end"): continue
-        by_tid.setdefault(e["tid"], []).append(i)
-    for t, evs in sorted(by_tid.items()):
+    for t, evs in sorted(G.threads.items()):
         out(f"  T{t}:")
-        for i in evs: out(f"    {G.label(i)}")
+        for i in evs:
+            if ev[i]["kind"] not in ("start", "end"): out(f"    {G.label(i)}")
     syncs = [(s, d) for s in range(len(ev)) for d in axioms.members(G.sw[s])
              if ev[s]["tid"] != ev[d]["tid"] and d < len(ev)]
     if syncs:
@@ -177,27 +174,32 @@ def explain(g, out=print):
     if g.get("status") != "ok":
         fixes = strengthenings(g)
         if fixes:
-            out("\nChanges that make this execution impossible, each fix on its own (event numbers after\n'then' count an added fence):")
+            out("\nChanges that " + ("remove the data race or " if races else "") + "make this execution impossible, each on its own"
+                "\n(event numbers after 'then' count an added fence):")
             for f in fixes: out(f"  {f}")
-    probs = G.check(g.get("model", "c++"), g.get("status", "ok"))
+    probs = G.check(g["base_model"], g["status"])
     if probs:
         out("\nThis execution breaks the model (a bug in atomicdbg):")
         for p in probs: out(f"  {p['axiom']}: {p['message']}\n      {p['cite']}")
-    return G
+
+
+def explain_report(g):
+    """Explains a report of `adbg check --json`. Exits if there is nothing to explain."""
+    if g.get("kind") != "check": sys.exit("this is not a report of adbg check --json")
+    if g["tests"] > 1: sys.exit(f"explain needs one test: choose one of the {g['tests']} with --test")
+    if g["result"] == "incomplete": sys.exit(f"nothing to explain: every execution was cut off ({g['message']})")
+    if g["result"] == "pass": claim(g)
+    else: explain(g)
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("file")
     ap.add_argument("--line", type=int, default=1, help="execution in a --graphs file (1-based)")
     a = ap.parse_args()
     text = pathlib.Path(a.file).read_text()
-    if a.file.endswith(".jsonl"):
-        g = json.loads(text.splitlines()[a.line - 1])
-    else:
-        g = json.loads(text)
-        g["model"] = g.get("base_model", g.get("model", "c++"))  # hardware names are checked as mca
-    explain(g)
+    if a.file.endswith(".jsonl"): explain(json.loads(text.splitlines()[a.line - 1]))
+    else: explain_report(json.loads(text))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares the exhaustive search with --random on random programs.
 
-usage: sampled.py [--seed N] [--tests N] [--runs N] [--model M] [-j N]
+  validate/sampled.py [--seed N] [--tests N] [--runs N] [--model M] [-j N]
 
 The programs use what herd7 has no counterpart for: locks, semaphores, calls
 that fail or time out, and clocks. A random run ignores what the search has
@@ -9,7 +9,8 @@ seen, so an outcome that only --random finds means the search wrongly skipped
 a state. Exit status 1 if there is one, or if nothing was compared.
 """
 import argparse, concurrent.futures, pathlib, random, sys, tempfile
-import checker
+
+import adbg_run, litmus, verdict
 
 PRELUDE = """#include <atomicdbg.h>
 #include <atomic>
@@ -109,24 +110,28 @@ def main():
         f.write_text(PRELUDE + "".join(program(rng, n) for n in names))
 
         def run(name, *args):
-            res, out, err = checker.check(f, "--test", name, "--model", a.model, "--stale-repeat", 10, *args)
-            if name not in res: sys.exit(f"{name}: no result\n{out}{err}")
-            return res[name]
+            results, output = adbg_run.check(f, "--test", name, "--model", a.model, "--stale-repeat", 10, *args)
+            if name not in results: sys.exit(f"{name}: no result\n{output}")
+            return results[name]
 
         def compare(name):
+            """The outcomes that the search missed, or None if it was not exhaustive."""
             full = run(name, "--bound", -1, "--time", 40)
-            if full["how"] != "exhaustive": return None, f"{name}  not compared: {full['how'] or full['status']}"
-            missed = set(run(name, "--random", a.runs)["outcomes"]) - set(full["outcomes"])
-            return len(missed), f"{name}  {len(full['outcomes'])} outcomes" + "".join(f"\n  MISSED {o}" for o in sorted(missed))
+            if not full.exhaustive:
+                print(f"{name}  not compared: {full.how or full.status}", flush=True)
+                return None
+            missed = run(name, "--random", a.runs).states - full.states
+            print(f"{name}  {len(full.states)} outcomes", flush=True)
+            return sorted(map(litmus.fmt, missed))
 
         run(names[0], "--max-execs", 1)  # compiles the file once
-        with concurrent.futures.ThreadPoolExecutor(a.j) as pool:
-            results = [r for r in pool.map(compare, names) if print(r[1], flush=True) is None]
-        compared = [n for n, _ in results if n is not None]
-        print(f"{len(compared)} of {len(names)} compared, {sum(map(bool, compared))} with missed outcomes")
+        with concurrent.futures.ThreadPoolExecutor(a.j) as pool: missed = dict(zip(names, pool.map(compare, names)))
+        compared = [m for m in missed.values() if m is not None]
         if any(compared): print(f.read_text())
-    sys.exit(any(compared) or not compared)
+        limited = "the search was not exhaustive"
+        return verdict.finish(len(compared), [f"{name}: the search missed {o}" for name, m in missed.items() for o in m or ()],
+                              {limited: len(names) - len(compared)}, allowed=[limited])
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

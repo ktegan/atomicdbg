@@ -19,7 +19,7 @@ pair, half old and half new?
 |---|---|---|
 | C++ | Does the C++20 memory model allow a torn read (or a data race)? | atomicdbg `--model rc11` and `--model c++`; GenMC (RC11); herd7 with the C++20 cat models in `validate/cat/` |
 | Compiler and hardware model | May a conforming compiler, followed by this kind of hardware, produce one? | atomicdbg `--model x86/aarch64/riscv`; herd7's architecture models on the textbook C++-to-assembly mappings (`validate/asm.py`) |
-| Compiled code | Does the code clang 21 actually emits at -O2 allow one, under the vendor's architecture model? | `validate/compiled.py`: clang's assembly run through herd7's AArch64, RISC-V and X86_64 models |
+| Compiled code | Does the code clang 21 actually emits at -O2 allow one, under the vendor's architecture model? | `validate/compiler_diff.py`: clang's assembly run through herd7's AArch64, RISC-V and X86_64 models |
 | Hardware | Does this machine show one? | `adbg stress` on the C file; litmus7 on the litmus tests (x86-64, AMD Ryzen 7 5800H) |
 
 Each layer is weaker than the one above it. If the standard allows a torn
@@ -49,7 +49,7 @@ How these were reached:
 
 - **C++.**
   - C file: atomicdbg `--model rc11` and GenMC v0.20.0 give the same verdict
-    on all ten variants (`validate/cases.py`). atomicdbg's passes are
+    on all ten variants (`validate/genmc_diff.py`). atomicdbg's passes are
     exhaustive up to 2 stale reads in a row in the reader's retry loop.
     GenMC's are unbounded.
   - C file with load buffering: `--model c++` also gives the same verdicts,
@@ -66,7 +66,7 @@ How these were reached:
     `rmw_odd_increment`).
   - x86: atomicdbg allows more than herd7's x86-TSO. The compiler may make
     reorderings that TSO does not.
-- **Compiled code.** `validate/compiled.py --arch A [--cflags=-march=armv8.1-a]
+- **Compiled code.** `validate/compiler_diff.py --arch A [--cflags=-march=armv8.1-a]
   --conditions validate/seqlock`. herd7's verdict on each test's
   condition, for clang 21.1.8 -O2.
 - **Hardware.** litmus7 ran each litmus test 20,000,000 times (gcc -O2,
@@ -168,15 +168,15 @@ this reader and still conform to the standard.
 ## Reproducing
 
 ```
-validate/cases.py examples/seqlock_cases.c                 # atomicdbg vs GenMC
+validate/genmc_diff.py examples/seqlock_cases.c                 # atomicdbg vs GenMC
 ./adbg check examples/seqlock_cases.c --model c++ --bound -1 --fail-if-not-safe
 ./adbg stress examples/seqlock_cases.c --time 10           # this machine
 validate/herd_diff.py --model rc11 --report r.json validate/seqlock
 validate/herd_diff.py --arch aarch64 --report a.json validate/seqlock
 validate/herd_diff.py --arch x86 --report x.json validate/seqlock
 validate/conditions.py r.json a.json x.json                # verdict per model
-validate/compiled.py --arch aarch64 --report a.json --conditions validate/seqlock
-validate/compiled.py --arch aarch64 --cflags=-march=armv8.1-a --report a.json --conditions validate/seqlock
-validate/hw_run.py --report x.json --conditions validate/seqlock
+validate/compiler_diff.py --arch aarch64 --adbg-from a.json --conditions validate/seqlock
+validate/compiler_diff.py --arch aarch64 --cflags=-march=armv8.1-a --adbg-from a.json --conditions validate/seqlock
+validate/hw_run.py --adbg-from x.json --conditions validate/seqlock
 ./adbg explain examples/seqlock_cases.c --test rmw_odd_increment
 ```

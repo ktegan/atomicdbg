@@ -5,7 +5,7 @@
 //
 //   adbg check examples/seqlock_cases.c                       (atomicdbg)
 //   genmc -- -DRUN_CASE=fences_atomic_data examples/seqlock_cases.c  (GenMC)
-//   validate/cases.py examples/seqlock_cases.c   (both, compared with the expectations below)
+//   validate/genmc_diff.py examples/seqlock_cases.c   (both, compared with the expectations below)
 //   adbg stress examples/seqlock_cases.c         (native runs on this machine)
 //
 // Cases not listed pass.

@@ -1,5 +1,5 @@
 // Bugs planted in the promise analysis, to check that the differential tests
-// (validate/fuzz.py) catch analysis bugs. ADBG_ANALYSIS_MUTANT=n plants bug n.
+// (validate/analysis_fuzz.py) catch analysis bugs. ADBG_ANALYSIS_MUTANT=n plants bug n.
 #pragma once
 
 #include <cstdlib>

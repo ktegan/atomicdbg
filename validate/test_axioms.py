@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for axioms.py on hand-built graphs: each axiom accepts a valid
 execution and rejects a broken one."""
-import sys, pathlib
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import sys
+
 import axioms
 
 ADDR = {0: 100, 1: 108, 2: 116}
@@ -39,7 +39,10 @@ def graph(threads, rf=None, mo=None):
 
 
 def axioms_of(g, model="c++", status="ok"):
-    return sorted({p["axiom"] for p in axioms.Graph(g).check(model, status)})
+    G = axioms.Graph(g)
+    first = G.check(model, status)
+    assert first == G.check(model, status), "a second check gives another answer"
+    return sorted({p["axiom"] for p in first})
 
 
 def test():
@@ -157,6 +160,12 @@ def test():
             bad += 1
             print(f"FAIL {name} ({model}): expected {want}, got {got}")
             for p in axioms.Graph(g).check(model): print("   ", p["message"])
+    try:
+        axioms.Graph(g).check("x86")
+        bad += 1
+        print("FAIL a hardware name is not refused: its axioms would be skipped")
+    except ValueError:
+        pass
     print(f"{len(cases)} axiom tests, {bad} problems")
     return bad == 0
 

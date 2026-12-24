@@ -19,23 +19,31 @@ A probe combines:
   nested threads, both in the same function, the read in a callee with the
   write after it returns, the write in the next loop iteration
 
-  hard.py static OUTDIR [--plan write|read|ops|pairs|cover] [--jobs N] [--opt -O0,-O1,-O2] [--mutant N]
-      compile every probe of the plan with the analysis log; report each
-      target's verdict. Plans: write = every write route x R placement (W
-      plain), read = every read route x W placement (R plain), ops = every
-      combination of atomic operations x placements, pairs and cover =
-      covering arrays of all two- and three-way combinations of all factors.
-      --mutant plants an analysis bug (ADBG_ANALYSIS_MUTANT): prunes show
-      that the probes can see it.
-  hard.py dynamic OUTDIR [--plan ...] [--limit N] [--only I,J] [--with VALUES]
-      run probes with and without the analysis (validate/fuzz.py's
-      differential, unbounded): the flow must happen (some outcome has b > 0)
+  analysis_probes.py static OUTDIR [--plan PLAN] [--jobs N] [--opt -O0,-O1,-O2] [--mutant N]
+      compile every probe of the plan with the analysis log. Fails if a target
+      was pruned or has no verdict. --mutant plants an analysis bug (a number
+      of pass/Mutant.h) and fails if no target was pruned: it shows that the
+      probes can see the bug.
+  analysis_probes.py dynamic OUTDIR [--plan PLAN] [--limit N] [--only I,J] [--with VALUES]
+      run probes with and without the analysis (analysis_fuzz.py's
+      differential, unbounded). The flow must happen (some outcome has b > 0)
       and the runs must agree. OUTDIR/done.jsonl records finished probes; a
-      rerun into the same OUTDIR skips them.
-  hard.py print PLAN INDEX       print one probe
-  hard.py count [--plan PLAN]    number of probes in a plan
+      rerun with the same plan skips them.
+  analysis_probes.py print PLAN INDEX    print one probe
+  analysis_probes.py count PLAN          number of probes in a plan
+
+Plans:
+  write      every write route x R placement (W plain)
+  read       every read route x W placement (R plain)
+  ops        every combination of atomic operations x placements
+  pairs      a covering array of all two-way combinations of all factors
+  cover      the same for three-way combinations
+  weird      like pairs, with the rarer routes too (PTR_EXTRA, CONTROL_EXTRA)
+  neighbors  variations of the probes in --seeds FILE, which found bugs
 """
 import argparse, concurrent.futures, itertools, json, os, pathlib, random, re, shutil, subprocess, sys, tempfile, time
+
+import analysis_fuzz, litmus, verdict
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
@@ -105,6 +113,9 @@ PTR_EXTRA = {
 # "thread" marks routes valid only in a thread that is not main (thread
 # exit runs them).
 def control(kind, S, side, K):
+    """Statement S reached by control route `kind`: (declarations, setup,
+    the statement to put in its place). side is "w" for the thread that writes
+    Y, and "r" for the one that reads it. K makes names unique."""
     P = "int a" if side == "w" else "int &b"   # parameter
     PT = "int" if side == "w" else "int &"     # parameter type
     A = "a" if side == "w" else "b"            # argument
@@ -368,7 +379,7 @@ def factors(extra=False):
             "top": list(TOP), "wop": list(WOP), "rop": list(ROP)}
 
 
-SEEDS = []  # factor dicts of probes that found bugs (--seeds FILE), for the neighbors plan
+PLANS = ("write", "read", "ops", "pairs", "cover", "weird", "neighbors")
 
 
 def neighbors(seeds, seed, pairs_per_seed=60):
@@ -388,8 +399,8 @@ def neighbors(seeds, seed, pairs_per_seed=60):
     return out
 
 
-def plan(name, seed=1):
-    """Probe factor dicts of a plan."""
+def plan(name, seed=1, seeds=()):
+    """The factors of each probe of a plan. seeds are those of probes that found bugs, for "neighbors"."""
     plain = {"rplace": "lambda", "wplace": "lambda", "storage": "global", "wctl1": "direct", "wctl2": "direct",
              "wptr": "direct", "rctl1": "direct", "rctl2": "direct", "rptr": "direct"}
     out = []
@@ -410,7 +421,7 @@ def plan(name, seed=1):
     elif name == "pairs":
         out = covering(factors(), 2, seed)
     elif name == "neighbors":
-        out = neighbors(SEEDS, seed)
+        out = neighbors(seeds, seed)
     elif name == "weird":
         out = covering(factors(extra=True), 2, seed)
     return [f for i, f in enumerate(out) if Probe(f, i).valid()]
@@ -457,16 +468,13 @@ def covering(F, t, seed):
 
 # ---------------------------------------------------------------- static
 
-PLUGIN = BUILD / "libAtomicDbgPass.so"
-
-
-def compile_static(src, opt, env):
+def compile_static(src, opt, env, plugin):
     """Analysis verdicts for each source line: {line: set of verdict strings}, or the error."""
     with tempfile.TemporaryDirectory() as d:
         path, log = pathlib.Path(d) / "t.cpp", pathlib.Path(d) / "log"
         path.write_text(src)
         cmd = [CXX, "-std=c++23", "-g", opt, "-fno-discard-value-names", "-DATOMICDBG", "-I", str(ROOT / "include"),
-               f"-fpass-plugin={PLUGIN}", "-c", str(path), "-o", str(pathlib.Path(d) / "t.o")]
+               f"-fpass-plugin={plugin}", "-c", str(path), "-o", str(pathlib.Path(d) / "t.o")]
         r = subprocess.run(cmd, capture_output=True, text=True, env=dict(env, ADBG_ANALYSIS_LOG=str(log)))
         if r.returncode != 0: return None, r.stderr[-4000:]
         v = {}
@@ -476,13 +484,11 @@ def compile_static(src, opt, env):
         return v, ""
 
 
-def run_static(a):
-    global PLUGIN
+def run_static(a, fs):
+    """Compiles the probes with factors fs and checks the analysis log. Returns the exit status."""
     out = pathlib.Path(a.outdir); out.mkdir(parents=True, exist_ok=True)
     # A copy, so that a rebuild during the run does not change or break it.
-    PLUGIN = pathlib.Path(shutil.copy(PLUGIN, out / "plugin.so"))
-    fs = plan(a.plan, a.seed)
-    if a.limit: fs = fs[:a.limit]
+    plugin = pathlib.Path(shutil.copy(BUILD / "libAtomicDbgPass.so", out / "plugin.so"))
     opts = a.opt.split(",")
     env = os.environ.copy()
     if a.mutant: env["ADBG_ANALYSIS_MUTANT"] = str(a.mutant)
@@ -510,7 +516,7 @@ def run_static(a):
         opt, start, group = b
         probes = [Probe(f, start + j) for j, f in enumerate(group)]
         src, targets = render_file(probes)
-        v, err = compile_static(src, opt, env)
+        v, err = compile_static(src, opt, env, plugin)
         return opt, start, group, probes, src, targets, v, err
 
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
@@ -546,17 +552,18 @@ def run_static(a):
                    "unknown_reasons": dict(sorted(reasons.items(), key=lambda x: -x[1])), "bugs": bugs[:200]}
             (out / "static.json").write_text(json.dumps(rep, indent=1))
             print(f"{time.time() - t0:7.0f}s {stats}", flush=True)
-    return stats
+    problems = [] if a.mutant else [f"pruned: probe {b['index']} at {b['opt']}: {out}/bug_{b['opt']}_{b['index']}.cpp" for b in bugs]
+    if a.mutant and not bugs: problems.append(f"no probe shows planted bug {a.mutant}")
+    if stats["build_errors"]: problems.append(f"{stats['build_errors']} files did not build: {out}/build_error_*")
+    if stats["missing"]: problems.append(f"{stats['missing']} targets have no verdict")
+    return verdict.finish(stats["probes"] - stats["missing"], problems)
 
 
 # ---------------------------------------------------------------- dynamic
 
-def run_dynamic(a):
-    sys.path.insert(0, str(ROOT / "validate"))
-    import fuzz
+def run_dynamic(a, fs):
+    """Runs the probes with factors fs with and without the analysis. Returns the exit status."""
     out = pathlib.Path(a.outdir); out.mkdir(parents=True, exist_ok=True)
-    fs = plan(a.plan, a.seed)
-    if a.limit: fs = fs[:a.limit]
     stats = {"probes": 0, "same": 0, "flow_seen": 0, "no_flow": [], "diffs": [], "inconclusive": 0, "fail": {}, "errors": 0}
     t0 = time.time()
     todo = [int(x) for x in a.only.split(",")] if a.only else range(len(fs))
@@ -577,9 +584,12 @@ def run_dynamic(a):
             if t["flow"]: stats["flow_seen"] += 1
             else: stats["no_flow"].append({"index": i, "factors": fs[i], "outcomes": t["outcomes"]})
     journal = out / "done.jsonl"
-    done = set()
-    if journal.exists():
-        for l in journal.read_text().splitlines():
+    done, plan_id = set(), {"plan": a.plan, "seed": a.seed}
+    if not journal.exists(): journal.write_text(json.dumps(plan_id) + "\n")
+    else:
+        first, *records = journal.read_text().splitlines()
+        if json.loads(first) != plan_id: sys.exit(f"{journal} is from another plan: {first}")
+        for l in records:
             try: r = json.loads(l)
             except ValueError: continue  # a line cut off by a restart
             if r["index"] not in done: done.add(r["index"]); account(r)
@@ -591,21 +601,21 @@ def run_dynamic(a):
         path = out / "work" / f"p{i}.cpp"
         path.parent.mkdir(exist_ok=True)
         path.write_text(src)
-        res, diffs, outs = fuzz.differential(path, ["--bound", "-1", "--max-execs", "200000", "--timeout", "120"], os.environ.copy(), a.timeout)
-        return i, path, res, diffs, outs
+        return i, path, *analysis_fuzz.differential(path, ["--bound", "-1", "--max-execs", "200000", "--timeout", "120"], timeout=a.timeout)
 
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex, journal.open("a") as jf:
-        for i, path, res, diffs, outs in ex.map(one, todo):
-            rec = {"index": i, "error": res is None or (not res and not diffs), "diffs": diffs or [], "tests": []}
+        for i, path, res, outs in ex.map(one, todo):
+            diffs = {t: c.difference for t, c in (res or {}).items() if c.difference}
+            rec = {"index": i, "error": not res, "diffs": diffs, "tests": []}
             if rec["error"]:
                 (out / f"error_{i}.txt").write_text(str(outs[0])[-4000:] + "\n----\n" + str(outs[1])[-4000:])
             else:
                 if diffs: (out / f"diff_{i}.txt").write_text(str(outs[0])[-6000:] + "\n----\n" + str(outs[1])[-6000:])
-                for t, r in res.items():
-                    s = r.get("slow", {})
-                    rec["tests"].append({"inconclusive": bool(r.get("inconclusive")), "status": s.get("status"),
-                                         "flow": any(re.search(r"\bbt?=[12]\b", o) for o in s.get("outcomes", [])),
-                                         "outcomes": s.get("outcomes", [])})
+                for c in res.values():
+                    states = c.slow.states if c.slow else ()
+                    rec["tests"].append({"inconclusive": bool(c.inconclusive), "status": c.slow and c.slow.status,
+                                         "flow": any(name in ("b", "bt") and value > 0 for s in states for name, value in s),
+                                         "outcomes": sorted(map(litmus.fmt, states))})
             keep = bool(diffs) or any(t["status"] != "ok" and not t["inconclusive"] for t in rec["tests"])
             if path.exists() and not keep and not rec["error"]: path.unlink()
             jf.write(json.dumps(rec) + "\n"); jf.flush()
@@ -614,40 +624,47 @@ def run_dynamic(a):
             print(f"{time.time() - t0:7.0f}s probes {stats['probes']} same {stats['same']} flow {stats['flow_seen']} "
                   f"diffs {len(stats['diffs'])} noflow {len(stats['no_flow'])} errors {stats['errors']}", flush=True)
     (out / "dynamic.json").write_text(json.dumps(dict(stats, elapsed_s=round(time.time() - t0)), indent=1))
-    print(f"done: probes {stats['probes']} same {stats['same']} flow {stats['flow_seen']} diffs {len(stats['diffs'])} "
-          f"noflow {len(stats['no_flow'])} errors {stats['errors']}", flush=True)
-    return stats
+    problems = [f"probe {d['index']}: {why}" for d in stats["diffs"] for why in d["diff"].values()]
+    problems += [f"probe {d['index']}: W never reads what R wrote" for d in stats["no_flow"]]
+    problems += [f"probe {i}: {status}" for status, probes in stats["fail"].items() for i in probes]
+    if stats["errors"]: problems.append(f"{stats['errors']} probes did not build or finish: {out}/error_*.txt")
+    inconclusive = "the search was cut off"
+    return verdict.finish(stats["same"], problems, {inconclusive: stats["inconclusive"]}, allowed=[inconclusive])
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("mode", choices=["static", "dynamic", "print", "count"])
-    p.add_argument("outdir", nargs="?")
-    p.add_argument("index", nargs="?", type=int)
-    p.add_argument("--plan", default="write")
-    p.add_argument("--seeds", help="JSON list of factor dicts, for --plan neighbors")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="mode", required=True)
+    modes = {name: sub.add_parser(name) for name in ("static", "dynamic", "print", "count")}
+    for name in ("static", "dynamic"):
+        p = modes[name]
+        p.add_argument("outdir")
+        p.add_argument("--plan", choices=PLANS, default="write")
+        p.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+        p.add_argument("--limit", type=int, help="only the first N probes")
+    for name in ("print", "count"): modes[name].add_argument("plan", choices=PLANS)
+    modes["print"].add_argument("index", type=int)
+    for p in modes.values():
+        p.add_argument("--seed", type=int, default=1)
+        p.add_argument("--seeds", metavar="FILE", help="JSON list of factor dicts, for the plan neighbors")
+    p = modes["static"]
     p.add_argument("--opt", default="-O0")
-    p.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
-    p.add_argument("--batch", type=int, default=60)
-    p.add_argument("--limit", type=int, default=0)
-    p.add_argument("--only", help="comma-separated probe indices (dynamic)")
-    p.add_argument("--with", dest="with_values", metavar="VALUES",
-                   help="only probes with one of these comma-separated factor values (dynamic)")
-    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--batch", type=int, default=60, help="probes per file")
     p.add_argument("--mutant", type=int, default=0)
+    p = modes["dynamic"]
+    p.add_argument("--only", help="comma-separated probe indices")
+    p.add_argument("--with", dest="with_values", metavar="VALUES", help="only probes with one of these comma-separated factor values")
     p.add_argument("--timeout", type=int, default=600)
-    a = p.parse_args()
-    if a.seeds: SEEDS.extend(json.loads(pathlib.Path(a.seeds).read_text()))
+    a = ap.parse_args()
+    if a.plan == "neighbors" and not a.seeds: ap.error("the plan neighbors needs --seeds")
+    probes = plan(a.plan, a.seed, json.loads(pathlib.Path(a.seeds).read_text()) if a.seeds else ())
     if a.mode == "count":
-        print(len(plan(a.plan, a.seed)))
+        print(len(probes))
     elif a.mode == "print":
-        fs = plan(a.outdir, a.seed)
-        print(render_file([Probe(fs[a.index], a.index)])[0])
-    elif a.mode == "static":
-        run_static(a)
+        print(render_file([Probe(probes[a.index], a.index)])[0])
     else:
-        run_dynamic(a)
+        return (run_static if a.mode == "static" else run_dynamic)(a, probes[:a.limit])
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
