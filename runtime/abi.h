@@ -38,7 +38,8 @@ void __adbg_write(void *p, uint64_t n, void *in, const char *src);
 void __adbg_write_nt(void *p, uint64_t n, void *in, const char *src); // non-temporal
 void __adbg_memcpy(void *dst, void *from, uint64_t n, int shared, const char *src);
 void __adbg_memset(void *dst, int v, uint64_t n, const char *src);
-void __adbg_access(void *p, uint64_t n, int write, const char *src); // the call itself does the access
+// The call itself does the access. racy: names it if it is in a racy scope.
+void __adbg_access(void *p, uint64_t n, int write, const char *racy, const char *src);
 
 // The call at src to the function callee (null: an intrinsic or assembly) may
 // read, and if `writes` write, the object at p (null: any memory). The

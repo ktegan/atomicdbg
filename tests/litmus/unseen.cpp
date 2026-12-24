@@ -11,6 +11,9 @@
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
+#ifdef __x86_64__
+#include <immintrin.h>
+#endif
 
 constexpr auto RLX = std::memory_order_relaxed;
 static char text[64];
@@ -41,7 +44,32 @@ ADBG_TEST(strcpy_reads) {
 // expect strchr_reads: data_race
 ADBG_TEST(strchr_reads) { together([] { text[0] = 1; }, [] { sink = strchr(text, 'x') != nullptr; }); }
 
+// A struct passed by value is copied by the call itself, without a load.
+struct Big { long a[8]; };
+static Big big;
+[[gnu::noinline]] static long last(Big b) { return b.a[7]; }
+// args byval_reads: --opt -O1
+// expect byval_reads: data_race
+ADBG_TEST(byval_reads) { together([] { big.a[7] = 1; }, [] { sink = last(big); }); }
+
+// What strcpy wrote is the newest value for the racy scope that follows.
+// expect strcpy_then_racy_read: exhaustive
+ADBG_TEST(strcpy_then_racy_read) {
+  auto racyCopy = [] { adbg::RacyScope r; char b[8]; memcpy(b, text, 8); return b[0]; };
+  (void)racyCopy();
+  std::thread([] { strcpy(text, hello); }).join();
+  ADBG_ASSERT(racyCopy() == 'h');
+  std::thread([] { adbg::RacyScope r; strcpy(text, "x"); }).join();
+  ADBG_ASSERT(racyCopy() == 'x');
+}
+
 // ---- not modelled: the result is not exhaustive
+// In a racy scope, memcmp sees only the newest bytes.
+// expect racy_memcmp: bounded
+// args racy_memcmp: --bound -1
+ADBG_TEST(racy_memcmp) {
+  together([] { adbg::RacyScope r; memcpy(text, "abcdefgh", 8); }, [] { adbg::RacyScope r; sink = memcmp(text, hello, 5); });
+}
 // expect sprintf_writes: bounded
 ADBG_TEST(sprintf_writes) { together([] { sprintf(text, "%d", 3); }, [] { sink = text[0]; }); }
 // args sprintf_writes: --bound -1
@@ -58,6 +86,17 @@ ADBG_TEST(map_insert) {
   together([&] { m[3] = 3; }, [&] { sink = m.count(1); });
 }
 #ifdef __x86_64__
+// A gather whose addresses are all in the index vector.
+// expect gather_null: bounded
+// args gather_null: --bound -1
+[[gnu::target("avx2")]] static int gatherNull(int *p) {
+  __m256i at = _mm256_setr_epi64x((long)p, (long)(p + 1), (long)(p + 2), (long)(p + 3));
+  return _mm_cvtsi128_si32(_mm256_i64gather_epi32(nullptr, at, 1));
+}
+ADBG_TEST(gather_null) {
+  static int x[4];
+  together([] { x[3] = 1; }, [] { sink = gatherNull(x); });
+}
 // expect asm_store: bounded
 // args asm_store: --bound -1
 ADBG_TEST(asm_store) {

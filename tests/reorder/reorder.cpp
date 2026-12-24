@@ -358,3 +358,33 @@ struct HasLambda {
     v.store(2, memory_order_relaxed); // @tl2
   }
 };
+
+// Fences and atomics that are builtins or free functions.
+// reorder builtin_fence: bf1 bf2 fixed
+void builtin_fence() {
+  x.store(1, memory_order_relaxed); // @bf1
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  (void)y.load(memory_order_relaxed); // @bf2
+}
+// reorder sync_fence: sf1 sf2 fixed
+void sync_fence() {
+  x.store(1, memory_order_relaxed); // @sf1
+  __sync_synchronize();
+  (void)y.load(memory_order_relaxed); // @sf2
+}
+// reorder sync_lock: sl1 sl2 fixed
+// reorder sync_lock: sl2 sl3 fixed
+int word;
+void sync_lock() {
+  while (__sync_lock_test_and_set(&word, 1)) {} // @sl1
+  data[0] = 1; // @sl2
+  __sync_lock_release(&word); // @sl3
+}
+// reorder free_flag: ff1 ff2 fixed
+// reorder free_flag: ff2 ff3 fixed
+atomic_flag flag;
+void free_flag() {
+  atomic_flag_test_and_set_explicit(&flag, memory_order_acquire); // @ff1
+  data[0] = 1; // @ff2
+  atomic_flag_clear_explicit(&flag, memory_order_release); // @ff3
+}

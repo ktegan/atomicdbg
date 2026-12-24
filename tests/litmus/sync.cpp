@@ -1,6 +1,7 @@
 // Mutexes, condition variables and spinlocks protecting plain data.
 #include <atomic>
 #include <condition_variable>
+#include <future>
 #include <mutex>
 #include <pthread.h>
 #include <thread>
@@ -163,4 +164,15 @@ ADBG_TEST(thread_results) {
   pthread_join(s, &a);
   pthread_join(t, &b);
   ADBG_ASSERT((long)a == 6 && (long)b == 7 && ended == 22 && mine == 40, "results, destructors or thread_local");
+}
+
+// While there is one thread, shared_ptr reads both of its counts with one
+// load and updates them with plain writes. Later it updates each atomically.
+// expect task_in_thread: bounded
+ADBG_TEST(task_in_thread) {
+  std::packaged_task<int()> task([] { return 3; });
+  auto f = task.get_future();
+  std::thread t(std::move(task));
+  ADBG_ASSERT(f.get() == 3);
+  t.join();
 }

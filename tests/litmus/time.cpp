@@ -75,3 +75,28 @@ ADBG_TEST(sleep_is_no_order) {
   t.join();
   ADBG_REACHABLE(r == 0, "the other thread was slower");
 }
+
+// A wait also times out while another thread loops and counts its passes.
+ADBG_TEST(sleep_beside_counting_loop) {
+  atomic<int> go{0}, n{0};
+  thread t([&] { while (!go.load()) n.fetch_add(1); });
+  this_thread::sleep_for(1s);
+  go.store(1);
+  t.join();
+}
+
+ADBG_TEST(timeout_beside_counting_loop) {
+  atomic<int> go{0}, n{0};
+  sem_t s;
+  sem_init(&s, 0, 0);
+  thread t([&] {
+    while (!go.load()) n.fetch_add(1);
+    sem_post(&s);
+  });
+  timespec at;
+  clock_gettime(CLOCK_REALTIME, &at);
+  ++at.tv_sec;
+  ADBG_ASSERT(sem_timedwait(&s, &at) == -1 && errno == ETIMEDOUT);
+  go.store(1);
+  t.join();
+}

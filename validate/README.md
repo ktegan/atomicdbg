@@ -15,7 +15,7 @@ answers a different question:
 | `nt_stress.cpp` | does a seqlock that streams its payload with non-temporal stores tear here, and does SFENCE stop it? | the program, compiled by clang -O2 and run natively |
 | `analysis_fuzz.py` | does the promise analysis change the result on generated programs? Do the generated programs catch planted bugs in it? | atomicdbg without the analysis |
 | `analysis_probes.py` | does the promise analysis ever clear a read that a later write depends on? | generated programs with a known dependency |
-| `sampled.py` | does the search skip an outcome of locks, semaphores, timeouts or clocks? | random runs, which do not use what the search has seen |
+| `sampled.py` | does the search skip an outcome or a failure of locks, semaphores, condition variables, futexes, timeouts, clocks, loops or accesses of two sizes? | random runs, which do not use what the search has seen |
 | `test_axioms.py` | does `axioms.py` reject executions that break each axiom? | hand-written executions |
 
 | `test_checks.py` | do the checks above recognize each kind of difference? | hand-written results |

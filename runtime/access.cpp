@@ -58,10 +58,12 @@ struct Shadow {
 };
 static std::unordered_map<uintptr_t, Shadow> shadows; // by address of the byte
 
-// Calls of unseenCall in this execution: the latest of each thread per object.
+// Calls of unseenCall and unseenRacy in this execution: the latest of each
+// thread per object.
 struct Unseen {
-  uintptr_t begin, end; // the object
+  uintptr_t begin, end; // the object, or the bytes accessed
   uintptr_t at;         // the address passed
+  bool racy;
   int tid;
   uint32_t clk;
   bool writes;
@@ -71,6 +73,7 @@ struct Unseen {
   // two are ordered.
   bool meets(uintptr_t b, const Shadow::Access &x, bool ordered) const {
     if (b < begin || b >= end || x.tid < 0 || x.tid == tid) return false;
+    if (racy) return !ordered && (writes || x.kind == AtomicWrite || x.kind == PlainWrite);
     if (x.kind == AtomicWrite || x.kind == AtomicRead) return !at || (b >= at && b < at + 8);
     return !ordered && conflict(writes ? PlainWrite : PlainRead, x.kind);
   }
@@ -81,13 +84,10 @@ struct Unseen {
 };
 static std::vector<Unseen> unseenCalls;
 
-void unseenCall(uintptr_t a, bool writes, const char *what, const char *src) {
-  Thread &t = *self;
-  auto [begin, end] = a ? heapBlock(a) : std::pair<uintptr_t, uintptr_t>{0, UINTPTR_MAX};
-  if (begin == end) std::tie(begin, end) = namedObject(a);
-  const Unseen u{begin, end, a, t.id, t.clock(), writes, what, src};
+static void addUnseen(const Unseen &u) {
+  const uintptr_t begin = u.begin, end = u.end;
   auto check = [&](uintptr_t b, const Shadow &s) {
-    auto meets = [&](const Shadow::Access &x) { return u.meets(b, x, x.tid >= 0 && x.clk <= t.vc.c[x.tid]); };
+    auto meets = [&](const Shadow::Access &x) { return u.meets(b, x, x.tid >= 0 && x.clk <= self->vc.c[x.tid]); };
     if (meets(s.write) || std::any_of(s.others.begin(), s.others.end(), meets)) u.note();
   };
   if (end - begin > shadows.size())
@@ -96,10 +96,20 @@ void unseenCall(uintptr_t a, bool writes, const char *what, const char *src) {
     for (uintptr_t b = begin; b < end; ++b)
       if (auto it = shadows.find(b); it != shadows.end()) check(b, it->second);
   auto it = std::find_if(unseenCalls.begin(), unseenCalls.end(), [&](const Unseen &x) {
-    return x.tid == u.tid && x.at == u.at && x.what == u.what && x.writes == u.writes;
+    return x.tid == u.tid && x.at == u.at && x.end == u.end && x.what == u.what && x.writes == u.writes;
   });
   if (it == unseenCalls.end()) unseenCalls.push_back(u);
   else *it = u;
+}
+
+void unseenCall(uintptr_t a, bool writes, const char *what, const char *src) {
+  auto [begin, end] = a ? heapBlock(a) : std::pair<uintptr_t, uintptr_t>{0, UINTPTR_MAX};
+  if (begin == end) std::tie(begin, end) = namedObject(a);
+  addUnseen({begin, end, a, false, self->id, self->clock(), writes, what, src});
+}
+
+void unseenRacy(uintptr_t a, uint64_t n, bool writes, const char *what, const char *src) {
+  addUnseen({a, a + n, a, true, self->id, self->clock(), writes, what, src});
 }
 
 // See access in access.h.

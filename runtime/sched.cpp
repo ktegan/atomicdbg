@@ -87,12 +87,12 @@ static int alternatives(Alt (&alts)[kMaxThreads]) {
   // A spinning thread yields. One that changes something may also go on.
   for (int i = 0; i < nthreads; ++i)
     if (mayRun(i) && T[i]->st == Runnable && T[i]->spin.kind == Spin::Yield && affordable(T[i]->spin.continued)) alts[n++] = {i, Alt::Spinner, true};
-  if (!ready && n) return 0;
+  int before = n;
   // A wait with a deadline may time out: for free if no thread can run.
   bool free = !ready;
   for (int i = 0; i < nthreads; ++i)
     if (mayRun(i) && T[i]->st == Blocked && T[i]->wait.timed && (free || affordable(T[i]->timeouts))) alts[n++] = {i, Alt::Timeout, !free};
-  return n;
+  return ready || n > before ? n : 0;
 }
 
 // Only spinning threads remain: lets each go round again. It is a livelock once

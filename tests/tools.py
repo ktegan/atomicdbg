@@ -240,13 +240,15 @@ def results_per_test():
 
 
 def reorder_input():
-    # C files are analysed; a file that does not compile is an error
+    # C files and generic lambdas are analysed; a file that does not compile is an error
     c = "#include <stdatomic.h>\natomic_int f; int d;\nvoid w(void) { d = 1; atomic_store_explicit(&f, 1, memory_order_release); f = 2; }\n"
-    with sources(w__c=c, bad__cpp='#include "missing.h"\nint x;\n') as d:
+    generic = "#include <atomic>\nstd::atomic<int> x;\nvoid f() { [](auto &a) { a.store(1, std::memory_order_release); }(x); }\n"
+    with sources(w__c=c, g__cpp=generic, bad__cpp='#include "missing.h"\nint x;\n') as d:
         rc, out = adbg("reorder", d / "w.c")
+        lam = adbg("reorder", d / "g.cpp")[1]
         bad, why = adbg("reorder", d / "bad.cpp")
-        return (rc == 0 and "store release  f" in out and "store seq_cst (operator=)  f" in out
-                and bad == 1 and "'missing.h' file not found" in why), out + why
+        return ("lambda at line 3" in lam and rc == 0 and "store release  f" in out and "store seq_cst (operator=)  f" in out
+                and bad == 1 and "'missing.h' file not found" in why), out + lam + why
 
 
 def stress_thread_exit():

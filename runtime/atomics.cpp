@@ -12,6 +12,7 @@
 #include "symbols.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <malloc.h>
 #include <utility>
@@ -115,8 +116,8 @@ static uint64_t rmwApply(int op, uint64_t old, uint64_t v, int n) {
   case RmwUMin: return mask(old, n) < mask(v, n) ? old : v;
   case RmwFAdd: return fp([](auto a, auto b) { return a + b; });
   case RmwFSub: return fp([](auto a, auto b) { return a - b; });
-  case RmwFMax: return fp([](auto a, auto b) { return a > b ? a : b; });
-  case RmwFMin: return fp([](auto a, auto b) { return a < b ? a : b; });
+  case RmwFMax: return fp([](auto a, auto b) { return std::fmax(a, b); });
+  case RmwFMin: return fp([](auto a, auto b) { return std::fmin(a, b); });
   }
   fail(StError, nullptr, "unsupported atomic read-modify-write operation %d", op);
 }
@@ -300,9 +301,10 @@ void __adbg_memset(void *dst, int v, uint64_t n, const char *src) {
 }
 
 // A plain read or write of a range, without the data (e.g. by strlen).
-void __adbg_access(void *p, uint64_t n, int write, const char *src) {
-  if (!instrumented() || !n || self->racyDepth) return;
+void __adbg_access(void *p, uint64_t n, int write, const char *racy, const char *src) {
+  if (!instrumented() || !n) return;
   ntBefore((uintptr_t)p, n);
+  if (self->racyDepth) return unseenRacy((uintptr_t)p, n, write, racy, src);
   hbPre(src);
   if (write) unseenWrite((uintptr_t)p, n, src);
   else access((uintptr_t)p, n, false, false, src);

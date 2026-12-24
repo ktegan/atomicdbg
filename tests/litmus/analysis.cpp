@@ -3,6 +3,7 @@
 // and variables, because the analysis merges the callers of a function.
 #include <atomicdbg.h>
 #include <atomic>
+#include <cstdlib>
 #include <pthread.h>
 
 constexpr auto rlx = std::memory_order_relaxed;
@@ -38,3 +39,49 @@ ADBG_TEST(join_by_pointer_cxx) {
   }, nullptr);
   pthread_join(a, nullptr), pthread_join(b, nullptr);
 }
+
+// Load buffering in which the second store goes through what `address`
+// returns: x<N>, by way of arithmetic on pointers.
+template <int N, class F> void throughPointer(F address) {
+  x<N> = 0, y<N> = 0;
+  pthread_t t;
+  pthread_create(&t, nullptr, [](void *p) -> void * {
+    (void)y<N>.load(rlx);
+    (*(F *)p)()->store(1, rlx);
+    return nullptr;
+  }, &address);
+  (void)x<N>.load(rlx);
+  y<N>.store(1, rlx);
+  pthread_join(t, nullptr);
+}
+using Atomic = std::atomic<int>;
+static Atomic other;
+
+// expect pointer_fetch_add_cxx: exhaustive
+// args pointer_fetch_add_cxx: --model c++ --bound -1
+ADBG_TEST(pointer_fetch_add_cxx) {
+  throughPointer<2>([] {
+    static Atomic *const both[] = {&other, &x<2>};
+    Atomic *const *p = both;
+    __atomic_fetch_add(&p, sizeof *p, __ATOMIC_RELAXED);
+    return *p;
+  });
+}
+// expect integer_intrinsic_cxx: exhaustive
+// args integer_intrinsic_cxx: --model c++ --bound -1
+ADBG_TEST(integer_intrinsic_cxx) {
+  throughPointer<3>([] {
+    uintptr_t a = (uintptr_t)&other;
+    if (__builtin_add_overflow((uintptr_t)&x<3>, (uintptr_t)0, &a)) abort();
+    return (Atomic *)a;
+  });
+}
+// The dynamic loader picks the function.
+extern "C" {
+static void storeX() { x<4>.store(1, rlx); }
+[[gnu::used]] void (*pickStore())() { return storeX; }
+void picked() __attribute__((ifunc("pickStore")));
+}
+// expect ifunc_cxx: exhaustive
+// args ifunc_cxx: --model c++ --bound -1
+ADBG_TEST(ifunc_cxx) { throughPointer<4>([] { picked(); return &other; }); }

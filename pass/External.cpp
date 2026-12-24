@@ -260,8 +260,10 @@ void Externals::intrinsic(External &X, const CallBase &CB, const Function &F) {
   case Intrinsic::threadlocal_address:
   case Intrinsic::launder_invariant_group:
   case Intrinsic::strip_invariant_group:
-  case Intrinsic::ptrmask:
     X.kind = External::ReturnsArg;
+    break;
+  case Intrinsic::ptrmask:
+    X.kind = External::ReturnsInto;
     break;
   case Intrinsic::vastart:
   case Intrinsic::vacopy:

@@ -646,15 +646,23 @@ private:
     FunctionDecl *D = C->getDirectCallee();
     if (!D || !D->getIdentifier()) return;
     StringRef N = D->getName();
-    if (N == "atomic_thread_fence" && C->getNumArgs() == 1) {
+    if (N.ends_with("atomic_thread_fence") && C->getNumArgs() == 1) { // also __c11_ and __
       Op o = base(C, Kind::Fence);
       o.what = "atomic_thread_fence";
       setOrder(o, orderArg(C->getArg(0), Kind::Fence, C));
       add(o);
+    } else if (N == "_mm_mfence" || N == "__builtin_ia32_mfence" || N == "__sync_synchronize") {
+      Op o = base(C, Kind::Fence);
+      o.what = N.str();
+      setOrder(o, "seq_cst");
+      add(o);
+    } else if (N.starts_with("__sync_") && C->getNumArgs() >= 1) {
+      visitSync(C, N);
     } else if (N.starts_with("atomic_") && C->getNumArgs() >= 1 && C->getArg(0)->getType()->isPointerType() &&
                isAtomicType(C->getArg(0)->getType()->getPointeeType())) {
       StringRef M = N.drop_front(7);
       M.consume_back("_explicit");
+      M.consume_front("flag_");
       Expr *Obj = C->getArg(0)->IgnoreImpCasts();
       if (auto *U = dyn_cast<UnaryOperator>(Obj); U && U->getOpcode() == UO_AddrOf) Obj = U->getSubExpr();
       std::vector<Expr *> args(C->arg_begin() + 1, C->arg_end());
@@ -679,6 +687,21 @@ private:
     } else {
       inlineCall(C, D, nullptr, {C->getArgs(), C->getNumArgs()});
     }
+  }
+
+  // GCC's older builtins, such as __sync_fetch_and_add. All are seq_cst but
+  // the two for a lock.
+  void visitSync(CallExpr *C, StringRef N) {
+    bool release = N.starts_with("__sync_lock_release");
+    Op o = base(C, release ? Kind::Store : Kind::Rmw);
+    o.atomic = true;
+    o.what = N.str();
+    Expr *P = C->getArg(0)->IgnoreParenImpCasts();
+    o.loc = pointeeText(P, true);
+    o.object = object(derefKey(P));
+    setOrder(o, release ? "release" : N.starts_with("__sync_lock_test_and_set") ? "acquire" : "seq_cst");
+    if (N.contains("compare_and_swap")) o.mayFail = true, o.rel = false;
+    push(o, C);
   }
 
   // A function to inline: its object's key, and the sharedness of the
@@ -855,10 +878,15 @@ public:
 
   bool VisitLambdaExpr(LambdaExpr *L) {
     CXXMethodDecl *M = L->getCallOperator();
-    if (!M || !M->getBody() || M->isDependentContext()) return true;
+    if (!M) return true;
     SourceManager &SM = Ctx.getSourceManager();
-    unsigned line = SM.getExpansionLineNumber(SM.getExpansionLoc(L->getBeginLoc()));
-    analyze(M, M->getBody(), "lambda at line " + std::to_string(line));
+    std::string name = "lambda at line " + std::to_string(SM.getExpansionLineNumber(SM.getExpansionLoc(L->getBeginLoc())));
+    auto visit = [&](FunctionDecl *D) {
+      if (D->getBody() && !D->isDependentContext()) analyze(D, D->getBody(), name);
+    };
+    visit(M);
+    if (FunctionTemplateDecl *Generic = M->getDescribedFunctionTemplate())
+      for (FunctionDecl *D : Generic->specializations()) visit(D);
     return true;
   }
 };

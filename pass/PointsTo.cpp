@@ -98,6 +98,7 @@ Pts PointsTo::constPts(const Constant *C) {
   if (auto *F = dyn_cast<Function>(C)) return {{obj(Object::Func, F), 0}};
   if (auto *G = dyn_cast<GlobalVariable>(C)) return {{obj(Object::Global, G), 0}};
   if (auto *GA = dyn_cast<GlobalAlias>(C)) return constPts(GA->getAliasee());
+  if (isa<GlobalIFunc>(C)) return unknownPts("ifunc " + C->getName().str());
   if (isa<ConstantData>(C) || isa<BlockAddress>(C)) return {};
   if (auto *CE = dyn_cast<ConstantExpr>(C)) {
     if (auto *G = dyn_cast<GEPOperator>(CE)) {
@@ -278,7 +279,10 @@ void PointsTo::externalCall(const CallBase &CB, const Function &F) {
   auto arg = [&](unsigned i) { return pts(CB.getArgOperand(i)); };
   switch (X.kind) {
   case External::Unknown: return unknownCall(CB, X.what);
-  case External::None: return;
+  case External::None:
+    if (F.isIntrinsic() && !CB.getType()->isVoidTy()) // arithmetic on integers that hold pointers
+      for (const Use &A : CB.args()) add(&CB, shift(pts(A.get()), AnyOffset));
+    return;
   case External::ReturnsArg: return add(&CB, arg(0));
   case External::ReturnsInto: return add(&CB, shift(arg(0), AnyOffset));
   case External::Copies: {
@@ -404,8 +408,10 @@ void PointsTo::step(const Instruction &I) {
     uint64_t n = DL.getTypeStoreSize(R->getType());
     Pts v = pts(R->getValOperand());
     for (Cell c : pts(R->getPointerOperand())) {
-      add(&I, load(c, n));
-      store(c, n, v);
+      Pts old = load(c, n);
+      add(&I, old);
+      if (R->getOperation() == AtomicRMWInst::Xchg) store(c, n, v);
+      else store(c, n, shift(v, AnyOffset)), store(c, n, shift(old, AnyOffset));
     }
     return;
   }

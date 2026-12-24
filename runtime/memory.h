@@ -24,6 +24,7 @@ struct WriteRec {
   VC dep;             // events the value may depend on (see Thread::dep)
   int relEv = -1;     // event providing the release (for sw edges)
   bool rmwTaken = false; // an RMW read it: no other RMW may
+  bool plain = false;    // the initial value, or not written by an atomic or racy access
   int ev = -1;
 };
 

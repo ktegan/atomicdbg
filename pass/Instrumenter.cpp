@@ -231,6 +231,13 @@ private:
     return !isLibraryObject(A) && Shared.mayBeShared(A);
   }
 
+  // Whether argument i of an intrinsic such as a gather holds several
+  // pointers, or is a null base to which others are added.
+  static bool hidesPointers(const CallBase &CB, unsigned i) {
+    const Value *A = CB.getArgOperand(i);
+    return isa<IntrinsicInst>(CB) && (A->getType()->isPtrOrPtrVectorTy() && (A->getType()->isVectorTy() || isa<ConstantPointerNull>(A)));
+  }
+
   // One of libstdc++'s own variables, such as std::cout.
   static bool isLibraryObject(const Value *P) {
     auto *G = dyn_cast<GlobalVariable>(getUnderlyingObject(P, 16));
@@ -242,11 +249,13 @@ private:
     if (X.seen) return false;
     if (CB.isInlineAsm()) return true;
     for (unsigned i = 0; i < CB.arg_size(); ++i)
-      if (touchesShared(CB, X, i)) return true;
+      if (touchesShared(CB, X, i) || (!X.effectsKnown && hidesPointers(CB, i))) return true;
     return false;
   }
 
   bool wantedCall(const CallBase &CB) {
+    for (unsigned i = 0; i < CB.arg_size(); ++i)
+      if (copiesShared(CB, i)) return true;
     auto X = external(CB);
     if (!X) return false;
     if (X->frees || !X->sizeArgs.empty() || X->sync || isGenericAtomic(CB) || unseen(CB, *X)) return true;
@@ -255,7 +264,11 @@ private:
 
   void handleCall(CallBase *CB, IRBuilder<> &B) {
     if (isGenericAtomic(*CB)) return handleGeneric(CB, B);
-    const External X = *external(*CB);
+    for (unsigned i = 0; i < CB->arg_size(); ++i)
+      if (copiesShared(*CB, i)) copyArgument(CB, i, B);
+    const auto Known = external(*CB);
+    if (!Known) return;
+    const External &X = *Known;
     if (X.frees) B.CreateCall(Runtime.Free, {CB->getArgOperand(0)});
     if (!X.sizeArgs.empty()) {
       Value *Size = B.getInt64(1);
@@ -265,12 +278,27 @@ private:
     if (X.sync == External::Fence) B.CreateCall(Runtime.Fence, {B.getInt32(SeqCst), src(CB)});
     if (X.sync == External::StoreFence) B.CreateCall(Runtime.Sfence, {src(CB)});
     for (const auto &A : X.accesses)
-      if (Shared.mayBeShared(CB->getArgOperand(A.arg))) noteAccess(CB, A);
+      if (Shared.mayBeShared(CB->getArgOperand(A.arg))) noteAccess(CB, A, X.what);
     if (unseen(*CB, X)) noteUnseen(CB, X, B);
   }
 
+  // Whether the call copies argument i, a struct passed by value, from memory
+  // that other threads may see.
+  bool copiesShared(const CallBase &CB, unsigned i) {
+    return CB.isByValArgument(i) && Shared.mayBeShared(CB.getArgOperand(i));
+  }
+
+  // Makes that copy, so that the call copies a local variable instead.
+  void copyArgument(CallBase *CB, unsigned i, IRBuilder<> &B) {
+    Type *T = CB->getParamByValType(i);
+    auto *Tmp = cast<AllocaInst>(temp(CB, T));
+    Tmp->setAlignment(std::max(Tmp->getAlign(), CB->getParamAlign(i).valueOrOne()));
+    B.CreateCall(Runtime.Memcpy, {Tmp, CB->getArgOperand(i), B.getInt64(DL.getTypeAllocSize(T)), B.getInt32(SharedSrc), src(CB)});
+    CB->setArgOperand(i, Tmp);
+  }
+
   // Reports the access A of a call to a C string or memory function.
-  void noteAccess(CallBase *CB, const External::Access &A) {
+  void noteAccess(CallBase *CB, const External::Access &A, const std::string &What) {
     using Access = External::Access;
     // Up to the result: known only after the call, which only reads.
     IRBuilder<> B(A.extent == Access::UpToResult ? CB->getNextNode() : CB);
@@ -288,7 +316,7 @@ private:
     case Access::UpToResult:
       Len = B.CreateSelect(B.CreateIsNull(CB), Max ? Max : string(P), B.CreateAdd(B.CreatePtrDiff(B.getInt8Ty(), CB, P), One));
     }
-    B.CreateCall(Runtime.Access, {P, Len, B.getInt32(A.write), src(CB)});
+    B.CreateCall(Runtime.Access, {P, Len, B.getInt32(A.write), str(What + " in a racy scope"), src(CB)});
   }
 
   // Tells the runtime which memory the call may access without its knowing.

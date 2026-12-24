@@ -136,24 +136,42 @@ static Loc &newLoc(uintptr_t a, int n, bool racy) {
   L.racy = racy;
   WriteRec w;
   w.val = toVal((void *)a, n);
+  w.plain = true;
   L.mo.push_back(W.size());
   W.push_back(w);
   return L;
 }
 
-// Drops overlapping atomic locations that still hold only their initial
-// value: nothing has synchronized through them.
+// Drops overlapping atomic locations that no atomic access has written:
+// nothing has synchronized through them, and memory holds their value.
 static void dropUnwritten(uintptr_t a, uint64_t n) {
-  for (Loc *o; (o = findOverlap(a, n)) && !o->racy && o->mo.size() == 1;) {
+  auto plain = [](int w) { return W[w].plain; };
+  for (Loc *o; (o = findOverlap(a, n)) && !o->racy && std::all_of(o->mo.begin(), o->mo.end(), plain);) {
     noteUnpromised(*o, true);
     eraseLocs(o->addr, o->size);
   }
 }
 
+// Memory holds each location's newest value. If it does not, code that is not
+// instrumented has written there, such as strcpy or a system call. That value
+// is then the newest for every thread: an access in no order with the call is
+// reported where the call is.
+static Loc &refreshed(Loc &L) {
+  uint64_t v = toVal((void *)L.addr, L.size);
+  if (v == W[L.mo.back()].val) return L;
+  WriteRec w;
+  w.val = v;
+  w.plain = true;
+  L.mo.push_back(W.size());
+  W.push_back(w);
+  progress();
+  return L;
+}
+
 Loc &atomicLoc(uintptr_t a, uint64_t n, const char *src) {
   if (n > kMaxAtomic) fail(StError, src, "%lu-byte atomics are not supported", (unsigned long)n);
   auto it = Locs.find(a);
-  if (it != Locs.end() && it->second->size == (int)n && !it->second->racy) return *it->second;
+  if (it != Locs.end() && it->second->size == (int)n && !it->second->racy) return refreshed(*it->second);
   dropUnwritten(a, n);
   if (Loc *o = findOverlap(a, n))
     fail(StError, src, "atomic access to %s (%lu bytes) overlaps %s location %s (%d bytes); mixed-size access is not supported",
@@ -171,7 +189,7 @@ Loc &racyUnit(uintptr_t b, const char *src) {
     Loc &L = *it->second;
     uintptr_t s = L.addr, e = L.addr + L.size;
     if (e <= lo) continue;
-    if (L.racy && b >= s && b < e) return L;
+    if (L.racy && b >= s && b < e) return refreshed(L);
     if (L.racy) { if (e <= b) lo = std::max(lo, e); else hi = std::min(hi, s); continue; }
     if (b >= s && b < e) fail(StError, src, "racy-scope access to %s overlaps atomic %s", symbolize(b).c_str(), symbolize(s).c_str());
     if (e <= b) lo = std::max(lo, e); else hi = std::min(hi, s);
@@ -318,6 +336,7 @@ void plainWriteLocs(uintptr_t a, uint64_t n, int ev) {
     w.clk = self->clock();
     w.val = toVal((void *)L.addr, L.size); // real memory already holds the new bytes
     w.ev = ev;
+    w.plain = true;
     W.push_back(w);
     L.mo.push_back(W.size() - 1);
     progress();
