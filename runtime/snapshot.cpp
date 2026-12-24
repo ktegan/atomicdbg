@@ -1,6 +1,9 @@
 // Switches between threads, makes choices, and leaves stopped copies of the
 // execution from which later runs start.
-#include "model.h"
+#include "snapshot.h"
+
+#include "execution.h"
+#include "interpose.h"
 
 #include <climits>
 #include <cmath>

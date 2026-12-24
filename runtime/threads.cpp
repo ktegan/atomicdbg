@@ -1,5 +1,11 @@
 // Creating, joining and ending threads.
-#include "model.h"
+#include "access.h"
+#include "analysis.h"
+#include "certify.h"
+#include "execution.h"
+#include "interpose.h"
+#include "sched.h"
+#include "snapshot.h"
 
 #include <climits>
 #include <limits.h>

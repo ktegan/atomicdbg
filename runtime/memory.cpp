@@ -1,5 +1,19 @@
 // Events, atomic locations, and the reads and writes of them.
-#include "model.h"
+#include "memory.h"
+
+#include "access.h"
+#include "analysis.h"
+#include "certify.h"
+#include "execution.h"
+#include "futex.h"
+#include "graph.h"
+#include "offers.h"
+#include "order.h"
+#include "sched.h"
+#include "snapshot.h"
+#include "symbols.h"
+
+#include <cstring>
 #include <link.h>
 
 namespace adbg {
@@ -203,6 +217,28 @@ uint64_t localsHash() {
   if (t.frame) add(t.frame, t.stackTop);
   add((char *)&self + tls.first, (char *)&self + tls.first + tls.second);
   return h;
+}
+
+std::vector<int> candidates(const Loc &L, const char *src, bool skipTaken) {
+  Thread &t = *self;
+  t.spin.now.locals = localsHash();
+  std::vector<int> c;
+  int lo = lowBound(L, t);
+  if (t.id == futexTid && futexInWait)
+    if (auto it = futexSeen.find(L.addr); it != futexSeen.end()) lo = std::max(lo, pos(L, it->second));
+  for (int i = L.mo.size() - 1; i >= lo; --i)
+    if (i == (int)L.mo.size() - 1 || !(skipTaken && W[L.mo[i]].rmwTaken)) c.push_back(L.mo[i]);
+  // Bound how often a thread reads stale values of L in a row, so spin loops
+  // eventually observe newer writes.
+  // Rereading the last write read is no loss if nothing else changed.
+  if (c.size() > 1 && !t.spin.mayReadStale(L.addr)) {
+    const Spin::Read &r = t.spin.last[L.addr];
+    bool repeat = r.src == src && r.at == t.spin.now;
+    for (size_t i = 1; i < c.size(); ++i)
+      if (!repeat || c[i] != r.w) S->capped |= CapStale;
+    c.resize(1);
+  }
+  return c;
 }
 
 void applyRead(Loc &L, int w, int order, int ev, const char *src) {

@@ -13,9 +13,15 @@
 // goes on, or exits after a signal. The same command resumes from FILE.
 #include "explore.h"
 
+#include "analysis.h"
+#include "graph.h"
+#include "offers.h"
+#include "snapshot.h"
+
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <malloc.h>
 #include <poll.h>

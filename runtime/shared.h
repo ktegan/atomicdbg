@@ -1,30 +1,15 @@
-// Data shared between the exploring parent process and each forked execution.
+// Memory shared by the explorer and the executions it forks. Everything here must stay
+// trivially copyable: it lies in a shared mapping, and checkpoints write it to a file.
 #pragma once
-#include "abi.h"
-#include <cstdint>
-#include <string>
-#include <vector>
+#include "event.h"
+#include "options.h"
 
 namespace adbg {
 
-constexpr int kMaxThreads = 32;
 constexpr uint32_t kMaxChoices = 1 << 16;
-constexpr uint32_t kMaxEvents = 1 << 16;
-constexpr uint32_t kMaxLocs = 4096;
 constexpr int kMaxReach = 64;
-constexpr int kMaxIgnore = 32;
 constexpr int kMaxObs = 32;          // ADBG_OBSERVE values per execution
 constexpr uint32_t kMaxOutcomes = 4096;
-constexpr int kMaxJobs = 64;            // --jobs
-
-using namespace adbg;
-inline bool isAcq(int o) { return o == Acquire || o == Consume || o == AcqRel || o == SeqCst; }
-inline bool isRel(int o) { return o == Release || o == AcqRel || o == SeqCst; }
-
-enum EvKind : uint8_t {
-  EvLoad, EvStore, EvRmw, EvCasFail, EvFence, EvRead, EvWrite,
-  EvSpawn, EvStart, EvEnd, EvJoin, EvLock, EvUnlock, EvWait, EvNotify, EvAssert, EvFree,
-};
 
 // Limits that cut off some choice of the search. The result line names them.
 enum Cap : uint8_t {
@@ -53,33 +38,6 @@ enum ChoiceKind : uint8_t { ChSched, ChRead, ChMo, ChWake, ChNt, ChStr };
 struct Choice {
   uint32_t idx, count;
   uint8_t kind;
-};
-
-enum { RmwPairsNone, RmwPairsCas, RmwPairsAll };
-
-struct Event {
-  int32_t tid;
-  uint8_t kind, order;
-  uint8_t stale;      // a load returned a value that was not the newest in modification order
-  uint8_t racy;       // access inside an adbg::RacyScope
-  uint8_t pair;       // --model mca: an RMW the hardware runs as a load/store-exclusive pair
-  uint8_t shared;     // a rwlock locked or unlocked by a reader
-  int32_t loc;        // index into Shared::locs, -1 if none
-  uint64_t addr, size;
-  uint64_t value;     // value read or written
-  uint64_t old;       // rmw: value before the update
-  int32_t rf;         // load/rmw: event that wrote the value read (-1 = initial value, -2 = a promise not yet kept)
-  int32_t sync;       // event this one synchronizes with (release, unlock, spawn, thread end), -1 none
-  int32_t moNext;     // write: next write to the same location in modification order, -1 none
-  int32_t other;      // join/spawn: other thread id
-  const char *src;    // "file:line:col"; string lives in the test binary image
-};
-
-struct LocInfo {
-  uint64_t addr;
-  uint32_t size;
-  uint8_t racy;
-  char name[64];
 };
 
 struct Reach {
@@ -213,51 +171,6 @@ struct Shared : ExecOut, TestOut {
   Choice choices[kMaxChoices];
 };
 
-struct Options {
-  bool cxx = false;          // --model c++ or mca: loads may read later writes (load buffering)
-  bool mca = false;          // --model mca: writes reach all other threads at once
-  int rmwPairs = 0;          // --model mca: which RMWs are exclusive pairs (RmwPairs*)
-  bool ntPlain = false;      // non-temporal stores are plain stores (the non-x86 hardware models)
-  int bound = 2;             // preemption bound for the schedule search, -1 = unbounded
-  uint64_t maxExecs = 1000000;
-  uint64_t maxSteps = 20000; // operations per execution
-  uint64_t randomRuns = 0;   // > 0: random sampling instead of systematic search
-  uint64_t seed = 1;
-  int staleRepeat = 2;       // stale reads of one location a thread may make in a row
-  int promiseEvents = 0;     // --model c++: events an execution may run while a promise is open (0: any)
-  bool promiseAnalysis = true; // --model c++: no promises at reads the analysis clears
-  bool failIfNotSafe = false;  // --model c++: fail at a read the analysis does not cover
-  int spurious = 1;          // times in a row a compare_exchange_weak may fail spuriously
-  int timeSec = 0;           // > 0: raise the preemption bound from 0 until this budget is spent
-  int racyGranule = 8;       // bytes per independently-torn unit in racy scopes
-  int timeoutSec = 10;
-  std::string hbA, hbB;      // happens-before query: every B must be preceded by some A
-  std::string json;          // write JSON report here
-  std::string graphs;        // append each kept execution's graph here, one JSON object per line
-  std::string coverage;      // write source lines of executed atomic operations here
-  std::string test;          // only run this test
-  int ntests = 0;            // tests this run checks
-  std::string model = "rc11"; // --model as given
-  bool quiet = false;
-  bool stats = false; // --stats: count runs by what became of them
-  int jobs = 1;       // --jobs: worker processes for the search
-  std::string checkpoint; // --checkpoint: save the search here
-  int checkpointSec = 600;
-  std::string fixedArgs; // the arguments that must be the same to resume from a checkpoint
-  std::vector<std::string> ignore; // --ignore specs
-};
-
-// symbols.cpp
-std::string symbolize(uintptr_t a); // symbol+offset or hex address
-
-// report.cpp
-void printReport(const Shared &S, const Options &O, const char *test, uint64_t execs, const std::string &output);
-// limits/how: a passing test's search limits and summary, as on the PASS line
-void writeJson(const Shared &S, const Options &O, const char *test, uint64_t execs,
-               uint64_t pruned, bool complete, const std::string &output,
-               const std::vector<std::string> *limits = nullptr, const std::string *how = nullptr);
-std::string eventText(const Shared &S, const Event &E);
-std::string graphJson(const Shared &S); // "locations":[...],"events":[...]
-const char *statusName(int s);
+extern Shared *S;
 
 } // namespace adbg

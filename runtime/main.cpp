@@ -1,8 +1,14 @@
 // Options and main().
 #include "explore.h"
+#include "graph.h"
+#include "report.h"
+#include "sched.h"
+#include "symbols.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <map>
 #include <set>
 #include <signal.h>
 #include <sys/mman.h>

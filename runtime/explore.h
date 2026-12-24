@@ -1,18 +1,14 @@
 // The explorer: the parent process, which runs executions and picks their choices.
 #pragma once
-#include "model.h"
+#include "execution.h"
 
 namespace adbg {
-
-struct Test { const char *name; void (*fn)(); };
 
 struct Search {
   uint64_t execs = 0, pruned = 0, redundant = 0;
   int rounds = 0;
   bool complete = false, failed = false;
 };
-
-[[noreturn]] void runChild(const Test &t, int outFd); // execution.cpp
 
 // main.cpp
 std::vector<Test> &tests();

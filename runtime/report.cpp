@@ -1,7 +1,9 @@
 // Text and JSON reports. The JSON is the interface for external UIs; see
 // docs/json-format.md.
 
-#include "rt.h"
+#include "report.h"
+
+#include "symbols.h"
 
 #include <cstdio>
 #include <cstring>

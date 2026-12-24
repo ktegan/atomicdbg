@@ -1,9 +1,19 @@
 // How an execution starts and ends.
-#include "explore.h"
+#include "execution.h"
+
+#include "access.h"
+#include "graph.h"
+#include "interpose.h"
+#include "promise.h"
+#include "report.h"
+#include "sched.h"
+#include "snapshot.h"
+#include "symbols.h"
 
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/syscall.h>
@@ -49,6 +59,42 @@ static void finalize() {
     }
     e.loc = it->second;
   }
+}
+
+std::vector<Deferred> deferred;
+bool parked;
+static std::vector<std::pair<const char *, const char *>> heldReach; // (name, src) of hits while promises are open
+
+static void markReach(const char *name, const char *src, bool hit) {
+  for (int i = 0; i < S->nreach; ++i)
+    if (S->reach[i].name == name) { S->reach[i].hit |= hit; return; }
+  if (S->nreach < kMaxReach) S->reach[S->nreach++] = {name, src, hit};
+}
+
+void noteReach(const char *name, const char *src, bool hit) {
+  if (hit && !Promises.empty()) heldReach.push_back({name, src});
+  markReach(name, src, hit && Promises.empty());
+}
+
+void releaseDeferred() {
+  for (auto &[name, src] : heldReach) markReach(name, src, true);
+  heldReach.clear();
+  if (deferred.empty()) return;
+  auto it = std::find_if(deferred.begin(), deferred.end(), [](const Deferred &d) {
+    S->raceSrc = d.raceSrc;
+    return ignoreSpec(d.st, d.src) < 0;
+  });
+  const Deferred &d = it == deferred.end() ? deferred[0] : *it;
+  S->failEvent = d.failEvent;
+  S->raceTid = d.raceTid;
+  S->raceSrc = d.raceSrc;
+  snprintf(S->raceWhat, sizeof S->raceWhat, "%s", d.raceWhat.c_str());
+  finish(d.st, d.src, "%s", d.msg.c_str());
+}
+
+void dropDeferred() {
+  heldReach.clear();
+  deferred.clear();
 }
 
 void deferFailure(int st, const char *src, const char *msg, uint32_t raceClk, int raceEv) {

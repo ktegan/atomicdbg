@@ -1,7 +1,14 @@
 // Plain, racy-scope and non-temporal accesses, data races, and the --hb query.
-#include "model.h"
+#include "access.h"
 
-#include <alloca.h>
+#include "execution.h"
+#include "promise.h"
+#include "sched.h"
+#include "snapshot.h"
+#include "symbols.h"
+
+#include <algorithm>
+#include <cstring>
 
 namespace adbg {
 
@@ -129,7 +136,7 @@ void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
     sched(false);
     Loc &L = racyUnit(b, src);
     access(b, std::min<uint64_t>(L.addr + L.size, a + n) - b, false, true, src);
-    auto c = candidates(L, src, [](int) { return true; });
+    auto c = candidates(L, src);
     int w = c[choose(c.size(), ChRead)];
     int ev = logEv(EvLoad, Relaxed, &L, L.addr, L.size, W[w].val, src);
     S->events[ev].racy = 1;

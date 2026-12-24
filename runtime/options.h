@@ -1,0 +1,51 @@
+// The options of adbg check.
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace adbg {
+
+constexpr int kMaxIgnore = 32; // --ignore specs
+constexpr int kMaxJobs = 64;   // --jobs
+
+// --model mca: the RMWs that run as a load/store-exclusive pair.
+enum RmwPairs { RmwPairsNone, RmwPairsCas, RmwPairsAll };
+
+struct Options {
+  bool cxx = false;          // --model c++ or mca: loads may read later writes (load buffering)
+  bool mca = false;          // --model mca: writes reach all other threads at once
+  RmwPairs rmwPairs = RmwPairsNone;
+  bool ntPlain = false;      // non-temporal stores are plain stores (the non-x86 hardware models)
+  int bound = 2;             // preemption bound for the schedule search, -1 = unbounded
+  uint64_t maxExecs = 1000000;
+  uint64_t maxSteps = 20000; // operations per execution
+  uint64_t randomRuns = 0;   // > 0: random sampling instead of systematic search
+  uint64_t seed = 1;
+  int staleRepeat = 2;       // stale reads of one location a thread may make in a row
+  int promiseEvents = 0;     // --model c++: events an execution may run while a promise is open (0: any)
+  bool promiseAnalysis = true; // --model c++: no promises at reads the analysis clears
+  bool failIfNotSafe = false;  // --model c++: fail at a read the analysis does not cover
+  int spurious = 1;          // times in a row a compare_exchange_weak may fail spuriously
+  int timeSec = 0;           // > 0: raise the preemption bound from 0 until this budget is spent
+  int racyGranule = 8;       // bytes per independently-torn unit in racy scopes
+  int timeoutSec = 10;
+  std::string hbA, hbB;      // happens-before query: every B must be preceded by some A
+  std::string json;          // write JSON report here
+  std::string graphs;        // append each kept execution's graph here, one JSON object per line
+  std::string coverage;      // write source lines of executed atomic operations here
+  std::string test;          // only run this test
+  int ntests = 0;            // tests this run checks
+  std::string model = "rc11"; // --model as given
+  bool quiet = false;
+  bool stats = false; // --stats: count runs by what became of them
+  int jobs = 1;       // --jobs: worker processes for the search
+  std::string checkpoint; // --checkpoint: save the search here
+  int checkpointSec = 600;
+  std::string fixedArgs; // the arguments that must be the same to resume from a checkpoint
+  std::vector<std::string> ignore; // --ignore specs
+};
+
+extern Options O;
+
+} // namespace adbg

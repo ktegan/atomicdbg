@@ -2,7 +2,11 @@
 // graph is each thread's events, the writes they read from, and the
 // modification order of each location. An interleaving is pruned if it reaches
 // a graph already explored with at least as many preemptions left.
-#include "model.h"
+#include "graph.h"
+
+#include "execution.h"
+#include "promise.h"
+#include "sched.h"
 
 namespace adbg {
 

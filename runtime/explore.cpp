@@ -1,9 +1,16 @@
 // The search: runs executions depth-first, in rounds and with a rising bound.
 #include "explore.h"
 
+#include "analysis.h"
+#include "graph.h"
+#include "offers.h"
+#include "report.h"
+#include "snapshot.h"
+
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <poll.h>

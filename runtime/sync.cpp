@@ -1,5 +1,10 @@
 // Interposed locks, condition variables, semaphores, call_once and clocks.
-#include "model.h"
+#include "execution.h"
+#include "interpose.h"
+#include "memory.h"
+#include "sched.h"
+#include "snapshot.h"
+#include "symbols.h"
 
 #include <cerrno>
 #include <semaphore.h>

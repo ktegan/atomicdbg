@@ -1,6 +1,10 @@
 // Checks of the execution against the model as a whole: the seq_cst order,
 // --model mca, and coherence with promises kept.
-#include "model.h"
+#include "order.h"
+
+#include <algorithm>
+#include <map>
+#include <unordered_map>
 
 namespace adbg {
 

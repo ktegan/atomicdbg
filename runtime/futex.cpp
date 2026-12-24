@@ -9,7 +9,13 @@
 // A wait after a wake reads the newest write to *addr that the wake saw, or a
 // newer one. This is because wait adds itself to a waiter count before its
 // barrier, and wake checks that count after its own.
-#include "model.h"
+#include "futex.h"
+
+#include "execution.h"
+#include "interpose.h"
+#include "memory.h"
+#include "sched.h"
+#include "snapshot.h"
 
 #include <cerrno>
 #include <climits>

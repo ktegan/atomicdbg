@@ -1,6 +1,16 @@
 // Entry points of the instrumentation (abi.h, include/atomicdbg.h).
+#include "access.h"
+#include "analysis.h"
+#include "execution.h"
 #include "explore.h"
+#include "offers.h"
+#include "promise.h"
+#include "sched.h"
+#include "snapshot.h"
+#include "symbols.h"
 
+#include <algorithm>
+#include <cstring>
 #include <malloc.h>
 
 namespace adbg {
@@ -47,7 +57,7 @@ static ReadChoice chooseRead(Loc &L, const std::vector<int> &H, const ReadUse &u
     if (writes && !taken) r.push_back({w, v, promise, true});
     if (!writes || maySpurious) r.push_back({w, v, promise, false});
   };
-  auto c = candidates(L, src, [&](int w) { return use.kind != ReadUse::Rmw || !W[w].rmwTaken; });
+  auto c = candidates(L, src, use.kind == ReadUse::Rmw);
   std::erase_if(c, [&](int w) { return !readFits(L, H, w); });
   // candidates has updated spin.now. A retry with nothing changed loses nothing.
   bool repeat = use.weak && use.weak->n && use.weak->at == self->spin.now;
@@ -81,8 +91,7 @@ extern "C" {
 void __adbg_register_test(const char *name, void (*fn)()) { tests().push_back({name, fn}); }
 
 void __adbg_analysis(const char *const *tab, int n) {
-  ++analysedModules;
-  for (int i = 0; i < n; ++i) unanalysedWhy()[tab[2 * i]] = tab[2 * i + 1];
+  addUnanalysed(tab, n);
 }
 
 void __adbg_assert_fail(const char *msg, const char *src) {
@@ -93,9 +102,7 @@ void __adbg_assert_fail(const char *msg, const char *src) {
 
 void __adbg_reachable(const char *name, int hit, const char *src) {
   if (!S || S->certifying) return;
-  // An execution with open promises counts only once they are kept.
-  if (hit && !Promises.empty()) heldReach.push_back({name, src});
-  markReach(name, src, hit && Promises.empty());
+  noteReach(name, src, hit);
 }
 
 void __adbg_observe(const char *name, long long value) {

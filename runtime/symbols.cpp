@@ -1,5 +1,10 @@
 // Names of addresses and source places for messages.
-#include "model.h"
+#include "symbols.h"
+
+#include <algorithm>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
 
 #include <cstdio>
 #include <cstdlib>

@@ -1,5 +1,14 @@
 // Picks the thread that runs next. Blocking, waking, spinning and virtual time.
-#include "model.h"
+#include "sched.h"
+
+#include "access.h"
+#include "certify.h"
+#include "execution.h"
+#include "futex.h"
+#include "graph.h"
+#include "interpose.h"
+#include "snapshot.h"
+#include "symbols.h"
 
 namespace adbg {
 
@@ -126,6 +135,16 @@ void pickNext(bool countSteps, bool commutes) {
   if (T[next]->st == Blocked) timeOut(T[next]);
   if (next == t->id) return;
   switchTo(T[next]);
+}
+
+// A thread's start commutes, so its first operation needs no choice of its own.
+void schedulingPoint(bool drain, bool commutes) {
+  if (drain && self && !self->nt.empty()) ntDrain();
+  if (self && !Promises.empty() && !soloMask) recertify();
+  if (self && !self->started) self->started = commutes = true;
+  if (!self || self->id != futexTid) pickNext(true, commutes);
+  if (self && !self->str.empty()) strRepeat();
+  if (self) opStart();
 }
 
 // Records where the current thread's operation starts (see certified).

@@ -1,0 +1,119 @@
+// Recognises threads that only spin.
+#pragma once
+#include "hash.h"
+#include "options.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+namespace adbg {
+
+constexpr int kSpinLimit = 2; // idle rounds before a livelock is reported
+constexpr int kSpinCap = 8;   // with --bound -1, continued spins in a row
+constexpr int kSpinRun = 64;  // spin reads one continue pays for
+constexpr int kWritePasses = 4; // passes that write before a loop counts as spinning
+
+// Recognises a thread that only waits for another thread's write: it rereads
+// the newest value at the same place and has changed nothing in between, or
+// has done so kWritePasses times in a row while changing something.
+struct Spin {
+  // Pure: its locals are unchanged too, so another iteration does nothing new.
+  // Yield: they changed (a loop counter, say).
+  enum Kind { None, Yield, Pure } kind = None;
+
+  // The thread's own state at an operation. writes is a sum of hashes of what
+  // its writes changed: writing v over u at a adds h(a, v) - h(a, u), so
+  // setting a guard and clearing it again leaves the sum as it was.
+  struct At {
+    uint64_t locals = 0, writes = 0;
+    bool operator==(const At &) const = default;
+  } now;
+  uint64_t earlier[8] = {}; // last values of now.writes
+  uint8_t nearlier = 0;
+
+  struct Read {
+    uint64_t val = 0;
+    const char *src = nullptr;
+    int stale = 0; // stale or promised reads in a row
+    int w = 0;     // write read, -1: promised
+    int passes = 0; // rereads in a row between which the thread changed something
+    At at;
+    uint64_t nstale = 0;
+  };
+  std::unordered_map<uintptr_t, Read> last; // the last read of each location
+  uint64_t nstale = 0; // stale and promised reads of any location
+
+  struct Retry { int n = 0; At at; }; // spurious failures or wakeups in a row
+  std::unordered_map<const void *, Retry> spurious; // by weak CAS site or object waited on
+
+  uintptr_t addr = 0;          // location of the last pure spin read
+  std::vector<uintptr_t> idle; // locations spun on in idle rounds since the last progress
+  int continued = 0;           // times in a row it was continued while spinning
+  int freeReads = 0;           // spin reads left before it yields again
+  uintptr_t writing = 0;       // location it spins on although it changes something on every pass
+
+  void read(uintptr_t a, uint64_t val, const char *src, int w, bool stale) {
+    Read &r = last[a];
+    // With a stale read since the last read of a, the loop still has newer values to see.
+    bool again = r.src == src && r.val == val && !stale, wrote = r.at.writes != now.writes;
+    int passes = again ? std::min(r.passes + wrote, kWritePasses) : 0;
+    if (passes >= kWritePasses) writing = a;
+    else if (writing == a) writing = 0;
+    if (again && (!wrote || passes >= kWritePasses)) {
+      if (!wrote && r.at.locals == now.locals && r.nstale == nstale) kind = Pure, addr = a;
+      else if (freeReads > 0) --freeReads;
+      else kind = Yield;
+    }
+    nstale += stale;
+    r = {val, src, stale ? r.stale + 1 : 0, w, passes, now, nstale};
+  }
+  void readPromised(uintptr_t a, uint64_t val, const char *src) {
+    Read &r = last[a];
+    r = {val, src, r.stale + 1, -1, 0, now, ++nstale};
+  }
+  // Whether the thread may read another stale or promised value of a.
+  bool mayReadStale(uintptr_t a) const {
+    auto r = last.find(a);
+    return r == last.end() || r->second.stale < O.staleRepeat;
+  }
+  // The newest value of a changed from u to v. Returns whether that restores
+  // an earlier state of the thread.
+  bool wrote(uintptr_t a, uint64_t v, uint64_t u) {
+    now.writes += mix(a, v) - mix(a, u);
+    bool restored = std::count(earlier, earlier + 8, now.writes);
+    earlier[nearlier++ % 8] = now.writes;
+    return restored;
+  }
+  // An idle round lets the thread go round again. Returns whether it spun on
+  // a location it had not spun on since the last progress.
+  bool idleRound() {
+    bool fresh = kind == Pure && std::find(idle.begin(), idle.end(), addr) == idle.end();
+    if (fresh) idle.push_back(addr);
+    kind = None;
+    return fresh;
+  }
+  // Continued although it spins.
+  void resume() { ++continued, kind = None, freeReads = kSpinRun; }
+  // Something changed, at address a if it was an atomic write. Loops that write
+  // on every pass count their own changes and each other's as progress only for
+  // the location they wait for.
+  void changed(const Spin &by, uintptr_t a) {
+    idle.clear();
+    if (kind != Pure && writing && by.writing && writing != a) return;
+    kind = None, continued = freeReads = 0;
+  }
+  // The budgets left, which the thread's events do not show.
+  uint64_t hash() const {
+    uint64_t h = writing;
+    for (uintptr_t a : idle) h += mix(a, 3);
+    for (auto &[a, r] : last)
+      if (r.stale || r.passes) h += mix(a, r.stale | (uint64_t)r.passes << 32);
+    for (auto &[site, r] : spurious)
+      if (r.n) h += mix((uintptr_t)site, r.n + 100);
+    return h;
+  }
+};
+
+} // namespace adbg
