@@ -75,7 +75,8 @@ struct OfferSet {
   uint64_t vals[kMaxOfferVals];
   uint32_t tids[kMaxOfferVals]; // mask of threads that wrote each value
 };
-// A location with loads that take promised values, and the threads that could still write it at one of them.
+// A location with loads that take promised values, and the threads that could
+// still write it at one of them.
 struct Asked { uint64_t addr; uint32_t size, tids; };
 
 // --model c++: the bytes of offered values of 9 to 16 bytes, by their hash
@@ -83,7 +84,7 @@ struct Asked { uint64_t addr; uint32_t size, tids; };
 constexpr uint32_t kMaxWide = 4096, kMaxPromised = 16;
 struct WideVal { uint64_t key; uint8_t bytes[kMaxPromised]; }; // key 0: empty
 
-// --model c++: a certification the explorer is to run (see certified). The run
+// --model c++: a certification the explorer is to run (see certify.h). The run
 // replays n0 choices. Thread rtid then stops at its event nev, unless it is in
 // mask. Only the threads in mask and those they spawn run on. It succeeds if
 // the thread with lineage lin writes val at addr.

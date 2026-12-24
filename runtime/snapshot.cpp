@@ -84,7 +84,7 @@ void leaveSnapshot(uint32_t depth) {
 
 // ---------------------------------------------------------------- in the explorer
 // Children that ended, or will at once, to wait for. Not on the heap (see
-// certify in explore.cpp).
+// certify in search.cpp).
 static pid_t exiting[64];
 static int nexiting;
 

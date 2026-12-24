@@ -1,16 +1,29 @@
 // Text and JSON reports.
 #pragma once
-#include "shared.h"
+#include "search.h"
 
 namespace adbg {
 
-void printReport(const Shared &S, const Options &O, const char *test, uint64_t execs, const std::string &output);
-// limits/how: a passing test's search limits and summary, as on the PASS line
-void writeJson(const Shared &S, const Options &O, const char *test, uint64_t execs,
-               uint64_t pruned, bool complete, const std::string &output,
-               const std::vector<std::string> *limits = nullptr, const std::string *how = nullptr);
-std::string eventText(const Shared &S, const Event &E);
-std::string graphJson(const Shared &S); // "locations":[...],"events":[...]
+// How the check of a test ended. S has the rest: its status and message, the
+// failing execution, and what all executions add up to.
+struct TestResult {
+  const char *test;
+  const Search &search;
+  bool complete = false;           // the search with some bound ended
+  bool exhaustive = false;         // ... and no limit cut anything off
+  std::vector<std::string> limits; // of a pass: those that did
+  std::string how;                 // of a pass: how far the search went, in words
+  std::string output;              // of a failure: what the execution printed
+
+  // The bound of the verdict: the last one completed, or the one that failed.
+  int bound() const { return search.failed || search.done < 0 ? search.bound : search.done; }
+};
+
+void printResult(const TestResult &r);
+void writeJson(const TestResult &r); // --json
+
 const char *statusName(int s);
+std::string eventText(const Event &e); // of S->events
+std::string graphJson(); // the execution in S: "locations":[...],"events":[...]
 
 } // namespace adbg

@@ -7,6 +7,7 @@
 #include "interpose.h"
 #include "promise.h"
 #include "report.h"
+#include "run.h"
 #include "sched.h"
 #include "snapshot.h"
 #include "switch.h"
@@ -28,6 +29,7 @@ namespace adbg {
 
 Shared *S;
 bool g_active;
+std::vector<Test> &tests() { static std::vector<Test> t; return t; }
 static const char *curTest; // in a child execution: the test's name
 
 // ---------------------------------------------------------------- --ignore
@@ -125,10 +127,10 @@ static void finalize() {
 // --graphs: appends this execution as one line.
 static void writeGraph() {
   std::string g = "{\"test\":\"" + std::string(curTest) + "\",\"status\":\"" + std::string(statusName(S->status)) + "\",\"model\":\"" +
-                  (O.mca ? "mca" : O.cxx ? "c++" : "rc11") + "\",\"outcome\":{";
+                  O.baseModel + "\",\"outcome\":{";
   for (uint32_t k = 0; k < S->obs.n; ++k)
     g += (k ? ",\"" : "\"") + std::string(S->obs.names[k]) + "\":" + std::to_string(S->obs.vals[k]);
-  g += "}," + graphJson(*S) + "}";
+  g += "}," + graphJson() + "}";
   for (char &c : g) if (c == '\n') c = ' ';
   g += '\n';
   int fd = open(O.graphs.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
@@ -141,11 +143,9 @@ static void writeGraph() {
   close(fd);
 }
 
-int doneFd[2] = {-1, -1};
 // Ends the process. The result is in S already.
 [[noreturn]] static void leave(int code) {
-  pid_t me = (pid_t)REAL(syscall)(SYS_getpid);
-  if (doneFd[1] >= 0) REAL(syscall)(SYS_write, doneFd[1], &me, sizeof me);
+  reportEnd();
   _exit(code);
 }
 

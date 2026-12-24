@@ -19,11 +19,12 @@ target_compile_options(AtomicDbgPass PRIVATE -fno-rtti -Wall -Wextra -Wno-unused
 
 # Runtime linked into instrumented test binaries.
 add_library(adbg_rt STATIC
-  runtime/access.cpp runtime/analysis.cpp runtime/atomics.cpp runtime/c11.cpp runtime/certify.cpp runtime/choice.cpp
+  runtime/access.cpp runtime/analysis.cpp runtime/atomics.cpp runtime/c11.cpp runtime/certify.cpp runtime/checkpoint.cpp
+  runtime/choice.cpp
   runtime/execution.cpp runtime/explore.cpp runtime/futex.cpp runtime/graph.cpp runtime/hb.cpp runtime/main.cpp
-  runtime/memory.cpp runtime/offers.cpp runtime/order.cpp runtime/parallel.cpp runtime/promise.cpp runtime/report.cpp
-  runtime/sched.cpp runtime/snapshot.cpp runtime/switch.cpp runtime/symbols.cpp runtime/sync.cpp runtime/tables.cpp
-  runtime/threads.cpp)
+  runtime/memory.cpp runtime/offers.cpp runtime/options.cpp runtime/order.cpp runtime/parallel.cpp runtime/promise.cpp
+  runtime/report.cpp runtime/run.cpp runtime/sched.cpp runtime/search.cpp runtime/snapshot.cpp runtime/switch.cpp runtime/symbols.cpp runtime/sync.cpp runtime/tables.cpp
+  runtime/threads.cpp runtime/work.cpp)
 target_include_directories(adbg_rt PRIVATE include)
 target_compile_options(adbg_rt PRIVATE -Wall -Wextra -Wno-unused-parameter)
 

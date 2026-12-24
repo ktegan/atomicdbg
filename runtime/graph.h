@@ -2,22 +2,14 @@
 #pragma once
 #include "shared.h"
 
+#include <array>
 #include <cstddef>
 
 namespace adbg {
 
-// States reached. An entry counts if gen is the current round.
-struct Visited { uint64_t key; uint32_t gen; int32_t preempt; };
-constexpr size_t kVisited = 1 << 22;
-extern Visited *visited;  // shared with the explorer
-extern uint32_t roundGen; // current round of the search
+struct Bytes { void *p; size_t n; };
 
-// Execution graphs found by the current search, across its rounds.
-struct Found { uint64_t key; uint32_t gen; };
-constexpr size_t kFound = 1 << 20;
-extern Found *found;       // shared with the explorer and the --jobs workers
-extern uint32_t searchGen; // current search
-
+// ---------------------------------------------------------------- in an execution
 // Records the current state; true if it was explored before with at most as
 // many preemptions used.
 bool seenState();
@@ -31,5 +23,16 @@ uint64_t eventId(int ev);
 uint64_t writeId(int w);
 // Kept promises changed events that may be in a thread's hash already.
 void eventsChanged();
+
+// ---------------------------------------------------------------- in the explorer
+// Makes the tables, shared with the executions. False if there is no memory.
+bool mapGraphTables();
+void newSearch(); // forgets all states and graphs
+void newRound();  // forgets the states
+// For a --jobs worker: gives it a table of states of its own, at the same
+// address. All workers share the table of graphs. False if there is no memory.
+bool ownStates();
+// What a checkpoint must save of this module.
+std::array<Bytes, 3> savedGraphs();
 
 } // namespace adbg

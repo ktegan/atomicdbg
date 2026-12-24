@@ -13,8 +13,11 @@ constexpr int kMaxJobs = 64;   // --jobs
 enum RmwPairs { RmwPairsNone, RmwPairsCas, RmwPairsAll };
 
 struct Options {
-  bool cxx = false;          // --model c++ or mca: loads may read later writes (load buffering)
-  bool mca = false;          // --model mca: writes reach all other threads at once
+  std::string model = "rc11"; // --model as given
+  // What it means:
+  const char *baseModel = "rc11"; // rc11, c++ or mca
+  bool cxx = false;          // c++ and mca: loads may read later writes (load buffering)
+  bool mca = false;          // mca: writes reach all other threads at once
   RmwPairs rmwPairs = RmwPairsNone;
   bool ntPlain = false;      // non-temporal stores are plain stores (the non-x86 hardware models)
   int bound = 2;             // preemption bound for the schedule search, -1 = unbounded
@@ -36,7 +39,6 @@ struct Options {
   std::string coverage;      // write source lines of executed atomic operations here
   std::string test;          // only run this test
   int ntests = 0;            // tests this run checks
-  std::string model = "rc11"; // --model as given
   bool quiet = false;
   bool stats = false; // --stats: count runs by what became of them
   int jobs = 1;       // --jobs: worker processes for the search
@@ -47,5 +49,8 @@ struct Options {
 };
 
 extern Options O;
+
+// Reads the options of the command line into O. Exits if they are wrong.
+void parseOptions(int argc, char **argv);
 
 } // namespace adbg

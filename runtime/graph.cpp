@@ -8,12 +8,40 @@
 #include "promise.h"
 #include "sched.h"
 
+#include <sys/mman.h>
+
 namespace adbg {
 
-Visited *visited;
-uint32_t roundGen;
-Found *found;
-uint32_t searchGen;
+// States reached, with the fewest preemptions used. An entry counts if gen is
+// the current round.
+struct Visited { uint64_t key; uint32_t gen; int32_t preempt; };
+constexpr size_t kVisited = 1 << 22;
+static Visited *visited;
+static uint32_t roundGen; // current round of the search
+
+// Execution graphs found by the current search, across its rounds.
+struct Found { uint64_t key; uint32_t gen; };
+constexpr size_t kFound = 1 << 20;
+static Found *found;
+static uint32_t searchGen; // current search
+
+static void *mapShared(void *at, size_t n) {
+  void *p = mmap(at, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE | (at ? MAP_FIXED : 0), -1, 0);
+  return p == MAP_FAILED ? nullptr : p;
+}
+
+bool mapGraphTables() {
+  visited = (Visited *)mapShared(nullptr, sizeof(Visited) * kVisited);
+  found = (Found *)mapShared(nullptr, sizeof(Found) * kFound);
+  return visited && found;
+}
+
+void newRound() { ++roundGen; }
+void newSearch() { ++roundGen, ++searchGen; }
+bool ownStates() { return mapShared(visited, sizeof(Visited) * kVisited); }
+std::array<Bytes, 3> savedGraphs() {
+  return {{{&roundGen, sizeof roundGen}, {&searchGen, sizeof searchGen}, {found, sizeof(Found) * kFound}}};
+}
 
 // Not on the heap: it is filled when a state is hashed, which a replay does
 // not do, and the test's heap addresses must not depend on that.

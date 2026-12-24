@@ -6,7 +6,6 @@
 #include "analysis.h"
 #include "choice.h"
 #include "execution.h"
-#include "explore.h"
 #include "hb.h"
 #include "promise.h"
 #include "sched.h"

@@ -5,7 +5,7 @@
 // An execution that needs to know this stops (StCert). The explorer runs
 // other executions (Mode::Certify) that replay it up to there and then run
 // only that thread. They find out, and the first execution runs again. See
-// certify in explore.cpp.
+// certify in search.cpp.
 #pragma once
 #include "promise.h"
 

@@ -1,105 +1,21 @@
-// Options and main().
+// main() of a test binary, linked into it by adbg check.
 #include "explore.h"
 #include "graph.h"
-#include "report.h"
+#include "run.h"
 #include "sched.h"
 #include "symbols.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
-#include <set>
-#include <signal.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <unistd.h>
 
-namespace adbg {
-
-Options O;
-std::vector<Test> &tests() { static std::vector<Test> t; return t; }
-
-static uint64_t parseNum(const char *s) { return strtoull(s, nullptr, 10); }
-
-static bool parseArgs(int argc, char **argv) {
-  for (int i = 1; i < argc; ++i) {
-    std::string a = argv[i];
-    static const std::set<std::string> free = {"--jobs", "--checkpoint-every", "--max-execs", "--timeout", "--quiet", "--stats"};
-    bool fixed = !free.count(a);
-    if (fixed) O.fixedArgs += a + '\n';
-    auto next = [&]() -> const char * {
-      if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(2); }
-      if (fixed) O.fixedArgs += argv[i + 1] + std::string("\n");
-      return argv[++i];
-    };
-    if (a == "--test") O.test = next();
-    else if (a == "--model") {
-      // Hardware names: x86, AArch64 and RISC-V are multi-copy atomic; POWER and ARMv7 are not.
-      static const std::map<std::string, const char *> base = {
-          {"rc11", "rc11"}, {"c++", "c++"}, {"mca", "mca"}, {"x86", "mca"}, {"aarch64", "mca"},
-          {"arm64", "mca"}, {"riscv", "mca"}, {"power", "c++"}, {"armv7", "c++"}};
-      auto it = base.find(O.model = next());
-      if (it == base.end()) {
-        fprintf(stderr, "--model must be rc11, c++, mca, x86, aarch64, arm64, riscv, power or armv7\n");
-        return false;
-      }
-      O.cxx = it->second != std::string("rc11");
-      O.mca = it->second == std::string("mca");
-      O.rmwPairs = O.model == "x86" ? RmwPairsNone : O.model == "riscv" ? RmwPairsCas : RmwPairsAll;
-      O.ntPlain = O.model != it->second && O.model != "x86"; // the non-x86 hardware
-    }
-    else if (a == "--bound") O.bound = atoi(next());
-    else if (a == "--random") O.randomRuns = parseNum(next());
-    else if (a == "--seed") O.seed = parseNum(next());
-    else if (a == "--max-execs") O.maxExecs = parseNum(next());
-    else if (a == "--max-steps") O.maxSteps = parseNum(next());
-    else if (a == "--stale-repeat") O.staleRepeat = atoi(next());
-    else if (a == "--promise-events") O.promiseEvents = atoi(next());
-    else if (a == "--no-promise-analysis") O.promiseAnalysis = false;
-    else if (a == "--fail-if-not-safe") O.failIfNotSafe = true;
-    else if (a == "--spurious") O.spurious = atoi(next());
-    else if (a == "--time") O.timeSec = atoi(next());
-    else if (a == "--granule") O.racyGranule = atoi(next());
-    else if (a == "--timeout") O.timeoutSec = atoi(next());
-    else if (a == "--hb") { O.hbA = next(); O.hbB = next(); }
-    else if (a == "--json") O.json = next();
-    else if (a == "--graphs") O.graphs = next();
-    else if (a == "--coverage") O.coverage = next();
-    else if (a == "--quiet") O.quiet = true;
-    else if (a == "--stats") O.stats = true;
-    else if (a == "--jobs") O.jobs = std::clamp(atoi(next()), 1, kMaxJobs);
-    else if (a == "--checkpoint") O.checkpoint = next();
-    else if (a == "--checkpoint-every") O.checkpointSec = std::max(1, atoi(next()));
-    else if (a == "--ignore") {
-      std::string s = next(), kind = s.substr(0, s.find(':'));
-      bool ok = s == kIgnoreNotify || kind == "*";
-      for (int st = StAssert; st <= StHang; ++st) ok |= kind == statusName(st);
-      if (!ok || (int)O.ignore.size() == kMaxIgnore) {
-        fprintf(stderr, "--ignore %s: expected KIND[:PLACE] with KIND a failure kind or *, or %s (at most %d)\n",
-                s.c_str(), kIgnoreNotify, kMaxIgnore);
-        return false;
-      }
-      O.ignore.push_back(s);
-    }
-    else { fprintf(stderr, "unknown or incomplete option %s: see adbg check --help\n", a.c_str()); return false; }
-  }
-  if (!O.checkpoint.empty() && (O.test.empty() || O.randomRuns)) {
-    fprintf(stderr, "--checkpoint needs --test and no --random\n");
-    return false;
-  }
-  if (O.racyGranule != 1 && O.racyGranule != 2 && O.racyGranule != 4 && O.racyGranule != 8) {
-    fprintf(stderr, "--granule must be 1, 2, 4 or 8\n");
-    return false;
-  }
-  return true;
-}
-
-} // namespace adbg
-
 using namespace adbg;
 
-int main(int argc, char **argv) {
+// Runs this program again if its memory layout may vary.
+static void fixLayout(int argc, char **argv) {
   // glibc's per-thread cache (tcache) returns its blocks to the heap when the
   // OS thread exits, at a time the scheduler does not control. Heap addresses,
   // and with them pointer values and state hashes, would then differ between
@@ -117,28 +33,28 @@ int main(int argc, char **argv) {
     if (ck && pers != -1) personality(pers | ADDR_NO_RANDOMIZE);
     execv("/proc/self/exe", argv); // if it fails, run as it is
   }
-  // 64 KB aligned: the same for command lines of slightly different length.
-  runBase = (char *)(((uintptr_t)__builtin_frame_address(0) - kRunDepth) & ~(uintptr_t)0xffff);
-  if (!parseArgs(argc, argv)) return 2;
+}
+
+int main(int argc, char **argv) {
+  fixLayout(argc, argv);
+  initRuns(__builtin_frame_address(0));
+  parseOptions(argc, argv);
   initClocks();
   loadSymbols();
-  S = (Shared *)mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  visited = (Visited *)mmap(nullptr, sizeof(Visited) * kVisited, PROT_READ | PROT_WRITE,
-                      MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  found = (Found *)mmap(nullptr, sizeof(Found) * kFound, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (S == MAP_FAILED || visited == MAP_FAILED || found == MAP_FAILED) { perror("mmap"); return 2; }
-  int outFd = memfd_create("adbg-output", 0);
-  for (const Test &t : tests()) O.ntests += O.test.empty() || O.test == t.name;
-  int failed = 0, ran = 0;
+  void *m = mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (m == MAP_FAILED || !mapGraphTables()) { perror("mmap"); return 2; }
+  S = (Shared *)m;
+  auto wanted = [](const Test &t) { return O.test.empty() || O.test == t.name; };
+  for (const Test &t : tests()) O.ntests += wanted(t);
+  int failed = 0;
   for (const Test &t : tests()) {
-    if (!O.test.empty() && O.test != t.name) continue;
-    ++ran;
-    failed += !explore(t, outFd);
+    if (!wanted(t)) continue;
+    failed += !checkTest(t);
     if (!O.checkpoint.empty()) unlink(O.checkpoint.c_str());
   }
-  if (!ran) fprintf(stderr, "no tests found%s%s\n", O.test.empty() ? "" : " named ", O.test.c_str());
+  if (!O.ntests) fprintf(stderr, "no tests found%s%s\n", O.test.empty() ? "" : " named ", O.test.c_str());
   // Not exit(): the tests' global destructors would run instrumented code
   // after the runtime's own globals are gone.
   fflush(nullptr);
-  _exit(!ran ? 2 : failed ? 1 : 0);
+  _exit(!O.ntests ? 2 : failed ? 1 : 0);
 }

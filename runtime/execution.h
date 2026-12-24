@@ -13,6 +13,7 @@
 namespace adbg {
 
 struct Test { const char *name; void (*fn)(); };
+std::vector<Test> &tests(); // all ADBG_TESTs of the program
 
 extern bool g_active; // this process is an execution, and the test is running
 
@@ -88,9 +89,5 @@ uint64_t deferredHash(uint64_t h);
 // of the races of tid's later accesses with known ones.
 bool racedWith(int tid, int after, const VC &known);
 void dropRaces(int tid, int after, const VC &known);
-
-// Pipe on which an execution writes its pid just before it exits, so that the
-// explorer can go on while the kernel tears the process down.
-extern int doneFd[2];
 
 } // namespace adbg

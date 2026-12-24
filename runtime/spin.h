@@ -23,9 +23,10 @@ struct Spin {
   // Yield: they changed (a loop counter, say).
   enum Kind { None, Yield, Pure } kind = None;
 
-  // The thread's own state at an operation (Thread::observe sets locals). writes is a sum of hashes of what
-  // its writes changed: writing v over u at a adds h(a, v) - h(a, u), so
-  // setting a guard and clearing it again leaves the sum as it was.
+  // The thread's own state at an operation. Thread::observe sets locals.
+  // writes is a sum of hashes of what its writes changed: writing v over u at
+  // a adds h(a, v) - h(a, u). So setting a guard and clearing it again leaves
+  // the sum as it was.
   struct At {
     uint64_t locals = 0, writes = 0;
     bool operator==(const At &) const = default;
