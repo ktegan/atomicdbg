@@ -326,9 +326,8 @@ int sem_getvalue(sem_t *s, int *v) {
 int clock_gettime(clockid_t c, struct timespec *ts) {
   if (!active() || c < 0 || c >= kClocks || c == CLOCK_PROCESS_CPUTIME_ID || c == CLOCK_THREAD_CPUTIME_ID)
     return REAL(clock_gettime)(c, ts);
-  static thread_local uint32_t lastEv = ~0u;
-  if (lastEv == S->nevents) vclock += 1000000;
-  lastEv = S->nevents;
+  if (self->clockEv == S->nevents) vclock += 1000000;
+  self->clockEv = S->nevents;
   int64_t t = clockNow(c);
   ts->tv_sec = t / 1000000000;
   ts->tv_nsec = t % 1000000000;
@@ -346,7 +345,7 @@ static int condWait(pthread_cond_t *c, pthread_mutex_t *m, const timespec *abs, 
   sched();
   const char *src = self->lastSrc;
   Thread &t = *self;
-  t.spin.now.stack = stackHash();
+  t.spin.now.locals = localsHash();
   mutexUnlock(m, src);
   int ev = logEv(EvWait, Relaxed, nullptr, (uintptr_t)c, 0, 0, src);
   bool spurious = spuriousWake(c);

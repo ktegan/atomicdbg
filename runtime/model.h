@@ -112,15 +112,15 @@ constexpr int kWritePasses = 4; // passes that write before a loop counts as spi
 // the newest value at the same place and has changed nothing in between, or
 // has done so kWritePasses times in a row while changing something.
 struct Spin {
-  // Pure: the stack is unchanged too, so another iteration does nothing new.
-  // Yield: the stack changed (a loop counter, say).
+  // Pure: its locals are unchanged too, so another iteration does nothing new.
+  // Yield: they changed (a loop counter, say).
   enum Kind { None, Yield, Pure } kind = None;
 
   // The thread's own state at an operation. writes is a sum of hashes of what
   // its writes changed: writing v over u at a adds h(a, v) - h(a, u), so
   // setting a guard and clearing it again leaves the sum as it was.
   struct At {
-    uint64_t stack = 0, writes = 0;
+    uint64_t locals = 0, writes = 0;
     bool operator==(const At &) const = default;
   } now;
   uint64_t earlier[8] = {}; // last values of now.writes
@@ -155,7 +155,7 @@ struct Spin {
     if (passes >= kWritePasses) writing = a;
     else if (writing == a) writing = 0;
     if (again && (!wrote || passes >= kWritePasses)) {
-      if (!wrote && r.at.stack == now.stack && r.nstale == nstale) kind = Pure, addr = a;
+      if (!wrote && r.at.locals == now.locals && r.nstale == nstale) kind = Pure, addr = a;
       else if (freeReads > 0) --freeReads;
       else kind = Yield;
     }
@@ -228,6 +228,7 @@ struct Thread {
   int timeouts = 0;                     // timeouts in a row
   clockid_t dlClock;
   int64_t deadline;                     // ns on dlClock
+  uint32_t clockEv = ~0u;               // events at its last clock_gettime
   int waitTid = -1;
   int joining = -1;                     // at the scheduling point of a join of this thread
   bool joined = false;
@@ -403,7 +404,7 @@ Loc &atomicLoc(uintptr_t a, uint64_t n, const char *src);
 Loc &racyUnit(uintptr_t b, const char *src);
 int pos(const Loc &L, int w);
 int lowBound(const Loc &L, const Thread &t);
-uint64_t stackHash();
+uint64_t localsHash();
 void applyRead(Loc &L, int w, int order, int ev, const char *src);
 extern bool scRecheck; // a seq_cst read got its write: check the seq_cst order again
 extern bool mcaRecheck; // a read got a later write, or happens-before grew: check --model mca again
@@ -512,7 +513,7 @@ inline bool active() { return g_active && self; }
 template <class F>
 std::vector<int> candidates(const Loc &L, const char *src, F keep) {
   Thread &t = *self;
-  t.spin.now.stack = stackHash();
+  t.spin.now.locals = localsHash();
   std::vector<int> c;
   int lo = lowBound(L, t);
   if (t.id == futexTid && futexInWait)

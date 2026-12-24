@@ -344,8 +344,8 @@ details: the models, load buffering, spinning, and what the search skips.
   joins that may give up (`pthread_tryjoin_np` and the timed ones).
 - **Optimization level:** tests are built at `-O0` by default. The compiler
   then reorders nothing, and all reordering comes from the memory model. Spin
-  detection also relies on this. It hashes the stack of the instrumented code,
-  and at `-O0` locals live there. At higher `--opt` levels a loop may keep its
+  detection also relies on this. It hashes the stack of the instrumented code
+  and its `thread_local` variables, and at `-O0` locals live on the stack. At higher `--opt` levels a loop may keep its
   state in registers, and can then be taken for a pure spinner.
 - **Racy scopes:**
   - a racy write that covers only part of a unit is placed last in

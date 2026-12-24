@@ -43,7 +43,7 @@ static long futexWait(int *addr, int val, const timespec *abs, clockid_t clk, ui
   futexTid = -1, futexInWait = false;
   int ev = logEv(EvWait, Relaxed, nullptr, (uintptr_t)addr, 4, val, src);
   if (cur != val) { errno = EAGAIN; return -1; }
-  t.spin.now.stack = stackHash();
+  t.spin.now.locals = localsHash();
   if (spuriousWake(addr)) return 0;
   t.futexBits = bits, t.futexPrivate = priv;
   if (blockUntil(WFutex, addr, abs, clk)) { S->events[ev].old = 1; errno = ETIMEDOUT; return -1; }

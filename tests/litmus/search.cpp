@@ -1,7 +1,7 @@
 // Soundness of the search itself: legal schedules and read values must not
 // be skipped, and a PASS must only claim what was explored.
 #include <atomic>
-#include <cstring>
+#include <cstdlib>
 #include <thread>
 #include "atomicdbg.h"
 using namespace std;
@@ -116,10 +116,9 @@ ADBG_TEST(spin_unchanged_forever) {
 
 // Every pass finds other leftovers of earlier calls below its stack frame.
 // They are not part of the loop's state: this is a livelock too.
-thread_local unsigned char passes;
 [[gnu::noinline]] void leaveBytes() {
-  unsigned char b[4000];
-  memset(b, ++passes, sizeof b);
+  int b[1000];
+  for (int &x : b) x = rand();
   asm volatile("" : : "r"(b) : "memory");
 }
 [[gnu::noinline]] int loadPadded() {
@@ -132,6 +131,32 @@ ADBG_TEST(spin_leftover_stack) {
   thread t([] { sb.load(RLX); });
   do leaveBytes(); while (!loadPadded());
   t.join();
+}
+
+// Loops that end by a count of their passes: no livelock, wherever it is kept.
+ADBG_TEST(count_thread_local) {
+  static thread_local int n;
+  while (!sa.load(RLX)) if (++n == 20) break;
+}
+ADBG_TEST(count_far_up_the_stack) {
+  int n = 0;
+  char large[70000];
+  asm volatile("" : : "r"(large) : "memory");
+  while (!sa.load(RLX)) if (++n == 20) break;
+}
+
+// Every number of passes is reached.
+// args count_thread_local_stopped: --bound -1
+ADBG_TEST(count_thread_local_stopped) {
+  static thread_local int n;
+  atomic<int> stop{0};
+  thread t([&] { stop.store(1, RLX); });
+  while (!stop.load(RLX)) if (++n == 7) break;
+  t.join();
+  ADBG_REACHABLE(n == 0, "0");
+  ADBG_REACHABLE(n == 1, "1");
+  ADBG_REACHABLE(n == 5, "5");
+  ADBG_REACHABLE(n == 7, "7");
 }
 
 // Loops that write something new on every pass still spin: the search ends.

@@ -1,5 +1,6 @@
 // Events, atomic locations, and the reads and writes of them.
 #include "model.h"
+#include <link.h>
 
 namespace adbg {
 
@@ -179,15 +180,28 @@ int lowBound(const Loc &L, const Thread &t) {
   return lo;
 }
 
-// Hash of the instrumented code's stack (its locals, at -O0), nearest 64 KB.
-uint64_t stackHash() {
+// The program's thread_local variables: their offset from `self` and size.
+static const std::pair<ptrdiff_t, size_t> tls = [] {
+  std::pair<ptrdiff_t, size_t> r{};
+  dl_iterate_phdr([](dl_phdr_info *i, size_t, void *r) { // the program comes first
+    for (int k = 0; k < i->dlpi_phnum; ++k)
+      if (i->dlpi_phdr[k].p_type == PT_TLS)
+        *(std::pair<ptrdiff_t, size_t> *)r = {(char *)i->dlpi_tls_data - (char *)&self, i->dlpi_phdr[k].p_memsz};
+    return 1;
+  }, &r);
+  return r;
+}();
+
+// Hash of what the test's code keeps for the current thread: its stack (its
+// locals, at -O0) and its thread_local variables.
+uint64_t localsHash() {
   Thread &t = *self;
-  if (!t.frame || t.frame >= t.stackTop) return 0;
-  uint64_t h = 0, v;
-  for (char *p = t.frame; p + 8 <= t.stackTop && p < t.frame + 65536; p += 8) {
-    memcpy(&v, p, 8);
-    h = mix(h, v);
-  }
+  uint64_t h = 0;
+  auto add = [&h](const char *p, const char *end) {
+    for (uint64_t v = 0; p < end; p += 8) memcpy(&v, p, std::min<size_t>(8, end - p)), h = mix(h, v);
+  };
+  if (t.frame) add(t.frame, t.stackTop);
+  add((char *)&self + tls.first, (char *)&self + tls.first + tls.second);
   return h;
 }
 
@@ -343,7 +357,7 @@ bool mixedLoad(uintptr_t a, uint64_t n, int order, void *out, const char *src) {
   Loc *o = findOverlap(a, n);
   if (!o || o->racy) return false;
   access(a, n, false, true, src);
-  self->spin.now.stack = stackHash();
+  self->spin.now.locals = localsHash();
   for (it = Locs.lower_bound(overlapFrom(a)); it != Locs.end() && it->first < a + n; ++it) {
     Loc &L = *it->second;
     if (L.addr + L.size <= a || L.racy) continue;

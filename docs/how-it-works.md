@@ -184,7 +184,7 @@ The README has the commands and the limitations.
     `--timeout`.
 
     A spinning thread yields:
-    - If its stack is unchanged too, running it again would only repeat
+    - If its stack and its `thread_local` variables are unchanged too, running it again would only repeat
       itself. It waits until another thread makes progress.
     - Otherwise it may continue at the cost of a preemption. That pays for up
       to 64 more spin reads while the other threads stall. With `--bound -1`
