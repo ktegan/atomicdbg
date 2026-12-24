@@ -45,9 +45,8 @@ import argparse, concurrent.futures, itertools, json, os, pathlib, random, re, s
 
 import analysis_fuzz, litmus, verdict
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-BUILD = ROOT / "build"
-CXX = os.environ.get("ADBG_CXX", "clang++-21")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+from driver.toolchain import BUILD, CXX, ROOT
 
 RLX = "memory_order_relaxed"
 
