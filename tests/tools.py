@@ -657,6 +657,17 @@ def jobs_same_result():
         outs += dep + unused + seq
     return ok, outs[-2000:]
 
+def full_certification_table():
+    # results dropped from a full table are found again: replays stay as recorded, and nothing is lost
+    outs, counts = "", set()
+    for certs, jobs in ((None, 1), (16, 1), (16, 3)):
+        out = adbg("check", ROOT / "tests" / "litmus" / "lb.cpp", "--test", "lb_cas_loop_cxx", "--model", "c++", "--bound", 3, "--jobs", jobs,
+                   env={"ADBG_CERTS": str(certs)} if certs else None)[1]
+        outs += out
+        counts.add(re.search(r"PASS .*? executions \(.*", out)[0] if "PASS" in out else None)
+    return len(counts) == 1 and None not in counts and "not deterministic" not in outs, outs
+
+
 def children(pid):
     return [int(c) for c in pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
 
@@ -783,7 +794,7 @@ CASES = [analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, wea
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, analysis_library_effects, cutoff_warning,
          stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, stuck_child_killed,
-         jobs_same_result, checkpoint_resume, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
+         jobs_same_result, full_certification_table, checkpoint_resume, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
          cache_tracks_headers, cache_tracks_libraries, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit]

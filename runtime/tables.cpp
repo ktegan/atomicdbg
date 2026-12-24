@@ -3,6 +3,7 @@
 #include "hash.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace adbg {
@@ -109,9 +110,14 @@ const CertEntry *findCert(uint64_t key) {
   return c && c->key ? c : nullptr;
 }
 
-void addCert(const CertEntry &e) {
-  if (!certSlot(e.key)) memset(S->certs, 0, sizeof S->certs); // full: start again
+bool addCert(const CertEntry &e) {
+  static const char *const limit = getenv("ADBG_CERTS"); // a smaller table, for the tests
+  static uint32_t added;
+  bool fits = certSlot(e.key) && !(limit && added >= (uint32_t)atoi(limit));
+  if (!fits) memset(S->certs, 0, sizeof S->certs), added = 0;
   *certSlot(e.key) = e;
+  ++added;
+  return fits;
 }
 
 void startWorkerCopy(Shared &w) {

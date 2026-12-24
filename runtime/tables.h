@@ -44,7 +44,8 @@ bool mergeOffers();
 
 // The result of the certification `key`, or null.
 const CertEntry *findCert(uint64_t key);
-void addCert(const CertEntry &e);
+// False if the table was full: it drops the older results.
+bool addCert(const CertEntry &e);
 
 // --jobs: makes w a copy of S for a worker. What is counted, not collected,
 // starts at zero, so that it can be added up.

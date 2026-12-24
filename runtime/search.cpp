@@ -2,6 +2,7 @@
 
 #include "graph.h"
 #include "parallel.h"
+#include "snapshot.h"
 #include "tables.h"
 
 #include <algorithm>
@@ -101,13 +102,15 @@ static bool searchCertification(const Test &t, bool early, CertEntry &e, Witness
 // Decides the certification that the last execution stopped for (see
 // certify.h): replays the choices before the promise's first read, then
 // searches the writing thread's own choices. The next run is then the stopped
-// execution again. The states it recorded do not count as explored.
+// execution again. The states it recorded do not count as explored. It may have
+// stopped before the end of its prefix: another worker, or a full table, may
+// have had the result.
 static void certify(const Test &t, Counts &n) {
   const CertReq q = S->certReq;
-  const uint32_t stopped = S->nchoices;
+  const uint32_t prefix = std::max(S->prefixLen, S->nchoices);
   static Choice saved[kMaxChoices];
-  std::copy(S->choices + q.n0, S->choices + stopped, saved);
-  S->checkedTo = S->checkedAt;
+  std::copy(S->choices + q.n0, S->choices + prefix, saved);
+  S->checkedTo = std::max(S->checkedTo, S->checkedAt);
   // Runs for a certification add nothing to these.
   const Mode mode = S->mode;
   const uint16_t capped = S->capped;
@@ -135,15 +138,16 @@ static void certify(const Test &t, Counts &n) {
     if (e.res == CertFails && S->earlySkipped) tooMany = searchCertification(t, true, e, wit, n);
   }
   if (e.res == CertFails && e.nsets) e.res = tooMany ? CertHolds : CertHoldsIfEarly;
-  addCert(e);
+  // Without the older results, replays ask for them again, in order from the start.
+  if (!addCert(e)) dropSnapshots(0);
 
   S->mode = mode;
   S->capped = capped | (tooMany && e.res == CertFails ? CapCert : 0);
   S->boundHit = boundHit;
   S->nondeterministic = nondeterministic;
   S->hbChecks = hbChecks;
-  std::copy(saved, saved + (stopped - q.n0), S->choices + q.n0);
-  S->prefixLen = stopped;
+  std::copy(saved, saved + (prefix - q.n0), S->choices + q.n0);
+  S->prefixLen = prefix;
 }
 
 // ---------------------------------------------------------------- the search
