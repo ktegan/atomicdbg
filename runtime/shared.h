@@ -12,7 +12,7 @@ constexpr int kMaxObs = 32;          // ADBG_OBSERVE values per execution
 constexpr uint32_t kMaxOutcomes = 4096;
 
 // Limits that cut off some choice of the search. The result line names them.
-enum Cap : uint8_t {
+enum Cap : uint16_t {
   CapStale = 1,        // --stale-repeat
   CapSpurious = 2,     // --spurious
   CapSpin = 4,         // iterations of a spin loop
@@ -20,7 +20,8 @@ enum Cap : uint8_t {
   CapCert = 16,        // executions per certification
   CapPromise = 32,     // --promise-events
   CapLateSync = 64,    // releases not promised, after a load that takes no promises
-  CapUnconfirmed = 128 // crashed or timed out while a promise was open
+  CapUnconfirmed = 128, // crashed or timed out while a promise was open
+  CapUnseen = 256       // a call that the runtime does not see into: see TestOut::unseen
 };
 // How an execution ended. StAssert to StHang are failures of the test, which
 // --ignore can match. report.cpp names them in this order.
@@ -136,7 +137,8 @@ struct ExecOut {
 // What the executions of one test add up to. Zeroed before each test.
 struct TestOut {
   bool nondeterministic;
-  uint8_t capped;                // Cap* limits that cut off some choice
+  uint16_t capped;               // Cap* limits that cut off some choice
+  char unseen[160];              // CapUnseen: the first such call
   uint64_t hbChecks;             // happens-before query: B events checked
   uint64_t ignored[kMaxIgnore];  // executions each --ignore spec matched
   int nreach;

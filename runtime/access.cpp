@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <tuple>
 #include <unordered_map>
 
 namespace adbg {
@@ -53,6 +54,50 @@ struct Shadow {
 };
 static std::unordered_map<uintptr_t, Shadow> shadows; // by address of the byte
 
+// Calls of unseenCall in this execution: the latest of each thread per object.
+struct Unseen {
+  uintptr_t begin, end; // the object
+  uintptr_t at;         // the address passed
+  int tid;
+  uint32_t clk;
+  bool writes;
+  const char *what, *src;
+
+  // Whether the call may conflict with access x to byte b, given whether the
+  // two are ordered.
+  bool meets(uintptr_t b, const Shadow::Access &x, bool ordered) const {
+    if (b < begin || b >= end || x.tid < 0 || x.tid == tid) return false;
+    if (x.kind == AtomicWrite || x.kind == AtomicRead) return !at || (b >= at && b < at + 8);
+    return !ordered && conflict(writes ? PlainWrite : PlainRead, x.kind);
+  }
+  void note() const {
+    S->capped |= CapUnseen;
+    if (!S->unseen[0]) snprintf(S->unseen, sizeof S->unseen, "%s at %s", what, shortSrc(src).c_str());
+  }
+};
+static std::vector<Unseen> unseenCalls;
+
+void unseenCall(uintptr_t a, bool writes, const char *what, const char *src) {
+  Thread &t = *self;
+  auto [begin, end] = a ? heapBlock(a) : std::pair<uintptr_t, uintptr_t>{0, UINTPTR_MAX};
+  if (begin == end) std::tie(begin, end) = namedObject(a);
+  const Unseen u{begin, end, a, t.id, t.clock(), writes, what, src};
+  auto check = [&](uintptr_t b, const Shadow &s) {
+    auto meets = [&](const Shadow::Access &x) { return u.meets(b, x, x.tid >= 0 && x.clk <= t.vc.c[x.tid]); };
+    if (meets(s.write) || std::any_of(s.others.begin(), s.others.end(), meets)) u.note();
+  };
+  if (end - begin > shadows.size())
+    for (auto &[b, s] : shadows) check(b, s);
+  else
+    for (uintptr_t b = begin; b < end; ++b)
+      if (auto it = shadows.find(b); it != shadows.end()) check(b, it->second);
+  auto it = std::find_if(unseenCalls.begin(), unseenCalls.end(), [&](const Unseen &x) {
+    return x.tid == u.tid && x.at == u.at && x.what == u.what && x.writes == u.writes;
+  });
+  if (it == unseenCalls.end()) unseenCalls.push_back(u);
+  else *it = u;
+}
+
 // See access in access.h.
 static bool addAccess(uintptr_t a, uint64_t n, AccessKind kind, const char *src) {
   Thread &t = *self;
@@ -78,6 +123,8 @@ static bool addAccess(uintptr_t a, uint64_t n, AccessKind kind, const char *src)
     check(s.write);
     for (const Shadow::Access &x : s.others) check(x);
     s.add(now);
+    for (const Unseen &u : unseenCalls)
+      if (u.meets(b, now, u.tid != t.id && u.clk <= t.vc.c[u.tid])) u.note();
   }
   return shared;
 }
@@ -87,6 +134,7 @@ bool access(uintptr_t a, uint64_t n, bool write, bool atomicKind, const char *sr
 }
 
 void newMemory(uintptr_t a, uint64_t n) {
+  std::erase_if(unseenCalls, [&](const Unseen &u) { return u.at - a < n; });
   auto drop = [](Shadow &s) { s.setWriter(-1, 0); return true; };
   if (n > shadows.size()) std::erase_if(shadows, [&](auto &x) { return x.first - a < n && drop(x.second); });
   else

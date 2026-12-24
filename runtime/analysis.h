@@ -1,3 +1,6 @@
+// What the pass found out about each module: the functions it defines, and the
+// promise analysis.
+//
 // The verdicts of the promise analysis (pass/PromiseAnalysis.cpp) on each
 // atomic read (ReadBits). Either no later write may depend on the read, or
 // the analysis does not cover it. They hold only for a whole program in one
@@ -6,6 +9,11 @@
 #include "memory.h"
 
 namespace adbg {
+
+// A module's functions, but for its static ones.
+void addFunctions(void *const *tab, int n);
+// Whether f is one of them. If not, the runtime does not see what it does.
+bool isInstrumented(void *f);
 
 // A module's table of reads that the analysis does not cover: n pairs of a
 // source place and the reason.

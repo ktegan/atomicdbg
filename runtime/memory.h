@@ -82,6 +82,8 @@ bool promisable(uint64_t v, uint64_t n);
 // The current thread allocated [a, a+n). Freed blocks are remembered until a
 // new one overlaps them.
 void heapAllocated(uintptr_t a, uint64_t n);
+// The bounds of the block that contains a, or {a, a} if there is none.
+std::pair<uintptr_t, uintptr_t> heapBlock(uintptr_t a);
 // The size of the block that starts at a, or 0 if the test did not allocate it.
 uint64_t heapBlockSize(uintptr_t a);
 // Identity of address a in execution graphs. An address in a heap block is

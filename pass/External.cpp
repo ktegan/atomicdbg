@@ -1,6 +1,8 @@
 #include "External.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Demangle/Demangle.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Transforms/Utils/BuildLibCalls.h"
 #include <linux/futex.h>
@@ -14,12 +16,13 @@ bool named(StringRef N, std::initializer_list<const char *> L) {
   return is_contained(L, N);
 }
 
+static bool isFree(StringRef N) { return N == "free" || N.starts_with("_ZdlPv") || N.starts_with("_ZdaPv"); }
+
 // The functions Externals::classify gives a kind of its own are not listed.
 // Those __cxa_atexit registers run at process exit, after the tests.
 bool Externals::noEffect(StringRef N) {
-  return N.starts_with("__adbg_") || (N.starts_with("_ZSt") && N.contains("__throw_")) || N.starts_with("_ZdlPv") ||
-         N.starts_with("_ZdaPv") ||
-         named(N, {"free", "putchar", "abort", "_exit", "__assert_fail", "_ZSt9terminatev",
+  return N.starts_with("__adbg_") || isFree(N) || (N.starts_with("_ZSt") && N.contains("__throw_")) ||
+         named(N, {"putchar", "abort", "_exit", "__assert_fail", "_ZSt9terminatev",
                    "_ZSt21__glibcxx_assert_failPKciS0_S0_", "_ZNSt6thread6_StateD2Ev",
                    "_ZNSt13__future_base12_Result_baseD2Ev", "_ZNSt6thread6detachEv", "pthread_self",
                    "pthread_equal", "pthread_key_delete", "thrd_current", "thrd_equal", "thrd_exit", "thrd_detach",
@@ -69,11 +72,11 @@ bool runsOnce(StringRef N) { return N == "pthread_once" || N == "call_once"; }
 int printsFormat(StringRef N) {
   return N == "printf" ? 0 : N == "fprintf" ? 1 : N == "puts" || N == "fputs" ? -1 : -2;
 }
-// Only read what their pointer arguments point to: puts, fputs, and printf
-// and fprintf with a constant format without %n.
-bool readsArgs(const CallBase &CB, StringRef N) {
-  // Futex waits, wakes and requeues (std::future, std::atomic::wait) read the
-  // futex word. Syscall numbers are the host's, which the tests are built for.
+// The FILE argument of fputs and fprintf, as a bit: the library's own object.
+uint64_t streamArg(StringRef N) { return N == "fputs" ? 2 : N == "fprintf" ? 1 : 0; }
+// Futex waits, wakes and requeues (std::future, std::atomic::wait) only read
+// the futex word. Syscall numbers are the host's, which the tests are built for.
+bool futexCall(const CallBase &CB, StringRef N) {
   if (N.starts_with("_ZNSt28__atomic_futex_unsigned_base")) return true;
   if (N == "syscall" && CB.arg_size() >= 3) {
     auto *Nr = dyn_cast<ConstantInt>(CB.getArgOperand(0)), *Op = dyn_cast<ConstantInt>(CB.getArgOperand(2));
@@ -82,6 +85,11 @@ bool readsArgs(const CallBase &CB, StringRef N) {
     return cmd == FUTEX_WAIT || cmd == FUTEX_WAKE || cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_WAKE_BITSET ||
            cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE;
   }
+  return false;
+}
+// Only read what their pointer arguments point to: puts, fputs, and printf
+// and fprintf with a constant format without %n.
+bool readsArgs(const CallBase &CB, StringRef N) {
   int f = printsFormat(N);
   if (f == -1) return true;
   if (f < 0 || (unsigned)f >= CB.arg_size()) return false;
@@ -147,6 +155,33 @@ bool locks(StringRef N) {
          N.starts_with("mtx_") || N.starts_with("cnd_") || N == "nanosleep" || N == "thrd_sleep" || runsOnce(N);
 }
 
+// Classes and functions of libstdc++ that synchronize through the pthread
+// functions, which the runtime replaces.
+bool synchronizes(StringRef N) {
+  if (!N.consume_front("_ZNSt") && !N.consume_front("_ZNKSt") && !N.consume_front("_ZSt")) return false;
+  return N.starts_with("18condition_variable") || N.starts_with("22condition_variable") || N.starts_with("6thread") ||
+         N.starts_with("11this_thread") || N.starts_with("10_Sp_locker") || N.starts_with("13__future_base") ||
+         N.starts_with("25notify_all_at_thread_exit");
+}
+
+// The memory that functions of <string.h> access.
+std::vector<External::Access> stringAccesses(StringRef N) {
+  using A = External::Access;
+  if (N == "strlen") return {{0, false, A::String}};
+  if (N == "strnlen") return {{0, false, A::String, 1}};
+  if (N == "strcmp") return {{0, false, A::String}, {1, false, A::String}};
+  if (N == "strncmp") return {{0, false, A::String, 2}, {1, false, A::String, 2}};
+  if (N == "memcmp" || N == "bcmp") return {{0, false, A::Bytes, 2}, {1, false, A::Bytes, 2}};
+  if (N == "memchr") return {{0, false, A::UpToResult, 2}};
+  if (N == "strchr") return {{0, false, A::UpToResult}};
+  if (N == "strrchr") return {{0, false, A::String}};
+  if (N == "strcpy" || N == "stpcpy") return {{1, false, A::String}, {0, true, A::String, -1, 1}};
+  if (N == "strncpy" || N == "stpncpy") return {{1, false, A::String, 2}, {0, true, A::Bytes, 2}};
+  if (N == "memcpy" || N == "memmove" || N == "mempcpy") return {{1, false, A::Bytes, 2}, {0, true, A::Bytes, 2}};
+  if (N == "memset") return {{0, true, A::Bytes, 2}};
+  return {};
+}
+
 bool holdsPointer(const Type *T) {
   return T->isPointerTy() || any_of(T->subtypes(), [](const Type *S) { return holdsPointer(S); });
 }
@@ -204,13 +239,15 @@ void Externals::intrinsic(External &X, const CallBase &CB, const Function &F) {
   switch (F.getIntrinsicID()) {
   case Intrinsic::memcpy:
   case Intrinsic::memmove:
-  case Intrinsic::memcpy_inline:
+  case Intrinsic::memcpy_inline: // the pass replaces these
+    X.seen = true;
     X.kind = External::Copies;
     X.copies = {{0, 1}}, X.length = 2;
     X.writes = 1, X.reads = 2;
     return;
   case Intrinsic::memset:
   case Intrinsic::memset_inline: // writes bytes, no pointers
+    X.seen = true;
     X.kind = External::None;
     X.writes = 1;
     return;
@@ -232,11 +269,14 @@ void Externals::intrinsic(External &X, const CallBase &CB, const Function &F) {
     ME = MemoryEffects::none();
     break;
   default:
-    // Hints and fences (fences are instrumented as such) touch no memory.
-    if (named(F.getName(), {"llvm.x86.sse2.pause", "llvm.x86.sse2.mfence", "llvm.x86.sse2.lfence", "llvm.x86.sse.sfence"}))
-      ME = MemoryEffects::none();
+    StringRef N = F.getName();
+    if (N == "llvm.x86.sse2.mfence") X.sync = External::Fence;
+    if (N == "llvm.x86.sse.sfence") X.sync = External::StoreFence;
+    if (X.sync || N == "llvm.x86.sse2.pause" || N == "llvm.x86.sse2.lfence") ME = MemoryEffects::none();
   }
   setEffects(X, CB, ME);
+  // The kinds with a meaning of their own concern the caller's stack frame.
+  X.seen = X.kind != External::Unknown || (X.effectsKnown && !X.reads && !X.writes);
   if (X.kind == External::Unknown && X.effectsKnown && !X.writes) X.kind = External::None;
 }
 
@@ -246,18 +286,25 @@ void Externals::library(External &X, const CallBase &CB, const Function &F) {
   uint64_t all = pointerArgs(CB);
   X.what = "call to " + demangle(N.str());
 
+  X.accesses = stringAccesses(N);
+  X.seen = !X.accesses.empty() || noEffect(N) || locks(N) || synchronizes(N) || futexCall(CB, N) || exceptionPtr(N) || category(N);
+  X.frees = isFree(N) || N == "realloc";
+
   if (exceptionPtr(N)) X.exception = true, X.reads = X.writes = all;
 
-  if (allocates(N)) X.kind = External::Allocates;
-  else if (N == "__cxa_allocate_exception") X.kind = External::NewException;
+  if (allocates(N)) {
+    X.kind = External::Allocates;
+    if (N == "calloc") X.sizeArgs = {0, 1};
+    else X.sizeArgs = {N == "aligned_alloc" ? 1u : 0u};
+  } else if (N == "__cxa_allocate_exception") X.kind = External::NewException, X.sizeArgs = {0};
   else if (category(N)) X.kind = External::ErrorCategory;
   else if (copiesError(N) && n == 2) {
     X.kind = External::Copies;
     X.copies = {{0, 1}};
     X.reads = 2, X.writes = 1;
-  } else if (N == "realloc") X.kind = External::Reallocates, X.reads = all;
+  } else if (N == "realloc") X.kind = External::Reallocates, X.reads = all, X.sizeArgs = {1};
   else if (N == "__cxa_begin_catch") X.kind = External::Catches;
-  else if (N == "memchr" || N == "strchr") {
+  else if (N == "memchr" || N == "strchr" || N == "strrchr") {
     X.kind = External::ReturnsInto;
     setEffects(X, CB, libEffects(CB, F));
   } else if (startsThread(N)) X.kind = External::StartsThread, X.writes = 1;
@@ -274,6 +321,7 @@ void Externals::library(External &X, const CallBase &CB, const Function &F) {
     X.kind = External::Copies;
     X.copies = C, X.length = 0;
     X.reads = X.writes = all;
+    X.seen = true; // the pass replaces them
   } else if ((N == "__cxa_throw" || N == "__cxa_init_primary_exception") && n == 3) X.kind = External::Throws;
   else if (N == "_ZNSt13__future_base12_Result_baseC2Ev") X.kind = External::MakesResultBase, X.writes = 1;
   else if (N == "_ZSt17current_exceptionv" && n == 1) X.kind = External::CurrentException;
@@ -282,12 +330,60 @@ void Externals::library(External &X, const CallBase &CB, const Function &F) {
   else if (X.exception || noEffect(N)) X.kind = External::None;
   else if (locks(N) || errorDtor(N) || bytesOnly(N)) X.kind = External::None, X.reads = X.writes = all;
   else if (errorCtor(N) && n == 2) X.kind = External::None, X.reads = 2, X.writes = 1;
-  else if (readsArgs(CB, N)) X.kind = External::None, X.reads = all;
+  else if (futexCall(CB, N)) X.kind = External::None, X.reads = all;
+  else if (readsArgs(CB, N)) X.kind = External::None, X.reads = all & ~streamArg(N);
   else {
     // What it writes may be pointers.
     setEffects(X, CB, libEffects(CB, F));
     if (X.effectsKnown && !X.writes) X.kind = External::None;
   }
+  // The other kinds concern the library's own objects, or functions that the
+  // runtime replaces.
+  X.seen |= X.kind != External::Unknown && X.kind != External::None && X.kind != External::Copies;
+}
+
+// The text of inline assembly without comments, as statements.
+static std::vector<std::string> statements(StringRef Text) {
+  std::string S;
+  for (size_t i = 0; i < Text.size(); ++i) {
+    StringRef Rest = Text.substr(i);
+    if (Rest.starts_with("/*")) i = std::min(Text.find("*/", i + 2), Text.size() - 2) + 1;
+    else if (Rest.starts_with("#") || Rest.starts_with("//")) i = std::min(Text.find('\n', i), Text.size()) - 1;
+    else S += Text[i] == '\t' ? ' ' : Text[i];
+  }
+  std::vector<std::string> r;
+  SmallVector<StringRef> Parts;
+  SplitString(S, Parts, ";\n");
+  for (StringRef P : Parts)
+    if (P = P.trim(); !P.empty()) r.push_back(P.lower());
+  return r;
+}
+
+External Externals::inlineAsm(const CallBase &CB) {
+  External X;
+  X.what = "inline assembly";
+  X.kind = External::None;
+  auto *IA = cast<InlineAsm>(CB.getCalledOperand());
+  // Assembly must declare that it accesses memory.
+  const uint64_t pointers = pointerArgs(CB);
+  const bool memory = pointers || StringRef(IA->getConstraintString()).contains("~{memory}");
+  bool lock = false; // the statement before was a lock prefix
+  for (const std::string &St : statements(IA->getAsmString())) {
+    StringRef S = St;
+    bool locked = lock || S.starts_with("lock ");
+    if ((lock = S == "lock")) continue;
+    // A locked instruction is a full fence. It may work on a dummy at the top
+    // of the stack.
+    bool dummy = locked && !pointers && S.contains("sp)");
+    bool fence = named(S, {"mfence", "dmb ish", "dmb sy"});
+    if (locked || fence) X.sync = External::Fence;
+    else if (S == "sfence" && !X.sync) X.sync = External::StoreFence;
+    if (fence || dummy || !memory || named(S, {"sfence", "lfence", "pause", "yield", "nop", "rep", "rep nop"})) continue;
+    X.effectsKnown = false;
+    X.kind = External::Unknown;
+  }
+  X.seen = X.effectsKnown;
+  return X;
 }
 
 External Externals::classify(const CallBase &CB, const Function &F) {

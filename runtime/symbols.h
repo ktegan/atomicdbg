@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 
 namespace adbg {
 
@@ -9,6 +10,9 @@ namespace adbg {
 void loadSymbols();
 // Names the stack variable or struct field [a, a+n).
 void nameObject(uintptr_t a, uint64_t n, const char *name);
+// The bounds of the largest named object that contains a: a global, a stack
+// variable or a field. {a, a + 1} if there is none.
+std::pair<uintptr_t, uintptr_t> namedObject(uintptr_t a);
 // "symbol", "symbol+offset", or the address in hex.
 std::string symbolize(uintptr_t a);
 // "dir/file.cpp:12:5" -> "file.cpp:12"

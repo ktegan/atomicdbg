@@ -110,7 +110,7 @@ static void certify(const Test &t, Counts &n) {
   S->checkedTo = S->checkedAt;
   // Runs for a certification add nothing to these.
   const Mode mode = S->mode;
-  const uint8_t capped = S->capped;
+  const uint16_t capped = S->capped;
   const bool boundHit = S->boundHit, nondeterministic = S->nondeterministic;
   const uint64_t hbChecks = S->hbChecks;
 

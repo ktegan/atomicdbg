@@ -1,4 +1,6 @@
-// What calls to functions outside the module do, for the promise analysis.
+// What calls to functions outside the module do, and inline assembly. The
+// instrumentation tells the runtime about it, and the promise analysis
+// follows it.
 #pragma once
 
 #include "llvm/ADT/DenseMap.h"
@@ -17,9 +19,9 @@ namespace adbg {
 
 bool named(llvm::StringRef N, std::initializer_list<const char *> L);
 
-// One call to an external function or intrinsic. Its effects count only
-// accesses to the test's memory.
+// One call. Its effects count only accesses to the test's memory.
 struct External {
+  // ---------------------------------------------------------------- pointers
   enum Kind {
     Unknown,          // may return or store any pointer it can reach
     None,             // returns and stores no pointers
@@ -52,9 +54,30 @@ struct External {
   int length = -1;
   static constexpr uint64_t fixedLength = 16;
 
+  // ---------------------------------------------------------------- memory
   bool effectsKnown = true;       // if not, it may read and write anything
   uint64_t reads = 0, writes = 0; // bit i: the memory pointer argument i points to
   bool exception = false;         // reads and writes an exception object
+
+  // ---------------------------------------------------------------- what the runtime must know
+  // Whether it sees what the call does: from `accesses`, `sizeArgs`, `frees`
+  // and `sync`, or because it replaces the function (runtime/interpose.h).
+  // Otherwise the call's effects are hidden from it.
+  bool seen = false;
+  // Memory it accesses: length bytes, a string with its end (of at most
+  // length bytes), as much as the string `source` takes, or the bytes up to
+  // the one the call returns.
+  struct Access {
+    unsigned arg;
+    bool write;
+    enum Extent { Bytes, String, UpToResult } extent;
+    int lengthArg = -1; // -1: no limit
+    int source = -1;    // String: the argument that is the string, if not arg
+  };
+  std::vector<Access> accesses;
+  std::vector<unsigned> sizeArgs; // of the block it allocates: the product of these arguments
+  bool frees = false;             // its first argument
+  enum Sync { NoSync, Fence, StoreFence } sync = NoSync; // Fence: seq_cst
 
   std::string what; // names the function
 };
@@ -74,6 +97,8 @@ public:
   explicit Externals(llvm::Module &M);
   // The call CB, if it calls the declaration F.
   External classify(const llvm::CallBase &CB, const llvm::Function &F);
+  // The inline assembly CB: a fence, a hint, or unknown code.
+  static External inlineAsm(const llvm::CallBase &CB);
 
   // For functions that other external code calls: no effect on the test's memory.
   static bool noEffect(llvm::StringRef N);

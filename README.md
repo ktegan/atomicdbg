@@ -373,7 +373,11 @@ details: the models, load buffering, spinning, and what the search skips.
   exchange and compare-exchange, as libatomic does; up to 256 bytes.
 - **Uninstrumented code:** object files and libraries linked into a test are
   invisible to the checker, as are atomics in system libraries other than
-  the ones [modelled](docs/how-it-works.md).
+  the ones [modelled](docs/how-it-works.md). The same holds for inline assembly
+  that is not a fence. If such code gets a pointer to an object that another
+  thread uses at the same time, the result is not exhaustive and names the
+  call. A call through a function pointer, or a pointer that the code finds
+  elsewhere, is not noticed.
 - **`adbg reorder`:**
   - identifies locations by declaration: the variable and member path, with
     `p->f` and `(*p).f` the same. It assumes different pointers do not alias.

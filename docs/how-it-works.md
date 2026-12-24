@@ -7,12 +7,18 @@ The README has the commands and the limitations.
   runtime:
   - atomic loads, stores, RMWs and CAS operations, including libatomic's
     calls for atomics larger than 8 bytes
-  - fences, including `_mm_mfence` and inline assembly with `mfence` or a
-    `lock` prefix (taken as seq_cst fences)
-  - memcpy and memset, and the reads of strlen, strcmp, memcmp, memchr and
-    similar functions
+  - fences, including `_mm_mfence` and inline assembly with `mfence`,
+    `dmb ish` or a `lock` prefix (taken as seq_cst fences)
+  - memcpy, memset, strlen, strcmp, strcpy, strncpy, memcmp, memchr, strchr
+    and similar functions
   - plain loads and stores that might reach shared memory, including
     `thread_local` variables whose address escapes
+
+  `pass/External.cpp` lists what the calls that are not instrumented do. The
+  pass reports any other call that gets a pointer to memory other threads may
+  see. The runtime then checks whether another thread accesses the same object
+  with no happens-before order between the access and the call. If so, the
+  call may hide a race, and the result is not exhaustive.
 
   Stack slots whose address never escapes are skipped. Helper functions from
   `<atomic>` are inlined first, so every event points at the user's source

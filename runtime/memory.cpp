@@ -109,6 +109,12 @@ void heapAllocated(uintptr_t a, uint64_t n) {
   Blocks[a] = {a + n, self->id, self->nallocs++};
 }
 
+std::pair<uintptr_t, uintptr_t> heapBlock(uintptr_t a) {
+  auto it = Blocks.upper_bound(a);
+  if (it == Blocks.begin() || (--it)->second.end <= a) return {a, a};
+  return {it->first, it->second.end};
+}
+
 uint64_t heapBlockSize(uintptr_t a) {
   auto it = Blocks.find(a);
   return it == Blocks.end() ? 0 : it->second.end - a;

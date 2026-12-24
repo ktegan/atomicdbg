@@ -208,7 +208,10 @@ void printResult(const TestResult &r) {
     printf("INCOMPLETE  %s  all %lu runs were discarded; nothing was checked\n", r.test, (unsigned long)r.search.n.discarded);
   else if (S->status == StBound)
     printf("INCOMPLETE  %s  all %lu executions were cut off (%s); nothing was checked\n", r.test, (unsigned long)r.search.n.execs, r.search.n.cutOffBy);
-  if (S->status != StOk && S->status != StBound) printFailure(r);
+  if (S->status != StOk && S->status != StBound) {
+    printFailure(r);
+    if (S->capped & CapUnseen) printf("  note: the checker does not see what the %s does to shared memory, so this failure may be wrong\n", S->unseen);
+  }
   if (S->status != StOk) return;
   printPass(r);
   if (O.stats) printStats(r.search.n);

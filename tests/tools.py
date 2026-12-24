@@ -267,6 +267,12 @@ def analysis_caught_pointer():
     return True, out
 
 
+def analysis_struct_by_value():
+    # the callee's copy of a struct is shared although the caller's never is
+    out = analysis("struct_by_value")
+    return "PASS  struct_by_value" in out and "wrong" not in out, out
+
+
 def analysis_keep_before_unknown_code():
     # a read with a known write that another thread reads is covered, whatever runs after it
     out = analysis("keep_before_unknown_code", "--fail-if-not-safe")
@@ -499,7 +505,7 @@ def nothing_left_running():
             if int(stat[3]) == p.pid and stat[0] != "Z": left.append(f"{t}: {q}"); os.kill(int(q), signal.SIGKILL)
     return not left, "\n".join(left)
 
-CASES = [c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
+CASES = [analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_cost, weaken_crlf_utf8, weaken_leaves_only_sources, uninstrumented_warning, opt_flag, axioms_selftest, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, graphs_consistent_locks, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,

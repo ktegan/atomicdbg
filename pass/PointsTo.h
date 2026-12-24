@@ -28,9 +28,10 @@ using Pts = std::set<Cell>;
 struct Object {
   enum Kind { Global, Stack, Heap, Func, Unknown } kind;
   const llvm::Value *v;                                  // global, alloca, allocating call or function
-  std::string why;                                   // Unknown: what the analysis could not follow
-  std::map<int64_t, std::pair<uint64_t, Pts>> mem;   // contents: offset -> (bytes, pointers)
-  std::string escaped;                               // reason, if code the analysis cannot see may reach it
+  std::string why = {};                              // Unknown: what the analysis could not follow
+  std::map<int64_t, std::pair<uint64_t, Pts>> mem = {}; // contents: offset -> (bytes, pointers)
+  std::string escaped = {};                          // reason, if code the analysis cannot see may reach it
+  bool copied = false;                               // passed by value: a callee's copy may be captured
   bool shared = true;                                // false for stack slots whose address is never captured
 };
 

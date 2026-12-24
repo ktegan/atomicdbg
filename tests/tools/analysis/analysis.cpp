@@ -350,3 +350,15 @@ ADBG_TEST(pointer_through_asm) {
     return nullptr;
   }, readYstoreX);
 }
+
+// The callee gets a copy of the struct, and shares that.
+struct Big { alignas(4) int y; long pad[4]; };
+__attribute__((noinline)) static void shareCopy(Big b) {
+  atomic<int> x{0};
+  thread t([&] { int v = atomic_ref<int>(b.y).load(RLX); x.store(v, RLX); });
+  int r = x.load(RLX);
+  atomic_ref<int>(b.y).store(1, RLX);
+  t.join();
+  ADBG_REACHABLE(r == 1, "the thread's store is read before ours");
+}
+ADBG_TEST(struct_by_value) { shareCopy({}); }

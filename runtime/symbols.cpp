@@ -67,25 +67,33 @@ void nameObject(uintptr_t a, uint64_t n, const char *name) {
   else Objs[it->second].name = name;
 }
 
+// The global that contains a, or null.
+static const Sym *symbolAt(uintptr_t a) {
+  auto it = std::upper_bound(Syms.begin(), Syms.end(), a, [](uintptr_t x, const Sym &s) { return x < s.addr; });
+  return it != Syms.begin() && a < (--it)->addr + it->size ? &*it : nullptr;
+}
+
+std::pair<uintptr_t, uintptr_t> namedObject(uintptr_t a) {
+  if (const Sym *s = symbolAt(a)) return {s->addr, s->addr + s->size};
+  std::pair<uintptr_t, uintptr_t> r{a, a + 1};
+  for (const Obj &o : Objs)
+    if (a >= o.addr && a < o.addr + o.size && o.size > r.second - r.first) r = {o.addr, o.addr + o.size};
+  return r;
+}
+
 std::string symbolize(uintptr_t a) {
   const Obj *best = nullptr;
   for (const Obj &o : Objs)
     if (a >= o.addr && a < o.addr + o.size && (!best || o.size < best->size)) best = &o;
   if (best) return a == best->addr ? best->name : best->name + std::string("+") + std::to_string(a - best->addr);
-  auto it = std::upper_bound(Syms.begin(), Syms.end(), a, [](uintptr_t x, const Sym &s) { return x < s.addr; });
-  if (it != Syms.begin()) {
-    --it;
-    if (a < it->addr + it->size) {
-      std::string n = demangle(it->name);
-      return a == it->addr ? n : n + "+" + std::to_string(a - it->addr);
-    }
+  if (const Sym *s = symbolAt(a)) {
+    std::string n = demangle(s->name);
+    return a == s->addr ? n : n + "+" + std::to_string(a - s->addr);
   }
   char buf[32];
   snprintf(buf, sizeof buf, "0x%lx", (unsigned long)a);
   return buf;
 }
-
-
 
 // "dir/file.cpp:12:5" -> "file.cpp:12"
 std::string shortSrc(const char *src) {

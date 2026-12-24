@@ -309,6 +309,10 @@ void __adbg_access(void *p, uint64_t n, int write, const char *src) {
   hbPost(src);
 }
 
+void __adbg_unseen(void *callee, void *p, int writes, const char *what, const char *src) {
+  if (instrumented() && !isInstrumented(callee)) unseenCall((uintptr_t)p, writes, what, src);
+}
+
 // ---------------------------------------------------------------- objects
 void __adbg_alloc(void *p, uint64_t n) {
   if (!instrumented() || !p) return;
@@ -333,6 +337,7 @@ void __adbg_free(void *p) {
 void __adbg_name(void *p, uint64_t n, const char *name) { nameObject((uintptr_t)p, n, name); }
 
 void __adbg_analysis(const char *const *tab, int n) { addUnanalysed(tab, n); }
+void __adbg_functions(void *const *tab, int n) { addFunctions(tab, n); }
 
 // Runs before each call that a test makes: fills the stack the callee will use.
 // Leftovers of earlier calls would make equal passes of a spin loop look

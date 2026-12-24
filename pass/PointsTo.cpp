@@ -17,7 +17,7 @@ PointsTo::PointsTo(Module &M, Where where, int mutant)
 }
 
 int PointsTo::newObj(Object::Kind k, const Value *v) {
-  Objs.push_back({k, v, "", {}, "", true});
+  Objs.push_back({.kind = k, .v = v});
   return Objs.size() - 1;
 }
 
@@ -341,10 +341,8 @@ void PointsTo::externalCall(const CallBase &CB, const Function &F) {
 
 void PointsTo::call(const CallBase &CB) {
   const Value *Callee = CB.getCalledOperand()->stripPointerCasts();
-  if (auto *IA = dyn_cast<InlineAsm>(Callee)) {
-    StringRef S = IA->getAsmString();
-    if (!S.trim().empty() && !S.contains("mfence") && !S.contains("lock") && giveUp.empty())
-      giveUp = "inline assembly at " + where(&CB);
+  if (isa<InlineAsm>(Callee)) {
+    if (External X = Externals::inlineAsm(CB); !X.effectsKnown && giveUp.empty()) giveUp = X.what + " at " + where(&CB);
     if (!CB.getType()->isVoidTy()) // it may return its inputs
       for (const Use &A : CB.args()) add(&CB, pts(A.get()));
     return;
@@ -353,6 +351,9 @@ void PointsTo::call(const CallBase &CB) {
   for (const Function *F : targets(CB, &unknownTarget)) {
     if (!F->isDeclaration()) {
       for (unsigned i = 0; i < CB.arg_size(); ++i) {
+        // The callee's copy of a struct passed by value is taken as the same object.
+        if (CB.isByValArgument(i))
+          for (Cell c : pts(CB.getArgOperand(i))) Objs[c.obj].copied = true;
         if (i < F->arg_size()) add(F->getArg(i), pts(CB.getArgOperand(i)));
         else if (F->isVarArg()) escape(pts(CB.getArgOperand(i)), "passed to variadic function " + demangle(F->getName().str()));
       }
@@ -475,7 +476,7 @@ void PointsTo::solve() {
     }
   }
   for (Object &o : Objs)
-    if (o.kind == Object::Stack) o.shared = !o.escaped.empty() || PointerMayBeCaptured(o.v, true);
+    if (o.kind == Object::Stack) o.shared = o.copied || !o.escaped.empty() || PointerMayBeCaptured(o.v, true);
 }
 
 } // namespace adbg

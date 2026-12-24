@@ -63,6 +63,7 @@ static std::vector<std::string> limitsHit(const Search &s) {
   add(S->capped & CapCert, n(kCertRuns) + " executions per certification (--model " + O.model + ")");
   add(S->capped & CapLateSync, "releases not promised (racy loads and loads over 16 bytes take no promises)");
   add(S->capped & CapUnconfirmed, "executions that crashed or timed out before a later write's value was written");
+  add(S->capped & CapUnseen, "what the " + std::string(S->unseen) + " does to shared memory (not modelled)");
   return l;
 }
 

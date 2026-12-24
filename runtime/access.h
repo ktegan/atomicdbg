@@ -19,6 +19,12 @@ void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src);
 // Uninstrumented code will write [a, a+n) for the current thread.
 void unseenWrite(uintptr_t a, uint64_t n, const char *src);
 
+// A call may read, and if `writes` write, the object at a (0: any memory). The
+// runtime does not see which bytes, so it cannot find their races. Notes the
+// limit if another thread accesses the object in no order with the call, or
+// has an atomic at a itself. what, src: the call, for the message.
+void unseenCall(uintptr_t a, bool writes, const char *what, const char *src);
+
 // Accesses in an adbg::RacyScope. string: a memcpy or memset, which may run as
 // a fast-string instruction.
 void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src);

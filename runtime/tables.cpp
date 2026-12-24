@@ -125,6 +125,7 @@ void mergeWorker(const Shared &w) {
   S->boundHit |= w.boundHit;
   S->nondeterministic |= w.nondeterministic;
   S->capped |= w.capped;
+  if (!S->unseen[0]) memcpy(S->unseen, w.unseen, sizeof S->unseen);
   S->hbChecks += w.hbChecks;
   for (int k = 0; k < kMaxIgnore; ++k) S->ignored[k] += w.ignored[k];
   S->reachFull |= w.reachFull;

@@ -4,6 +4,7 @@
 #include "tables.h"
 
 #include <map>
+#include <set>
 
 namespace adbg {
 
@@ -12,6 +13,11 @@ static std::map<const char *, const char *> &unanalysedWhy() { // filled by cons
   static std::map<const char *, const char *> m;
   return m;
 }
+
+// Filled by the modules' constructors, so constructed before them.
+static __attribute__((init_priority(101))) std::set<void *> functions;
+void addFunctions(void *const *tab, int n) { functions.insert(tab, tab + n); }
+bool isInstrumented(void *f) { return f && functions.count(f); }
 
 void addUnanalysed(const char *const *tab, int n) {
   ++analysedModules;

@@ -39,7 +39,7 @@ struct Header {
   double left;    // --time seconds left
   Work::Sizes work;
 };
-constexpr char kMagic[8] = "adbgck5";
+constexpr char kMagic[8] = "adbgck6";
 static_assert(std::is_trivially_copyable_v<Shared> && std::is_trivially_copyable_v<Header>);
 
 // Calls io for each part after the header, until one fails.

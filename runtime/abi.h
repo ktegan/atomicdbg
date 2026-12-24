@@ -41,6 +41,11 @@ void __adbg_memcpy(void *dst, void *from, uint64_t n, int shared, const char *sr
 void __adbg_memset(void *dst, int v, uint64_t n, const char *src);
 void __adbg_access(void *p, uint64_t n, int write, const char *src); // the call itself does the access
 
+// The call at src to the function callee (null: an intrinsic or assembly) may
+// read, and if `writes` write, the object at p (null: any memory). The
+// runtime does not see which bytes.
+void __adbg_unseen(void *callee, void *p, int writes, const char *what, const char *src);
+
 // Objects.
 void __adbg_alloc(void *p, uint64_t n);
 void __adbg_free(void *p);
@@ -50,4 +55,6 @@ void __adbg_clear();
 // Called by a constructor of each instrumented module. tab: n pairs of a read
 // the promise analysis does not cover and the reason.
 void __adbg_analysis(const char *const *tab, int n);
+// The same. tab: the n functions the module defines, but for its static ones.
+void __adbg_functions(void *const *tab, int n);
 }

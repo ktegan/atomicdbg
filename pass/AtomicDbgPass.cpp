@@ -18,8 +18,10 @@
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
+#include "External.h"
 #include "PromiseAnalysis.h"
 #include "../runtime/abi.h"
+#include <optional>
 #include <set>
 
 using namespace llvm;
@@ -89,7 +91,8 @@ struct Instrument : PassInfoMixin<Instrument> {
   Type *PtrTy, *I64, *I32, *VoidTy;
   StringMap<Constant *> SrcStrings;
   FunctionCallee FLoad, FStore, FRmw, FCas, FFence, FSfence, FRead, FWrite, FWriteNt, FMemcpy,
-      FMemset, FFree, FName, FAccess, FAlloc, FClear;
+      FMemset, FFree, FName, FAccess, FUnseen, FAlloc, FClear;
+  std::optional<adbg::Externals> Ext;
   DominatorTree DT;
   DenseMap<const Instruction *, adbg::ReadVerdict> Verdicts;
   std::vector<Constant *> Unanalysed; // (source, reason) pairs of reads the analysis does not cover
@@ -330,54 +333,101 @@ struct Instrument : PassInfoMixin<Instrument> {
                              B.CreateZExt(MS->getValue(), I32),
                              B.CreateZExtOrTrunc(MS->getLength(), I64), src(I)});
       MS->eraseFromParent();
-    } else if (auto *CB = dyn_cast<CallBase>(I)) {
-      if (Value *Size = allocSize(*CB)) {
-        if (isFree(*CB)) B.CreateCall(FFree, {CB->getArgOperand(0)});
-        noteAlloc(CB, Size);
-      } else if (isFree(*CB)) B.CreateCall(FFree, {CB->getArgOperand(0)});
-      else if (isFence(*CB)) B.CreateCall(FFence, {B.getInt32(adbg::SeqCst), src(I)});
-      else if (isSfence(*CB)) B.CreateCall(FSfence, {src(I)});
-      else if (isGenericAtomic(*CB)) handleGeneric(CB, B);
-      else handleString(CB, B);
-    }
+    } else handleCall(cast<CallBase>(I), B);
   }
 
-  // Reads by C string and memory functions, reported as plain accesses.
-  void handleString(CallBase *CB, IRBuilder<> &B) {
-    StringRef N = CB->getCalledFunction()->getName();
-    Value *S = src(CB);
-    auto read = [&](IRBuilder<> &B, Value *P, Value *Len) { B.CreateCall(FAccess, {P, B.CreateZExtOrTrunc(Len, I64), B.getInt32(0), S}); };
-    auto len = [&](Value *P) { return B.CreateAdd(B.CreateCall(M->getOrInsertFunction("strlen", I64, PtrTy), {P}), B.getInt64(1)); };
-    auto nlen = [&](Value *P, Value *Max) {
-      Value *L = B.CreateCall(M->getOrInsertFunction("strnlen", I64, PtrTy, I64), {P, Max});
-      return B.CreateSelect(B.CreateICmpULT(L, Max), B.CreateAdd(L, B.getInt64(1)), L);
+  // The external function, intrinsic or assembly that CB calls. Of a function
+  // of the module only whether it allocates or frees: a test may define those.
+  std::optional<adbg::External> external(const CallBase &CB) {
+    if (CB.isInlineAsm()) return adbg::Externals::inlineAsm(CB);
+    const Function *F = CB.getCalledFunction();
+    if (!F) return {};
+    adbg::External X = Ext->classify(CB, *F);
+    if (!F->isDeclaration()) X.accesses.clear(), X.seen = true;
+    return X;
+  }
+
+  // Whether the call accesses memory through argument i that other threads
+  // may see, as far as X says.
+  bool touchesShared(const CallBase &CB, const adbg::External &X, unsigned i) {
+    Value *A = CB.getArgOperand(i);
+    if (!A->getType()->isPointerTy() || isa<ConstantPointerNull>(A)) return false;
+    if (X.effectsKnown && !(i < 64 && (X.reads | X.writes) >> i & 1)) return false;
+    return !isLibraryObject(A) && mayBeShared(A);
+  }
+
+  // One of libstdc++'s own variables, such as std::cout.
+  static bool isLibraryObject(const Value *P) {
+    auto *G = dyn_cast<GlobalVariable>(getUnderlyingObject(P, 16));
+    return G && G->isDeclaration() && G->getName().starts_with("_ZS");
+  }
+
+  // Whether the runtime must be told that it does not see what CB does.
+  bool unseen(const CallBase &CB, const adbg::External &X) {
+    if (X.seen) return false;
+    if (CB.isInlineAsm()) return true;
+    for (unsigned i = 0; i < CB.arg_size(); ++i)
+      if (touchesShared(CB, X, i)) return true;
+    return false;
+  }
+
+  bool wantedCall(const CallBase &CB) {
+    auto X = external(CB);
+    if (!X) return false;
+    if (X->frees || !X->sizeArgs.empty() || X->sync || isGenericAtomic(CB) || unseen(CB, *X)) return true;
+    return any_of(X->accesses, [&](const adbg::External::Access &A) { return mayBeShared(CB.getArgOperand(A.arg)); });
+  }
+
+  void handleCall(CallBase *CB, IRBuilder<> &B) {
+    if (isGenericAtomic(*CB)) return handleGeneric(CB, B);
+    const adbg::External X = *external(*CB);
+    if (X.frees) B.CreateCall(FFree, {CB->getArgOperand(0)});
+    if (!X.sizeArgs.empty()) {
+      Value *Size = B.getInt64(1);
+      for (unsigned i : X.sizeArgs) Size = B.CreateMul(Size, B.CreateZExtOrTrunc(CB->getArgOperand(i), I64));
+      noteAlloc(CB, Size);
+    }
+    if (X.sync == adbg::External::Fence) B.CreateCall(FFence, {B.getInt32(adbg::SeqCst), src(CB)});
+    if (X.sync == adbg::External::StoreFence) B.CreateCall(FSfence, {src(CB)});
+    for (const auto &A : X.accesses)
+      if (mayBeShared(CB->getArgOperand(A.arg))) noteAccess(CB, A);
+    if (unseen(*CB, X)) noteUnseen(CB, X, B);
+  }
+
+  // Reports the access A of a call to a C string or memory function.
+  void noteAccess(CallBase *CB, const adbg::External::Access &A) {
+    using Access = adbg::External::Access;
+    // Up to the result: known only after the call, which only reads.
+    IRBuilder<> B(A.extent == Access::UpToResult ? CB->getNextNode() : CB);
+    Value *P = CB->getArgOperand(A.arg), *One = B.getInt64(1);
+    Value *Max = A.lengthArg < 0 ? nullptr : B.CreateZExtOrTrunc(CB->getArgOperand(A.lengthArg), I64);
+    auto string = [&](Value *S) { // its length with the end, but at most Max
+      if (!Max) return B.CreateAdd(B.CreateCall(M->getOrInsertFunction("strlen", I64, PtrTy), {S}), One);
+      Value *L = B.CreateCall(M->getOrInsertFunction("strnlen", I64, PtrTy, I64), {S, Max});
+      return B.CreateSelect(B.CreateICmpULT(L, Max), B.CreateAdd(L, One), L);
     };
-    if (N == "strlen") read(B, CB->getArgOperand(0), len(CB->getArgOperand(0)));
-    else if (N == "strnlen") read(B, CB->getArgOperand(0), nlen(CB->getArgOperand(0), B.CreateZExtOrTrunc(CB->getArgOperand(1), I64)));
-    else if (N == "strcmp") {
-      read(B, CB->getArgOperand(0), len(CB->getArgOperand(0)));
-      read(B, CB->getArgOperand(1), len(CB->getArgOperand(1)));
-    } else if (N == "strncmp") {
-      Value *Max = B.CreateZExtOrTrunc(CB->getArgOperand(2), I64);
-      read(B, CB->getArgOperand(0), nlen(CB->getArgOperand(0), Max));
-      read(B, CB->getArgOperand(1), nlen(CB->getArgOperand(1), Max));
-    } else if (N == "memcmp" || N == "bcmp") {
-      read(B, CB->getArgOperand(0), CB->getArgOperand(2));
-      read(B, CB->getArgOperand(1), CB->getArgOperand(2));
-    } else if (N == "memchr") { // up to and including the match
-      IRBuilder<> A(CB->getNextNode());
-      Value *P = CB->getArgOperand(0), *Max = A.CreateZExtOrTrunc(CB->getArgOperand(2), I64);
-      Value *Upto = A.CreateAdd(A.CreatePtrDiff(A.getInt8Ty(), CB, P), A.getInt64(1));
-      read(A, P, A.CreateSelect(A.CreateIsNull(CB), Max, Upto));
+    Value *Len = nullptr;
+    switch (A.extent) {
+    case Access::Bytes: Len = Max; break;
+    case Access::String: Len = string(A.source < 0 ? P : CB->getArgOperand(A.source)); break;
+    case Access::UpToResult:
+      Len = B.CreateSelect(B.CreateIsNull(CB), Max ? Max : string(P), B.CreateAdd(B.CreatePtrDiff(B.getInt8Ty(), CB, P), One));
     }
+    B.CreateCall(FAccess, {P, Len, B.getInt32(A.write), src(CB)});
   }
 
-  static bool isString(const CallBase &CB) {
-    const Function *C = CB.getCalledFunction();
-    if (!C) return false;
-    StringRef N = C->getName();
-    return N == "strlen" || N == "strnlen" || N == "strcmp" || N == "strncmp" || N == "memcmp" || N == "bcmp" ||
-           N == "memchr";
+  // Tells the runtime which memory the call may access without its knowing.
+  void noteUnseen(CallBase *CB, const adbg::External &X, IRBuilder<> &B) {
+    Value *Null = ConstantPointerNull::get(cast<PointerType>(PtrTy));
+    Value *Callee = CB->isInlineAsm() || CB->getCalledFunction()->isIntrinsic() ? Null : CB->getCalledOperand();
+    bool any = false;
+    for (unsigned i = 0; i < CB->arg_size(); ++i)
+      if (touchesShared(*CB, X, i)) {
+        bool writes = !X.effectsKnown || (X.writes >> i & 1);
+        B.CreateCall(FUnseen, {Callee, CB->getArgOperand(i), B.getInt32(writes), str(X.what), src(CB)});
+        any = true;
+      }
+    if (!any) B.CreateCall(FUnseen, {Callee, Null, B.getInt32(1), str(X.what), src(CB)});
   }
 
   // libatomic's generic calls for atomics that are not lock-free:
@@ -406,38 +456,6 @@ struct Instrument : PassInfoMixin<Instrument> {
     CB->eraseFromParent();
   }
 
-  // _mm_mfence and inline assembly with mfence or a lock prefix: modelled
-  // as seq_cst fences.
-  static bool isFence(const CallBase &CB) {
-    if (auto *IA = dyn_cast<InlineAsm>(CB.getCalledOperand())) {
-      StringRef A = IA->getAsmString();
-      return A.contains("mfence") || A.contains("lock ") || A.contains("lock;") || A.contains("lock\t");
-    }
-    const Function *C = CB.getCalledFunction();
-    return C && C->getName() == "llvm.x86.sse2.mfence";
-  }
-
-  // _mm_sfence: orders non-temporal stores.
-  static bool isSfence(const CallBase &CB) {
-    const Function *C = CB.getCalledFunction();
-    return C && C->getName() == "llvm.x86.sse.sfence";
-  }
-
-  // Bytes allocated by an allocation call, or null if CB is not one.
-  Value *allocSize(CallBase &CB) {
-    const Function *C = CB.getCalledFunction();
-    if (!C || CB.arg_size() == 0 || !CB.getType()->isPointerTy()) return nullptr;
-    StringRef N = C->getName();
-    if (N == "malloc" || N.starts_with("_Znwm") || N.starts_with("_Znam") || N == "__cxa_allocate_exception")
-      return CB.getArgOperand(0);
-    if ((N == "realloc" || N == "aligned_alloc") && CB.arg_size() == 2) return CB.getArgOperand(1);
-    if (N == "calloc" && CB.arg_size() == 2) {
-      IRBuilder<> B(&CB);
-      return B.CreateMul(B.CreateZExtOrTrunc(CB.getArgOperand(0), I64), B.CreateZExtOrTrunc(CB.getArgOperand(1), I64));
-    }
-    return nullptr;
-  }
-
   // Tells the runtime about the block an allocation call returned.
   void noteAlloc(CallBase *CB, Value *Size) {
     Instruction *At = CB->getNextNode();
@@ -447,26 +465,7 @@ struct Instrument : PassInfoMixin<Instrument> {
     A.CreateCall(FAlloc, {CB, A.CreateZExtOrTrunc(Size, I64)});
   }
 
-  static bool isAlloc(const CallBase &CB) {
-    const Function *C = CB.getCalledFunction();
-    if (!C) return false;
-    StringRef N = C->getName();
-    return N == "malloc" || N == "calloc" || N == "realloc" || N == "aligned_alloc" || N.starts_with("_Znwm") ||
-           N.starts_with("_Znam") || N == "__cxa_allocate_exception";
-  }
-
-  static bool isFree(const CallBase &CB) {
-    const Function *C = CB.getCalledFunction();
-    if (!C || CB.arg_size() == 0) return false;
-    StringRef N = C->getName();
-    return N == "free" || N == "realloc" || N.starts_with("_ZdlPv") ||
-           N.starts_with("_ZdaPv");
-  }
-
-  // libstdc++'s count of futex waiters. Its notify skips the wake when it
-  // reads no waiter, which the C++ model allows (store buffering against the
-  // waiter's flag load) but hardware practically never shows. Left native, it
-  // always reads the newest count.
+  // Whether the pass replaces I or adds a runtime call for it.
   bool wanted(Instruction &I) {
     if (isAtomicInst(I)) {
       if (auto *Fe = dyn_cast<FenceInst>(&I))
@@ -481,23 +480,25 @@ struct Instrument : PassInfoMixin<Instrument> {
     if (auto *MT = dyn_cast<MemTransferInst>(&I))
       return mayBeShared(MT->getRawDest()) || mayBeShared(MT->getRawSource());
     if (auto *MS = dyn_cast<MemSetInst>(&I)) return mayBeShared(MS->getRawDest());
-    if (auto *CB = dyn_cast<CallBase>(&I))
-      return isFree(*CB) || isAlloc(*CB) || isFence(*CB) || isSfence(*CB) || isGenericAtomic(*CB) ||
-             (isString(*CB) && std::any_of(CB->arg_begin(), CB->arg_end(), [&](Value *A) {
-                return A->getType()->isPointerTy() && mayBeShared(A);
-              }));
+    if (auto *CB = dyn_cast<CallBase>(&I)) return wantedCall(*CB);
     return false;
   }
 
-  // A constructor that gives the runtime the reads the analysis does not
-  // cover; the runtime also counts the modules that register.
-  void registerAnalysis() {
+  // A constructor that tells the runtime which functions the module defines,
+  // and the reads the promise analysis does not cover.
+  void registerModule() {
     LLVMContext &C = M->getContext();
-    auto *AT = ArrayType::get(PtrTy, Unanalysed.size());
-    auto *Tab = new GlobalVariable(*M, AT, true, GlobalValue::PrivateLinkage, ConstantArray::get(AT, Unanalysed), "adbg.unanalysed");
+    auto table = [&](ArrayRef<Constant *> Items, const char *Name) {
+      auto *AT = ArrayType::get(PtrTy, Items.size());
+      return new GlobalVariable(*M, AT, true, GlobalValue::PrivateLinkage, ConstantArray::get(AT, Items), Name);
+    };
+    std::vector<Constant *> Defined;
+    for (Function &F : *M)
+      if (!F.isDeclaration() && !F.hasLocalLinkage()) Defined.push_back(&F);
     Function *Ctor = Function::Create(FunctionType::get(VoidTy, false), GlobalValue::InternalLinkage, "adbg.analysis", M);
     IRBuilder<> B(BasicBlock::Create(C, "", Ctor));
-    B.CreateCall(ADBG_ENTRY(__adbg_analysis), {Tab, B.getInt32(Unanalysed.size() / 2)});
+    B.CreateCall(ADBG_ENTRY(__adbg_analysis), {table(Unanalysed, "adbg.unanalysed"), B.getInt32(Unanalysed.size() / 2)});
+    B.CreateCall(ADBG_ENTRY(__adbg_functions), {table(Defined, "adbg.functions"), B.getInt32(Defined.size())});
     B.CreateRetVoid();
     appendToGlobalCtors(*M, Ctor, 65535);
   }
@@ -505,6 +506,7 @@ struct Instrument : PassInfoMixin<Instrument> {
   PreservedAnalyses run(Module &Mod, ModuleAnalysisManager &) {
     M = &Mod;
     DL = &Mod.getDataLayout();
+    Ext.emplace(Mod);
     findSharedTLS(Mod);
     LLVMContext &C = Mod.getContext();
     PtrTy = PointerType::getUnqual(C);
@@ -525,6 +527,7 @@ struct Instrument : PassInfoMixin<Instrument> {
     FFree = ADBG_ENTRY(__adbg_free);
     FName = ADBG_ENTRY(__adbg_name);
     FAccess = ADBG_ENTRY(__adbg_access);
+    FUnseen = ADBG_ENTRY(__adbg_unseen);
     FAlloc = ADBG_ENTRY(__adbg_alloc);
     FClear = ADBG_ENTRY(__adbg_clear);
     collectFieldNames(Mod);
@@ -538,14 +541,14 @@ struct Instrument : PassInfoMixin<Instrument> {
       SmallVector<Instruction *, 64> Work, Calls;
       for (Instruction &I : instructions(F)) {
         if (wanted(I)) Work.push_back(&I);
-        else if (auto *CB = dyn_cast<CallBase>(&I); CB && !isa<IntrinsicInst>(CB) && !CB->isInlineAsm()) Calls.push_back(CB);
+        if (auto *CB = dyn_cast<CallBase>(&I); CB && !isGenericAtomic(*CB) && !isa<IntrinsicInst>(CB) && !CB->isInlineAsm()) Calls.push_back(CB);
       }
       for (Instruction *I : Calls) IRBuilder<>(I).CreateCall(FClear);
       DT.recalculate(F);
       nameLocals(F);
       for (Instruction *I : Work) handle(I);
     }
-    registerAnalysis();
+    registerModule();
     return PreservedAnalyses::none();
   }
 };
