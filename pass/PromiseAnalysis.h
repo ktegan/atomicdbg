@@ -3,7 +3,6 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/Module.h"
-#include <functional>
 #include <string>
 
 namespace adbg {
@@ -19,9 +18,8 @@ struct ReadVerdict {
   std::string why;
 };
 
-// Verdicts for the atomic loads, RMWs and compare-exchanges of M. `where`
-// names an instruction's source location for the reasons given.
+// Verdicts for the atomic loads, RMWs and compare-exchanges of M.
 llvm::DenseMap<const llvm::Instruction *, ReadVerdict>
-analysePromises(llvm::Module &M, std::function<std::string(const llvm::Instruction *)> where);
+analysePromises(llvm::Module &M);
 
 } // namespace adbg

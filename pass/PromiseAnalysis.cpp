@@ -18,15 +18,11 @@
 //    only one module registered.
 //  * Uninstrumented code calls back into the module only through function
 //    pointers it was given.
-//
-// ADBG_ANALYSIS_MUTANT=n plants bug n, to check that the differential tests
-// (validate/fuzz.py) catch analysis bugs: 1 stores through loaded pointers
-// lost, 2 a thread's own reads ignored, 3 memcpy lost, 4 indirect calls lost,
-// 5 callees' effects lost, 6 branches and loops after the read ignored, 7
-// callers' rest ignored, 8 every read pruned, 9 joins ignored.
 
 #include "PromiseAnalysis.h"
+#include "Mutant.h"
 #include "PointsTo.h"
+#include "SourceNames.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/InlineAsm.h"
@@ -56,17 +52,14 @@ struct Effects {
 
 struct ReadVerdicts {
   Module &M;
-  PointsTo::Where where;
-  int mutant;
   PointsTo PT;
 
-  ReadVerdicts(Module &M, PointsTo::Where where, int mutant) : M(M), where(where), mutant(mutant), PT(M, where, mutant) {
-    PT.solve();
-    if (!PT.giveUp.empty()) return;
+  explicit ReadVerdicts(Module &M) : M(M), PT(M) {
+    if (!PT.gaveUp().empty()) return;
     summarise();
     threads();
     continuations();
-    if (mutant != 9) joined();
+    if (!planted(Mutant::IgnoresJoins)) joined();
   }
 
   // --- effects ---
@@ -104,13 +97,13 @@ struct ReadVerdicts {
         }
         e.spawn |= X.kind == External::StartsThread;
         if (X.exception) exception();
-        if (!X.effectsKnown) unk(PT.unknown(X.what + " at " + where(&I)));
+        if (!X.effectsKnown) unk(PT.unknown(X.what + " at " + SourceNames::place(I)));
         for (Cell c : PT.runs(*CB, X.kind)) {
           const Function *D = PT.function(c.obj);
           if (PT.object(c.obj).kind == Object::Unknown) unk(c.obj);
           if (!D || !D->isDeclaration() || Externals::noEffect(D->getName())) continue;
           if (Externals::errorDtor(D->getName())) exception();
-          else unk(PT.unknown("call to " + demangle(D->getName().str()) + " through the one at " + where(&I)));
+          else unk(PT.unknown("call to " + demangle(D->getName().str()) + " through the one at " + SourceNames::place(I)));
         }
       }
       if (unknownTarget >= 0) unk(unknownTarget);
@@ -141,7 +134,7 @@ struct ReadVerdicts {
   // Effects of running I, including the functions it calls.
   Effects run(const Instruction &I) {
     Effects e = Local[&I];
-    if (mutant != 5)
+    if (!planted(Mutant::IgnoresCallees))
       for (const Function *F : callees(I)) e.add(Summary[F]);
     return e;
   }
@@ -166,7 +159,7 @@ struct ReadVerdicts {
     for (const Instruction *I = from->getNextNode(); I; I = I->getNextNode()) e.add(run(*I));
     std::set<const BasicBlock *> seen;
     std::vector<const BasicBlock *> work(succ_begin(from->getParent()), succ_end(from->getParent()));
-    if (mutant == 6) work.clear();
+    if (planted(Mutant::IgnoresBranchesAndLoops)) work.clear();
     while (!work.empty()) {
       const BasicBlock *B = work.back();
       work.pop_back();
@@ -212,7 +205,7 @@ struct ReadVerdicts {
             for (const Function *E : entries)
               if (reach(E).count(&F)) Cont[E].add(Summary[D]);
         }
-    if (mutant == 7) return;
+    if (planted(Mutant::IgnoresCallers)) return;
     for (bool grew = true; grew;) {
       grew = false;
       for (auto &[I, C] : calls) {
@@ -244,7 +237,7 @@ struct ReadVerdicts {
             Spawns[&F].insert(run.begin(), run.end());
             Runs.push_back(run);
           }
-          if (hidden && PT.giveUp.empty()) PT.giveUp = "a thread with an unknown entry starts at " + where(&I);
+          if (hidden) PT.giveUp("a thread with an unknown entry starts at " + SourceNames::place(I));
         }
     }
   }
@@ -305,7 +298,7 @@ struct ReadVerdicts {
   std::string leaves(const Effects &a, const Function *E, bool multiE,
                      const std::vector<std::pair<const Function *, bool>> &ks, std::string &why) {
     for (auto &[E2, multi2] : ks) {
-      if (E2 == E && (!multiE || mutant == 2)) continue;
+      if (E2 == E && (!multiE || planted(Mutant::IgnoresOwnReads))) continue;
       const Effects &o = Summary[E2];
       for (int w : a.wr) {
         if (PT.object(w).kind == Object::Unknown) {
@@ -320,7 +313,7 @@ struct ReadVerdicts {
   }
 
   ReadVerdict verdict(const Instruction &I) {
-    if (!PT.giveUp.empty()) return {Verdict::Unknown, PT.giveUp};
+    if (!PT.gaveUp().empty()) return {Verdict::Unknown, PT.gaveUp()};
     const Function *F = I.getFunction();
     Effects a = run(I);
     a.rd.clear();
@@ -358,9 +351,8 @@ struct ReadVerdicts {
 } // namespace
 
 DenseMap<const Instruction *, ReadVerdict>
-analysePromises(Module &M, std::function<std::string(const Instruction *)> where) {
-  const char *m = getenv("ADBG_ANALYSIS_MUTANT");
-  ReadVerdicts A(M, where, m ? atoi(m) : 0);
+analysePromises(Module &M) {
+  ReadVerdicts A(M);
   DenseMap<const Instruction *, ReadVerdict> r;
   const char *logPath = getenv("ADBG_ANALYSIS_LOG"); // appends "source verdict reason" per read
   FILE *log = logPath ? fopen(logPath, "a") : nullptr;
@@ -370,10 +362,10 @@ analysePromises(Module &M, std::function<std::string(const Instruction *)> where
                   isa<AtomicCmpXchgInst>(I);
       if (!read) continue;
       ReadVerdict v = A.verdict(I);
-      if (A.mutant == 8 && v.v == Verdict::Keep) v = {Verdict::Prune, ""};
+      if (planted(Mutant::PrunesEveryRead) && v.v == Verdict::Keep) v = {Verdict::Prune, ""};
       r[&I] = v;
       if (log)
-        fprintf(log, "%s %s %s\n", where(&I).c_str(),
+        fprintf(log, "%s %s %s\n", SourceNames::place(I).c_str(),
                 v.v == Verdict::Prune ? "prune" : v.v == Verdict::Keep ? "keep" : "unknown", v.why.c_str());
     }
   if (log) fclose(log);

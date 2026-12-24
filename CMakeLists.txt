@@ -12,7 +12,9 @@ find_package(LLVM 21.1 REQUIRED CONFIG HINTS /usr/lib/llvm-21/lib/cmake/llvm)
 message(STATUS "LLVM ${LLVM_PACKAGE_VERSION} at ${LLVM_DIR}")
 
 # Instrumentation pass, loaded into clang with -fpass-plugin.
-add_library(AtomicDbgPass MODULE pass/AtomicDbgPass.cpp pass/External.cpp pass/PointsTo.cpp pass/PromiseAnalysis.cpp)
+add_library(AtomicDbgPass MODULE
+  pass/AtomicDbgPass.cpp pass/External.cpp pass/Instrumenter.cpp pass/PointsTo.cpp pass/PromiseAnalysis.cpp pass/Sharing.cpp
+  pass/SourceNames.cpp)
 target_include_directories(AtomicDbgPass SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(AtomicDbgPass PRIVATE ${LLVM_DEFINITIONS})
 target_compile_options(AtomicDbgPass PRIVATE -fno-rtti -Wall -Wextra -Wno-unused-parameter)

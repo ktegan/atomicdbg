@@ -106,7 +106,7 @@ def compile_test(files, compiler, opt, out_dir):
             print(f"adbg: warning: {pathlib.Path(f).name} is not compiled by adbg, so it is uninstrumented: "
                   "its atomics and memory accesses are invisible to the checker", file=sys.stderr)
     overlay = compiler.overlay.contents if compiler.overlay else {}
-    mutant = os.environ.get("ADBG_ANALYSIS_MUTANT", "")  # a planted analysis bug (pass/PromiseAnalysis.cpp)
+    mutant = os.environ.get("ADBG_ANALYSIS_MUTANT", "")  # a planted analysis bug (pass/Mutant.h)
     h = hashlib.sha1(repr((CXX, CC, [str(f) for f in files], mutant)).encode())
     for f, deps in zip(commands, parallel(dependencies, commands.values())):
         flags = commands[f] if not overlay else commands[f][:commands[f].index("-ivfsoverlay")]  # its contents count, not its name

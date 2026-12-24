@@ -4,10 +4,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <linux/futex.h>
 #include <map>
 #include <mutex>
 #include <string>
+#include <sys/syscall.h>
 #include <thread>
+#include <unistd.h>
 
 constexpr auto RLX = std::memory_order_relaxed;
 static char text[64];
@@ -77,6 +80,14 @@ ADBG_TEST(locked_map) {
   std::mutex mu;
   together([&] { std::lock_guard g(mu); m[3] = 3; }, [&] { std::lock_guard g(mu); m[4] = 4; });
   ADBG_ASSERT(m.size() == 2);
+}
+static long futex(std::atomic<int> *a, int op, int val) { return syscall(SYS_futex, a, op, val, nullptr, nullptr, 0); }
+// args futex_call: --bound -1
+// expect futex_call: exhaustive
+ADBG_TEST(futex_call) {
+  static std::atomic<int> f;
+  f.store(0, RLX);
+  together([] { futex(&f, FUTEX_WAIT_PRIVATE, 0); }, [] { f.store(1, RLX), futex(&f, FUTEX_WAKE_PRIVATE, 1); });
 }
 // args own_buffers: --bound -1
 // expect own_buffers: exhaustive

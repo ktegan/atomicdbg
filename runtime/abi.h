@@ -11,10 +11,9 @@ namespace adbg {
 
 enum Order : uint8_t { Relaxed = 0, Consume = 1, Acquire = 2, Release = 3, AcqRel = 4, SeqCst = 5 };
 
-// The promise analysis's verdict on an atomic read, passed above its order:
-// no later write may depend on it, or the analysis does not cover it.
+// The promise analysis's verdict on an atomic read: no later write may depend
+// on it, or the analysis does not cover it. 0: a later write may depend on it.
 enum ReadBits { NoPromises = 1, NotAnalysed = 2 };
-constexpr int kReadBitsShift = 8;
 
 // As in llvm::AtomicRMWInst::BinOp (checked by the pass).
 enum RmwOp { RmwXchg, RmwAdd, RmwSub, RmwAnd, RmwNand, RmwOr, RmwXor, RmwMax, RmwMin, RmwUMax, RmwUMin,
@@ -25,11 +24,11 @@ enum CopyShared { SharedDst = 1, SharedSrc = 2 }; // sides of a memcpy that othe
 } // namespace adbg
 
 extern "C" {
-// Atomic operations. order: an Order; of a read, with ReadBits.
-void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src);
+// Atomic operations. order: an Order. verdict: of the read, ReadBits.
+void __adbg_load(void *p, uint64_t n, int order, int verdict, void *out, const char *src);
 void __adbg_store(void *p, uint64_t n, int order, void *in, const char *src);
-void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, const char *src);
-int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expected, void *desired, void *out, const char *src);
+void __adbg_rmw(void *p, uint64_t n, int op, int order, int verdict, void *in, void *out, const char *src);
+int __adbg_cas(void *p, uint64_t n, int succ, int fail, int verdict, int weak, void *expected, void *desired, void *out, const char *src);
 void __adbg_fence(int order, const char *src);
 void __adbg_sfence(const char *src);
 

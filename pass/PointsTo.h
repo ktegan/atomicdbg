@@ -9,7 +9,6 @@
 
 #include "External.h"
 #include "llvm/IR/Instructions.h"
-#include <functional>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -39,18 +38,22 @@ using Functions = std::set<const llvm::Function *>;
 
 class PointsTo {
 public:
-  using Where = std::function<std::string(const llvm::Instruction *)>;
-  // mutant: a planted bug, see PromiseAnalysis.cpp.
-  PointsTo(llvm::Module &M, Where where, int mutant);
-  void solve();
+  explicit PointsTo(llvm::Module &M);
 
-  std::string giveUp; // set if the module as a whole is beyond the analysis
+  // Why the module as a whole is beyond the analysis; empty if it is not.
+  const std::string &gaveUp() const { return GaveUp; }
+  // Marks it so, unless it is already.
+  void giveUp(const std::string &why) {
+    if (GaveUp.empty()) GaveUp = why;
+  }
 
+  // What V may point to.
   const Pts &pts(const llvm::Value *V);
   const Object &object(int o) const { return Objs[o]; }
-  std::string name(int o);
+  std::string name(int o); // for people
   // The unknown object with this reason.
   int unknown(const std::string &why);
+  // The object that stands for all exceptions.
   int exceptions() const { return excObj; }
   // The function that is object o, or null.
   const llvm::Function *function(int o) const {
@@ -80,8 +83,7 @@ public:
 private:
   llvm::Module &M;
   const llvm::DataLayout &DL;
-  Where where;
-  int mutant;
+  std::string GaveUp;
   Externals Ext;
   std::map<std::pair<const llvm::CallBase *, const llvm::Function *>, External> Calls;
 
@@ -99,6 +101,7 @@ private:
   Pts ThrowDtors;        // destructors of exceptions
   Pts KeyDtors, KeyVals; // of all thread-specific keys: destructors, values
 
+  void solve();
   int newObj(Object::Kind k, const llvm::Value *v);
   int obj(Object::Kind k, const llvm::Value *v);
   Pts unknownPts(const std::string &why) { return {{unknown(why), 0}}; }

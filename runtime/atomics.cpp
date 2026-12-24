@@ -213,13 +213,9 @@ void __adbg_racy(int enter) {
 }
 
 // ---------------------------------------------------------------- atomic operations
-// The order of a read has the analysis's verdict above it.
-static int orderOf(int o) { return o & ((1 << kReadBitsShift) - 1); }
-static int verdictOf(int o) { return o >> kReadBitsShift; }
-
-void __adbg_load(void *p, uint64_t n, int order, void *out, const char *src) {
+void __adbg_load(void *p, uint64_t n, int order, int verdict, void *out, const char *src) {
   if (!instrumented()) { memcpy(out, p, n); return; }
-  atomicLoad(p, n, orderOf(order), verdictOf(order), out, src);
+  atomicLoad(p, n, order, verdict, out, src);
 }
 
 void __adbg_store(void *p, uint64_t n, int order, void *in, const char *src) {
@@ -227,9 +223,9 @@ void __adbg_store(void *p, uint64_t n, int order, void *in, const char *src) {
   atomicStore(p, n, order, in, src);
 }
 
-void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, const char *src) {
+void __adbg_rmw(void *p, uint64_t n, int op, int order, int verdict, void *in, void *out, const char *src) {
   if (n > 8 && op != RmwXchg) fail(StError, src, "unsupported %lu-byte atomic read-modify-write", (unsigned long)n);
-  if (instrumented()) return atomicRmw(p, n, op, orderOf(order), verdictOf(order), in, out, src);
+  if (instrumented()) return atomicRmw(p, n, op, order, verdict, in, out, src);
   if (n > 8) { memcpy(out, p, n); memcpy(p, in, n); return; }
   uint64_t v = 0, old = 0;
   memcpy(&v, in, n);
@@ -239,8 +235,8 @@ void __adbg_rmw(void *p, uint64_t n, int op, int order, void *in, void *out, con
   memcpy(out, &old, n);
 }
 
-int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, void *desp, void *out, const char *src) {
-  if (instrumented()) return atomicCas(p, n, orderOf(succ), fail, weak, verdictOf(succ), expp, desp, out, src);
+int __adbg_cas(void *p, uint64_t n, int succ, int fail, int verdict, int weak, void *expp, void *desp, void *out, const char *src) {
+  if (instrumented()) return atomicCas(p, n, succ, fail, weak, verdict, expp, desp, out, src);
   bool ok = !memcmp(p, expp, n);
   memmove(out, p, n);
   if (ok) memcpy(p, desp, n);

@@ -1,4 +1,6 @@
 #include "PointsTo.h"
+#include "Mutant.h"
+#include "SourceNames.h"
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/InlineAsm.h"
@@ -10,10 +12,10 @@ using namespace llvm;
 
 namespace adbg {
 
-PointsTo::PointsTo(Module &M, Where where, int mutant)
-    : M(M), DL(M.getDataLayout()), where(where), mutant(mutant), Ext(M) {
+PointsTo::PointsTo(Module &M) : M(M), DL(M.getDataLayout()), Ext(M) {
   excObj = newObj(Object::Heap, nullptr);
   catObj = newObj(Object::Global, nullptr);
+  solve();
 }
 
 int PointsTo::newObj(Object::Kind k, const Value *v) {
@@ -51,7 +53,7 @@ std::string PointsTo::name(int o) {
     StringRef N = A->getName();
     return (N.empty() ? "a local" : N.str()) + " in " + demangle(A->getFunction()->getName().str());
   }
-  case Object::Heap: return x.v ? "heap object allocated at " + where(cast<Instruction>(x.v)) : "an exception";
+  case Object::Heap: return x.v ? "heap object allocated at " + SourceNames::place(*cast<Instruction>(x.v)) : "an exception";
   case Object::Unknown: return x.why;
   }
   return "?";
@@ -188,7 +190,7 @@ std::vector<const Function *> PointsTo::targets(const CallBase &CB, int *unknown
   const Value *C = CB.getCalledOperand()->stripPointerCasts();
   if (auto *F = dyn_cast<Function>(C)) return {F};
   std::vector<const Function *> r;
-  if (mutant == 4) return r;
+  if (planted(Mutant::LosesIndirectCalls)) return r;
   for (Cell c : pts(C)) {
     if (Objs[c.obj].kind == Object::Func) r.push_back(cast<Function>(Objs[c.obj].v));
     else if (Objs[c.obj].kind == Object::Unknown && unknownTarget) *unknownTarget = c.obj;
@@ -266,7 +268,7 @@ void PointsTo::bind(Cell c, const Pts &arg) {
 }
 
 void PointsTo::unknownCall(const CallBase &CB, const std::string &what) {
-  std::string why = what + " at " + where(&CB);
+  std::string why = what + " at " + SourceNames::place(CB);
   if (!CB.getType()->isVoidTy()) add(&CB, unknownPts(why));
   for (const Use &A : CB.args()) escape(pts(A.get()), why);
 }
@@ -280,7 +282,7 @@ void PointsTo::externalCall(const CallBase &CB, const Function &F) {
   case External::ReturnsArg: return add(&CB, arg(0));
   case External::ReturnsInto: return add(&CB, shift(arg(0), AnyOffset));
   case External::Copies: {
-    if (mutant == 3 && F.isIntrinsic()) return;
+    if (planted(Mutant::LosesMemcpy) && F.isIntrinsic()) return;
     uint64_t n = External::fixedLength;
     if (X.length >= 0) {
       auto *Len = dyn_cast<ConstantInt>(CB.getArgOperand(X.length));
@@ -334,7 +336,7 @@ void PointsTo::externalCall(const CallBase &CB, const Function &F) {
     for (Cell c : atExit(CB, X.kind)) bind(c, arg(1));
     return;
   case External::VarArgs:
-    if (giveUp.empty()) giveUp = "variadic function " + demangle(CB.getFunction()->getName().str());
+    giveUp("variadic function " + demangle(CB.getFunction()->getName().str()));
     return;
   }
 }
@@ -342,7 +344,7 @@ void PointsTo::externalCall(const CallBase &CB, const Function &F) {
 void PointsTo::call(const CallBase &CB) {
   const Value *Callee = CB.getCalledOperand()->stripPointerCasts();
   if (isa<InlineAsm>(Callee)) {
-    if (External X = Externals::inlineAsm(CB); !X.effectsKnown && giveUp.empty()) giveUp = X.what + " at " + where(&CB);
+    if (External X = Externals::inlineAsm(CB); !X.effectsKnown) giveUp(X.what + " at " + SourceNames::place(CB));
     if (!CB.getType()->isVoidTy()) // it may return its inputs
       for (const Use &A : CB.args()) add(&CB, pts(A.get()));
     return;
@@ -377,7 +379,7 @@ void PointsTo::step(const Instruction &I) {
   if (auto *C = dyn_cast<CastInst>(&I)) {
     Pts p = pts(C->getOperand(0));
     if (isa<IntToPtrInst>(C) && p.empty() && settled && !isa<ConstantInt>(C->getOperand(0)))
-      p = unknownPts("an integer converted to a pointer at " + where(&I));
+      p = unknownPts("an integer converted to a pointer at " + SourceNames::place(I));
     return add(&I, p);
   }
   if (auto *Ph = dyn_cast<PHINode>(&I)) {
@@ -393,7 +395,7 @@ void PointsTo::step(const Instruction &I) {
     return;
   }
   if (auto *S = dyn_cast<StoreInst>(&I)) {
-    if (mutant == 1 && isa<LoadInst>(S->getPointerOperand())) return;
+    if (planted(Mutant::LosesStoresThroughLoadedPointers) && isa<LoadInst>(S->getPointerOperand())) return;
     Pts v = pts(S->getValueOperand());
     for (Cell c : pts(S->getPointerOperand())) store(c, DL.getTypeStoreSize(S->getValueOperand()->getType()), v);
     return;
@@ -425,7 +427,7 @@ void PointsTo::step(const Instruction &I) {
   }
   if (isa<LandingPadInst>(&I)) return add(&I, {{excObj, AnyOffset}});
   if (isa<VAArgInst>(&I)) {
-    if (giveUp.empty()) giveUp = "variadic function " + demangle(I.getFunction()->getName().str());
+    giveUp("variadic function " + demangle(I.getFunction()->getName().str()));
     return;
   }
   if (isa<CmpInst>(&I) || I.getType()->isVoidTy()) return;
@@ -471,7 +473,7 @@ void PointsTo::solve() {
     size_t cells = 0;
     for (auto &[v, p] : P) cells += p.size();
     if (cells > 20 * insts + 100000) {
-      giveUp = "the program is too large for the pointer analysis";
+      giveUp("the program is too large for the pointer analysis");
       return;
     }
   }

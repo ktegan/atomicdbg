@@ -74,18 +74,24 @@ int printsFormat(StringRef N) {
 }
 // The FILE argument of fputs and fprintf, as a bit: the library's own object.
 uint64_t streamArg(StringRef N) { return N == "fputs" ? 2 : N == "fprintf" ? 1 : 0; }
-// Futex waits, wakes and requeues (std::future, std::atomic::wait) only read
-// the futex word. Syscall numbers are the host's, which the tests are built for.
+// Futex calls (std::future, std::atomic::wait), which the runtime replaces.
+// Syscall numbers are the host's, which the tests are built for.
 bool futexCall(const CallBase &CB, StringRef N) {
   if (N.starts_with("_ZNSt28__atomic_futex_unsigned_base")) return true;
-  if (N == "syscall" && CB.arg_size() >= 3) {
-    auto *Nr = dyn_cast<ConstantInt>(CB.getArgOperand(0)), *Op = dyn_cast<ConstantInt>(CB.getArgOperand(2));
-    if (!Nr || !Op || Nr->getSExtValue() != SYS_futex) return false;
+  auto *Nr = N == "syscall" ? dyn_cast<ConstantInt>(CB.getArgOperand(0)) : nullptr;
+  return Nr && Nr->getSExtValue() == SYS_futex;
+}
+// Those that only read the futex word: waits, wakes and requeues.
+bool futexReads(const CallBase &CB, StringRef N) {
+  if (!futexCall(CB, N)) return false;
+  if (N == "syscall") {
+    auto *Op = CB.arg_size() >= 3 ? dyn_cast<ConstantInt>(CB.getArgOperand(2)) : nullptr;
+    if (!Op) return false;
     int64_t cmd = Op->getSExtValue() & FUTEX_CMD_MASK;
     return cmd == FUTEX_WAIT || cmd == FUTEX_WAKE || cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_WAKE_BITSET ||
            cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE;
   }
-  return false;
+  return true;
 }
 // Only read what their pointer arguments point to: puts, fputs, and printf
 // and fprintf with a constant format without %n.
@@ -330,7 +336,7 @@ void Externals::library(External &X, const CallBase &CB, const Function &F) {
   else if (X.exception || noEffect(N)) X.kind = External::None;
   else if (locks(N) || errorDtor(N) || bytesOnly(N)) X.kind = External::None, X.reads = X.writes = all;
   else if (errorCtor(N) && n == 2) X.kind = External::None, X.reads = 2, X.writes = 1;
-  else if (futexCall(CB, N)) X.kind = External::None, X.reads = all;
+  else if (futexReads(CB, N)) X.kind = External::None, X.reads = all;
   else if (readsArgs(CB, N)) X.kind = External::None, X.reads = all & ~streamArg(N);
   else {
     // What it writes may be pointers.
