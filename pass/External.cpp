@@ -174,8 +174,8 @@ bool synchronizes(StringRef N) {
 // The memory that functions of <string.h> access.
 std::vector<External::Access> stringAccesses(StringRef N) {
   using A = External::Access;
-  if (N == "strlen") return {{0, false, A::String}};
-  if (N == "strnlen") return {{0, false, A::String, 1}};
+  if (N == "strlen" || N == "strdup") return {{0, false, A::String}};
+  if (N == "strnlen" || N == "strndup") return {{0, false, A::String, 1}};
   if (N == "strcmp") return {{0, false, A::String}, {1, false, A::String}};
   if (N == "strncmp") return {{0, false, A::String, 2}, {1, false, A::String, 2}};
   if (N == "memcmp" || N == "bcmp") return {{0, false, A::Bytes, 2}, {1, false, A::Bytes, 2}};

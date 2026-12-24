@@ -41,6 +41,12 @@ ADBG_TEST(mempcpy_writes) { together([] { mempcpy(text, hello, 4); }, [] { sink 
 ADBG_TEST(strcpy_reads) {
   together([] { text[0] = 0; }, [] { char b[64]; strcpy(b, text); sink = b[0]; });
 }
+// expect strdup_reads: data_race
+ADBG_TEST(strdup_reads) {
+  static char s[8];
+  strcpy(s, "abc");
+  together([] { s[1] = 'x'; }, [] { free(strdup(s)); });
+}
 // expect strchr_reads: data_race
 ADBG_TEST(strchr_reads) { together([] { text[0] = 1; }, [] { sink = strchr(text, 'x') != nullptr; }); }
 

@@ -15,7 +15,7 @@
 using namespace adbg;
 
 static void *fresh(void *p, size_t n) {
-  if (interposed()) __adbg_alloc(p, n);
+  if (active()) __adbg_alloc(p, n);
   return p;
 }
 static char *fresh(char *s) { return s ? (char *)fresh(s, strlen(s) + 1) : s; }
@@ -47,6 +47,7 @@ int asprintf(char **s, const char *f, ...) noexcept {
   va_end(ap);
   return n;
 }
+
 void *mmap(void *at, size_t n, int prot, int flags, int fd, off_t off) noexcept {
   void *p = REAL(mmap)(at, n, prot, flags, fd, off);
   return p == MAP_FAILED ? p : fresh(p, n);
