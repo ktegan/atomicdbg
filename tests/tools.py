@@ -5,8 +5,9 @@ Each case returns (ok, detail). Run through tests/run.py.
 import contextlib, json, os, pathlib, platform, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "validate"))
+sys.path[:0] = [str(ROOT / "validate"), str(ROOT / "driver")]
 import adbg_run, litmus
+from toolchain import CXX
 
 ADBG = ROOT / "adbg"
 FIX = ROOT / "tests" / "tools"
@@ -211,6 +212,20 @@ def cache_tracks_headers():
         ok = adbg("check", d / "test.cpp", "-I", d / "sub")
         (d / "sub" / "publish.h").write_text(header % "relaxed")
         bad = adbg("check", d / "test.cpp", "-I", d / "sub")
+        return ok[0] == 0 and bad[0] == 1, ok[1] + bad[1]
+
+
+def cache_tracks_libraries():
+    # a changed library that --cxxflags names rebuilds the test
+    test = "#include <atomicdbg.h>\nint value();\nADBG_TEST(t) { ADBG_ASSERT(value() == 1); }\n"
+    with sources(test__cpp=test) as d:
+        def result(value):
+            (d / "v.cpp").write_text(f"int value() {{ return {value}; }}\n")
+            subprocess.run([CXX, "-c", d / "v.cpp", "-o", d / "v.o"], check=True)
+            (d / "libv.a").unlink(missing_ok=True)
+            subprocess.run(["ar", "rc", d / "libv.a", d / "v.o"], check=True)
+            return adbg("check", d / "test.cpp", "--cxxflags", f"-L{d}", "-lv")
+        ok, bad = result(1), result(2)
         return ok[0] == 0 and bad[0] == 1, ok[1] + bad[1]
 
 
@@ -714,4 +729,4 @@ CASES = [analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, wea
          jobs_same_result, checkpoint_resume, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
-         cache_tracks_headers, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit]
+         cache_tracks_headers, cache_tracks_libraries, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit]

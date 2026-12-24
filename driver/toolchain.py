@@ -94,6 +94,13 @@ def parallel(f, items):
         return list(pool.map(f, items))
 
 
+def linked_files(flags):
+    """The files that the flags name for the linker: by path, or as -lNAME in a -LDIR."""
+    dirs = [f[2:] for f in flags if f.startswith("-L")]
+    libs = [f"{d}/lib{f[2:]}{ext}" for f in flags if f.startswith("-l") for d in dirs for ext in (".so", ".a")]
+    return [f for f in [*flags, *libs] if os.path.isfile(f)]
+
+
 def compile_test(files, compiler, opt, out_dir):
     """Compiles test sources with instrumentation, and links them with the runtime. Returns the binary's path.
     Other inputs (objects, libraries) are linked as they are.
@@ -113,7 +120,7 @@ def compile_test(files, compiler, opt, out_dir):
         h.update(repr(flags).encode())
         for d in sorted(set(deps)):
             h.update(d.encode() + b"\0" + hashlib.sha1(overlay.get(os.path.abspath(d)) or pathlib.Path(d).read_bytes()).digest())
-    for f in [PLUGIN, RUNTIME, *inputs]:
+    for f in [PLUGIN, RUNTIME, *inputs, *linked_files(compiler.cxxflags)]:
         h.update(hashlib.sha1(pathlib.Path(f).read_bytes()).digest() if os.path.exists(f) else b"")
     exe = out_dir / f"test-{h.hexdigest()[:12]}"
     if exe.exists():
