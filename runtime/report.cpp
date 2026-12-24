@@ -7,6 +7,7 @@
 #include "symbols.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -14,6 +15,7 @@
 #include <iterator>
 #include <map>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace adbg {
@@ -322,18 +324,31 @@ static std::string resultJson(const TestResult &r) {
   return s;
 }
 
+static FILE *openOutput(const std::string &file, const char *mode) {
+  FILE *f = fopen(file.c_str(), mode);
+  if (!f) outputFailed(file);
+  return f;
+}
+static void closeOutput(FILE *f, const std::string &file) {
+  bool bad = ferror(f);
+  if (fclose(f) || bad) outputFailed(file);
+}
+void outputFailed(const std::string &file) {
+  fprintf(stderr, "adbg: cannot write %s: %s\n", file.c_str(), strerror(errno));
+  fflush(nullptr);
+  _exit(2);
+}
+
 void writeResults(const TestResult &r) {
   if (O.results.empty()) return;
-  FILE *f = fopen(O.results.c_str(), "a");
-  if (!f) { perror(O.results.c_str()); return; }
+  FILE *f = openOutput(O.results, "a");
   fprintf(f, "{%s}\n", resultJson(r).c_str());
-  fclose(f);
+  closeOutput(f, O.results);
 }
 
 void writeJson(const TestResult &r) {
   if (O.json.empty()) return;
-  FILE *f = fopen(O.json.c_str(), "w");
-  if (!f) { perror(O.json.c_str()); return; }
+  FILE *f = openOutput(O.json, "w");
   fprintf(f, "{%s,\n%s,\n", resultJson(r).c_str(), graphJson().c_str());
   // Edges: po (program order), rf (reads-from), sw (synchronizes-with), mo (modification order).
   fprintf(f, "\"edges\":[\n");
@@ -352,7 +367,7 @@ void writeJson(const TestResult &r) {
     if (e.moNext >= 0) edge(i, e.moNext, "mo");
   }
   fprintf(f, "\n],\n\"output\":%s}\n", jsonStr(r.output).c_str());
-  fclose(f);
+  closeOutput(f, O.json);
 }
 
 } // namespace adbg

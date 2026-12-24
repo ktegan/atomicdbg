@@ -64,6 +64,7 @@ struct External {
   // and `sync`, or because it replaces the function (runtime/interpose.h).
   // Otherwise the call's effects are hidden from it.
   bool seen = false;
+  bool replaced = false; // it does the latter, for a function that synchronizes or waits
   // Memory it accesses: length bytes, a string with its end (of at most
   // length bytes), as much as the string `source` takes, or the bytes up to
   // the one the call returns.

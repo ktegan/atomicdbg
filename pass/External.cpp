@@ -66,6 +66,7 @@ bool allocates(StringRef N) {
 bool startsThread(StringRef N) {
   return N == "pthread_create" || N == "thrd_create" || N.starts_with("_ZNSt6thread15_M_start_thread");
 }
+bool joinsThread(StringRef N) { return named(N, {"pthread_join", "thrd_join", "_ZNSt6thread4joinEv"}); }
 bool runsOnce(StringRef N) { return N == "pthread_once" || N == "call_once"; }
 
 // The format's position for printf and fprintf; -1 for puts and fputs.
@@ -295,7 +296,8 @@ void Externals::library(External &X, const CallBase &CB, const Function &F) {
   X.what = "call to " + demangle(N.str());
 
   X.accesses = stringAccesses(N);
-  X.seen = !X.accesses.empty() || noEffect(N) || locks(N) || synchronizes(N) || futexCall(CB, N) || exceptionPtr(N) || category(N);
+  X.replaced = locks(N) || synchronizes(N) || futexCall(CB, N) || startsThread(N) || joinsThread(N);
+  X.seen = !X.accesses.empty() || noEffect(N) || X.replaced || exceptionPtr(N) || category(N);
   X.frees = isFree(N) || N == "realloc";
 
   if (exceptionPtr(N)) X.exception = true, X.reads = X.writes = all;
@@ -317,7 +319,7 @@ void Externals::library(External &X, const CallBase &CB, const Function &F) {
     setEffects(X, CB, libEffects(CB, F));
   } else if (startsThread(N)) X.kind = External::StartsThread, X.writes = 1;
   else if (N == "pthread_exit") X.kind = External::EndsThread;
-  else if (named(N, {"pthread_join", "thrd_join", "_ZNSt6thread4joinEv"})) {
+  else if (joinsThread(N)) {
     X.kind = External::JoinsThread;
     if (n == 2) X.writes = 2;
   } else if (runsOnce(N) && n == 2) X.kind = External::RunsOnce, X.reads = X.writes = all;

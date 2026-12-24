@@ -229,6 +229,15 @@ def cache_tracks_libraries():
         return ok[0] == 0 and bad[0] == 1, ok[1] + bad[1]
 
 
+def unwritable_output():
+    # a run whose results are lost does not pass
+    f = ROOT / "tests" / "litmus" / "mp.cpp"
+    out = [adbg("check", f, "--test", "mp_release_acquire", opt, file) for file in ("/nonexistent/x", "/dev/full")
+           for opt in ("--json", "--results", "--graphs")]
+    out.append(adbg("check", f, "--test", "mp_release_acquire", "--checkpoint", "/nonexistent/x"))
+    return all(rc == 2 and "cannot write" in o for rc, o in out), "".join(o for _, o in out)
+
+
 def options_that_do_nothing():
     # a command refuses the options that it would ignore
     f = ROOT / "tests" / "litmus" / "mp.cpp"
@@ -729,4 +738,4 @@ CASES = [analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, wea
          jobs_same_result, checkpoint_resume, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
-         cache_tracks_headers, cache_tracks_libraries, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit]
+         cache_tracks_headers, cache_tracks_libraries, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit]

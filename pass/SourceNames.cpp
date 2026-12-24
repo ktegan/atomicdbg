@@ -37,11 +37,17 @@ SourceNames::SourceNames(Module &M) : DL(M.getDataLayout()) {
         }
 }
 
+bool SourceNames::inSystemHeader(const Instruction &I) {
+  for (const DILocation *L = I.getDebugLoc().get(); L; L = L->getInlinedAt())
+    if (!adbg::inSystemHeader(*L->getScope())) return false;
+  return true;
+}
+
 std::string SourceNames::place(const Instruction &I) {
   const DILocation *Last = nullptr;
   for (const DILocation *L = I.getDebugLoc().get(); L; L = L->getInlinedAt()) {
     Last = L;
-    if (!inSystemHeader(*L->getScope())) break;
+    if (!adbg::inSystemHeader(*L->getScope())) break;
   }
   if (!Last) return "?";
   return filePath(*Last->getScope()) + ":" + std::to_string(Last->getLine()) + ":" + std::to_string(Last->getColumn());

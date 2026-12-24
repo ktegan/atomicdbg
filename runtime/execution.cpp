@@ -128,11 +128,11 @@ static void finalize() {
 static void writeGraph() {
   std::string g = executionJson(curTest) + "\n";
   int fd = open(O.graphs.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
-  if (fd < 0) return;
-  for (size_t off = 0; off < g.size();) {
+  if (fd < 0) S->graphsFailed = true;
+  for (size_t off = 0; off < g.size() && !S->graphsFailed;) {
     ssize_t n = write(fd, g.data() + off, g.size() - off);
-    if (n <= 0) break;
-    off += n;
+    if (n <= 0) S->graphsFailed = true;
+    else off += n;
   }
   close(fd);
 }
@@ -269,7 +269,7 @@ static void onSignal(int sig) {
   }
   S->status = sig == SIGALRM ? StHang : StSignal;
   if (sig == SIGALRM)
-    snprintf(S->msg, sizeof S->msg, "execution did not finish within the timeout, after %lu operations (a thread may loop forever, or spin on a plain, non-atomic variable)", (unsigned long)S->steps);
+    snprintf(S->msg, sizeof S->msg, "execution did not finish within the timeout, after %lu operations (a thread may loop forever, or spin on a plain, non-atomic variable, or wait in a system call that is not modelled, such as read)", (unsigned long)S->steps);
   else snprintf(S->msg, sizeof S->msg, "%s", strsignal(sig));
   S->failSrc = self ? self->lastSrc : nullptr;
   leave(1);

@@ -155,6 +155,7 @@ void newMemory(uintptr_t a, uint64_t n) {
     for (uintptr_t b = a; b < a + n; ++b)
       if (auto it = shadows.find(b); it != shadows.end() && drop(it->second)) shadows.erase(it);
   eraseLocs(a, n);
+  forgetLocks(a, n);
 }
 
 void freeMemory(uintptr_t a, uint64_t n, const char *src) {

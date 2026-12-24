@@ -4,9 +4,12 @@
 #include "report.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <map>
 #include <unistd.h>
 
@@ -122,6 +125,14 @@ void parseOptions(int argc, char **argv) {
       for (char **p = first; p != a.next; ++p) O.fixedArgs += *p + std::string("\n");
   }
   if (!O.checkpoint.empty() && (O.test.empty() || O.randomRuns)) usage("--checkpoint needs --test and no --random");
+  for (const std::string &f : {O.json, O.results, O.graphs, O.coverage, O.checkpoint.empty() ? "" : O.checkpoint + ".tmp"}) {
+    if (f.empty()) continue;
+    bool existed = access(f.c_str(), F_OK) == 0;
+    int fd = open(f.c_str(), O_WRONLY | O_CREAT, 0644);
+    if (fd < 0) usage("cannot write %s: %s", f.c_str(), strerror(errno));
+    close(fd);
+    if (!existed) unlink(f.c_str());
+  }
   if (O.racyGranule > 8 || O.racyGranule & (O.racyGranule - 1)) usage("--granule must be 1, 2, 4 or 8");
 }
 

@@ -324,7 +324,11 @@ void __adbg_alloc(void *p, uint64_t n) {
   newMemory((uintptr_t)p, n);
 }
 
-void __adbg_free(void *p) {
+void __adbg_at(const char *src) {
+  if (active()) self->lastSrc = src;
+}
+
+void __adbg_free(void *p, const char *src) {
   if (!instrumented() || !p) return;
   uintptr_t a = (uintptr_t)p;
   size_t n = heapBlockSize(a);
@@ -332,8 +336,8 @@ void __adbg_free(void *p) {
   ntBefore(a, n);
   // --graphs: the storage ends here, and a later allocation of it is a new
   // object ([new.delete.dataraces]).
-  if (!O.graphs.empty()) logEv({.kind = EvFree, .addr = a, .size = n, .src = self->lastSrc});
-  freeMemory(a, n, self->lastSrc);
+  if (!O.graphs.empty()) logEv({.kind = EvFree, .addr = a, .size = n, .src = src});
+  freeMemory(a, n, src);
 }
 
 void __adbg_name(void *p, uint64_t n, const char *name) { nameObject((uintptr_t)p, n, name); }

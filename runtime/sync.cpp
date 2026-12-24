@@ -1,4 +1,5 @@
 // Interposed locks, condition variables, semaphores, call_once and clocks.
+#include "access.h"
 #include "atomics.h"
 #include "choice.h"
 #include "execution.h"
@@ -7,8 +8,13 @@
 #include "sched.h"
 #include "symbols.h"
 
+#include <array>
 #include <cerrno>
+#include <cstdarg>
+#include <poll.h>
 #include <semaphore.h>
+#include <sys/select.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -20,6 +26,19 @@ struct Obj {
   const void *p;
   uint64_t size;
 };
+
+// The current thread uses the object at p. That races with its creation and
+// destruction, but not with other uses.
+static void touch(const void *p) { access((uintptr_t)p, 1, true, true, self->lastSrc); }
+
+[[noreturn, gnu::format(printf, 2, 3)]] static void undefined(const void *p, const char *fmt, ...) {
+  char what[256];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(what, sizeof what, fmt, ap);
+  va_end(ap);
+  fail(StAssert, self->lastSrc, "undefined behavior: T%d %s (%s)", self->id, what, symbolize((uintptr_t)p).c_str());
+}
 
 // What an unlock, post or finished initialization hands to those that
 // synchronize with it.
@@ -59,15 +78,33 @@ struct Patience {
 constexpr Patience kForever, kTry{true};
 
 // The current thread looks at o and learns how many are available.
-static void poll(Obj o, uint64_t available) {
+static void noteLook(Obj o, uint64_t available) {
   logEv({.kind = EvPoll, .addr = (uintptr_t)o.p, .size = o.size, .value = available, .src = self->lastSrc});
 }
 
-// o is taken: waits for a change. Returns 0, EBUSY or ETIMEDOUT.
+// Whether a wait can use p's time and clock.
+static bool valid(const Patience &p) {
+  return !p.until || ((uint64_t)p.until->tv_nsec < 1000000000 && (p.clock == CLOCK_REALTIME || p.clock == CLOCK_MONOTONIC));
+}
+
+// o is taken: waits for a change. Returns 0, EBUSY, ETIMEDOUT or EINVAL.
 static int waitFor(Obj o, const Patience &p) {
-  if (!p.tryOnly && !blockUntil({.kind = WLock, .obj = o.p, .clock = p.clock}, p.until)) return 0;
-  poll(o, 0);
+  if (!valid(p)) return EINVAL;
+  if (!p.tryOnly) {
+    bool timeout = blockUntil({.kind = WLock, .obj = o.p, .clock = p.clock}, p.until);
+    touch(o.p);
+    if (!timeout) return 0;
+  }
+  noteLook(o, 0);
   return p.tryOnly ? EBUSY : ETIMEDOUT;
+}
+
+// The object at p is created or destroyed: a plain write.
+static void renew(const void *p) { access((uintptr_t)p, 1, true, false, self->lastSrc); }
+static void destroy(const void *p) {
+  for (WaitKind k : {WLock, WCond})
+    for (Thread *t : waiters(k, p)) undefined(p, "destroys an object that T%d waits for", t->id);
+  renew(p);
 }
 
 // ---------------------------------------------------------------- mutexes and spin locks
@@ -77,7 +114,10 @@ struct Mutex {
 };
 static std::unordered_map<const void *, Mutex> mutexes;
 
-static int kindOf(const pthread_mutex_t *m) { return m->__data.__kind & 3; }
+static int kindOf(const pthread_mutex_t *m) {
+  if (m->__data.__kind == -1) undefined(m, "uses a mutex after its destruction");
+  return m->__data.__kind & 3;
+}
 static Obj mutexObj(const void *m) { return {m, sizeof(pthread_mutex_t)}; }
 
 static int relock(const void *m, int kind, const Patience &p) {
@@ -85,7 +125,7 @@ static int relock(const void *m, int kind, const Patience &p) {
   if (M.owner == self->id && kind == PTHREAD_MUTEX_RECURSIVE_NP) { ++M.count; return 0; }
   while (M.owner != -1) {
     if (M.owner == self->id && !p.tryOnly && kind == PTHREAD_MUTEX_ERRORCHECK_NP) return EDEADLK;
-    if (M.owner == self->id && !p.tryOnly)
+    if (M.owner == self->id && !p.tryOnly && !p.until)
       fail(StDeadlock, self->lastSrc, "T%d locks mutex %s it already holds", self->id, symbolize((uintptr_t)m).c_str());
     if (int e = waitFor(mutexObj(m), p)) return e;
   }
@@ -97,22 +137,21 @@ static int relock(const void *m, int kind, const Patience &p) {
 
 static int mutexLock(const void *m, int kind, const Patience &p = kForever) {
   sched();
+  touch(m);
   return relock(m, kind, p);
 }
 
 // The current thread must hold m. The owner is unknown if something not
 // instrumented locked m: then m itself says that it is locked.
 static void checkHeld(const pthread_mutex_t *m, const char *does) {
-  if (mutexes[m].owner == -1 && !m->__data.__lock)
-    fail(StAssert, self->lastSrc, "undefined behavior: T%d %s mutex %s, which no thread holds", self->id, does,
-         symbolize((uintptr_t)m).c_str());
+  if (mutexes[m].owner == -1 && !m->__data.__lock) undefined(m, "%s a mutex that no thread holds", does);
 }
+// Whether m is of the type that reports such misuse, and the thread does not hold it.
+static bool notMine(const pthread_mutex_t *m) { return kindOf(m) == PTHREAD_MUTEX_ERRORCHECK_NP && mutexes[m].owner != self->id; }
 
 static void unlock(const void *m) {
   Mutex &M = mutexes[m];
-  if (M.owner != -1 && M.owner != self->id)
-    fail(StAssert, self->lastSrc, "undefined behavior: T%d unlocks mutex %s, which T%d holds", self->id,
-         symbolize((uintptr_t)m).c_str(), M.owner);
+  if (M.owner != -1 && M.owner != self->id) undefined(m, "unlocks a mutex that T%d holds", M.owner);
   if (M.owner == self->id && --M.count > 0) return;
   M.owner = -1;
   M.rel = release(mutexObj(m));
@@ -120,7 +159,8 @@ static void unlock(const void *m) {
 
 static int mutexUnlock(const pthread_mutex_t *m) {
   sched();
-  if (kindOf(m) == PTHREAD_MUTEX_ERRORCHECK_NP && mutexes[m].owner != self->id) return EPERM;
+  touch(m);
+  if (notMine(m)) return EPERM;
   checkHeld(m, "unlocks");
   unlock(m);
   return 0;
@@ -128,16 +168,28 @@ static int mutexUnlock(const pthread_mutex_t *m) {
 
 static int spinUnlock(const void *l) {
   sched();
+  touch(l);
+  if (mutexes[l].owner == -1) undefined(l, "unlocks a spin lock that no thread holds");
   unlock(l);
   return 0;
 }
 
+static void createMutex(const void *m) {
+  renew(m);
+  mutexes.erase(m);
+}
+static void destroyMutex(const void *m) {
+  if (int o = mutexes[m].owner; o != -1) undefined(m, "destroys a lock that T%d holds", o);
+  destroy(m);
+  mutexes.erase(m);
+}
 
 // ---------------------------------------------------------------- reader-writer locks
 // std::shared_mutex. Readers synchronize with earlier writers, writers with
 // earlier readers and writers.
 struct RwLock {
   int writer = -1, readers = 0;
+  std::array<int, kMaxThreads> reads{}; // readers, by thread
   Released rel;    // by the last writer
   VC readersClock; // of all unlocks by readers
 };
@@ -145,38 +197,54 @@ static std::unordered_map<const void *, RwLock> rwLocks;
 
 static int rwLock(pthread_rwlock_t *l, bool write, const Patience &p = kForever) {
   sched();
+  touch(l);
   RwLock &R = rwLocks[l];
-  while (R.writer != -1 || (write && R.readers)) {
+  // With this type a waiting writer stops new readers. While only readers
+  // hold the lock, all who wait are writers.
+  bool afterWriters = !write && l->__data.__flags == PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP;
+  while (R.writer != -1 || (write && R.readers) || (afterWriters && R.readers && !waiters(WLock, l).empty())) {
     if (R.writer == self->id && !p.tryOnly) return EDEADLK;
-    if (int e = waitFor({l, sizeof *l}, p)) return e;
+    if (int e = waitFor({l, sizeof *l}, p)) {
+      if (write) wakeWaiters(l); // readers may wait for this writer
+      return e;
+    }
   }
   if (write) {
     R.writer = self->id;
     self->vc.join(R.readersClock);
-  } else ++R.readers;
+  } else ++R.readers, ++R.reads[self->id];
   acquire({l, sizeof *l}, R.rel, write, !write);
   return 0;
 }
 
 static int rwUnlock(pthread_rwlock_t *l) {
   sched();
+  touch(l);
   RwLock &R = rwLocks[l];
-  bool write = R.writer == self->id, read = !write && R.readers;
+  bool write = R.writer == self->id, read = !write && R.reads[self->id];
+  if (!write && !read && !l->__data.__readers) undefined(l, "unlocks a reader-writer lock that it does not hold");
   if (write) R.writer = -1;
-  if (read) --R.readers;
+  if (read) --R.readers, --R.reads[self->id];
   Released r = release({l, sizeof *l}, 0, read);
   if (write) R.rel = r;
   if (read) R.readersClock.join(r.clock);
   return 0;
 }
 
+static void destroyRwLock(pthread_rwlock_t *l) {
+  if (RwLock &R = rwLocks[l]; R.writer != -1 || R.readers) undefined(l, "destroys a lock that a thread holds");
+  destroy(l);
+  rwLocks.erase(l);
+}
+
 // ---------------------------------------------------------------- one-time initialization
 // pthread_once (std::call_once) and function-local statics. Callers that find
-// it done synchronize with its completion.
+// it done synchronize with its completion. A run that ends by an exception
+// synchronizes with the next one ([thread.once.callonce]).
 struct Once {
   enum { NotRun, Running, Done } state = NotRun;
   int owner = -1;
-  Released rel;
+  Released rel; // by the last run
 };
 static std::unordered_map<const void *, Once> onces;
 
@@ -188,26 +256,19 @@ static bool onceBegin(const void *o) {
     if (I.owner == self->id) fail(StDeadlock, self->lastSrc, "T%d recursively runs a one-time initialization", self->id);
     waitFor({o, 1}, kForever);
   }
-  if (I.state == Once::Done) {
-    acquire({o, 1}, I.rel);
-    return false;
-  }
+  if (I.rel.ev >= 0) acquire({o, 1}, I.rel);
+  if (I.state == Once::Done) return false;
   I.state = Once::Running;
   I.owner = self->id;
   return true;
 }
 
-static void onceDone(const void *o) {
+// state: NotRun if it threw, so that the next caller runs it again.
+static void onceEnds(const void *o, decltype(Once::state) state) {
   Once &I = onces[o];
-  I.state = Once::Done;
+  I.state = state;
   I.owner = -1;
   I.rel = release({o, 1});
-}
-
-// It threw: the next caller runs it again.
-static void onceFailed(const void *o) {
-  onces[o] = {};
-  wakeWaiters(o);
 }
 
 static int runOnce(pthread_once_t *o, void (*fn)()) {
@@ -218,11 +279,12 @@ static int runOnce(pthread_once_t *o, void (*fn)()) {
   if (*o == 0 && it != onces.end() && it->second.state == Once::Done) onces.erase(it);
   else if (*o == kDone && it == onces.end()) return 0;
   const char *src = self->lastSrc;
+  touch(o);
   if (!onceBegin(o)) return 0;
-  try { fn(); } catch (...) { onceFailed(o); throw; }
+  try { fn(); } catch (...) { onceEnds(o, Once::NotRun); throw; }
   *o = kDone;
   self->lastSrc = src;
-  onceDone(o);
+  onceEnds(o, Once::Done);
   return 0;
 }
 
@@ -246,7 +308,9 @@ static Semaphore &semOf(sem_t *s) {
 
 static int semPost(sem_t *s) {
   sched();
+  touch(s);
   Semaphore &X = semOf(s);
+  if (X.value == SEM_VALUE_MAX) { errno = EOVERFLOW; return -1; }
   Released r = release({s, sizeof *s}, ++X.value);
   X.rel.clock.join(r.clock);
   X.rel.ev = r.ev;
@@ -255,6 +319,7 @@ static int semPost(sem_t *s) {
 
 static int semWait(sem_t *s, const Patience &p = kForever) {
   sched();
+  touch(s);
   Semaphore &X = semOf(s);
   while (X.value == 0)
     if (int e = waitFor({s, sizeof *s}, p)) { errno = e == EBUSY ? EAGAIN : e; return -1; }
@@ -264,26 +329,38 @@ static int semWait(sem_t *s, const Patience &p = kForever) {
 
 static int semGetValue(sem_t *s, int *v) {
   sched();
-  *v = semOf(s).value;
-  poll({s, sizeof *s}, *v);
+  touch(s);
+  int n = semOf(s).value;
+  plainWrite((uintptr_t)v, sizeof *v, &n, self->lastSrc);
+  noteLook({s, sizeof *s}, n);
   return 0;
 }
 
 // ---------------------------------------------------------------- condition variables
 static int condWait(pthread_cond_t *c, pthread_mutex_t *m, const Patience &p = kForever) {
   sched();
+  touch(c);
+  touch(m);
   const char *src = self->lastSrc;
+  if (!valid(p)) return EINVAL;
+  if (notMine(m)) return EPERM;
   checkHeld(m, "waits with");
+  for (Thread *t : waiters(WCond, c))
+    if (t->wait.mutex != m) undefined(c, "waits for a condition variable with another mutex than T%d", t->id);
   unlock(m);
   int ev = logEv({.kind = EvWait, .addr = (uintptr_t)c, .src = src});
-  bool timeout = !spuriousWake(c) && blockUntil({.kind = WCond, .obj = c, .clock = p.clock}, p.until);
+  bool spurious = spuriousWake(c);
+  if (spurious) sched(); // others may take the mutex first
+  bool timeout = !spurious && blockUntil({.kind = WCond, .obj = c, .mutex = m, .clock = p.clock}, p.until);
   S->events[ev].old = timeout;
+  touch(m);
   relock(m, kindOf(m), kForever);
   return timeout ? ETIMEDOUT : 0;
 }
 
 static int condNotify(pthread_cond_t *c, bool all) {
   sched();
+  touch(c);
   auto ws = waiters(WCond, c);
   logEv({.kind = EvNotify, .addr = (uintptr_t)c, .value = ws.size(), .src = self->lastSrc});
   if (ws.empty()) return 0;
@@ -291,6 +368,14 @@ static int condNotify(pthread_cond_t *c, bool all) {
   for (Thread *t : ws) wake(t);
   progress();
   return 0;
+}
+
+void forgetLocks(uintptr_t a, uint64_t n) {
+  auto forget = [=](auto &records) { std::erase_if(records, [=](auto &x) { return (uintptr_t)x.first - a < n; }); };
+  forget(mutexes);
+  forget(rwLocks);
+  forget(onces);
+  forget(semaphores);
 }
 
 // ---------------------------------------------------------------- sleeping
@@ -328,6 +413,25 @@ INTERPOSE(pthread_spin_lock, (pthread_spinlock_t *l), (l), mutexLock((const void
 INTERPOSE(pthread_spin_trylock, (pthread_spinlock_t *l), (l), mutexLock((const void *)l, PTHREAD_MUTEX_NORMAL, kTry))
 INTERPOSE(pthread_spin_unlock, (pthread_spinlock_t *l), (l), spinUnlock((const void *)l))
 
+// Creation and destruction. The real functions run too: the object's own
+// memory says of what type it is, or that it is destroyed.
+#define INTERPOSE_ALSO(name, params, args, real, what) \
+  int name params { \
+    if (interposed()) what; \
+    return real(name) args; \
+  }
+INTERPOSE_ALSO(pthread_mutex_init, (pthread_mutex_t *m, const pthread_mutexattr_t *a), (m, a), REAL, createMutex(m))
+INTERPOSE_ALSO(pthread_mutex_destroy, (pthread_mutex_t *m), (m), REAL, destroyMutex(m))
+INTERPOSE_ALSO(pthread_spin_init, (pthread_spinlock_t *l, int shared), (l, shared), REAL, createMutex((const void *)l))
+INTERPOSE_ALSO(pthread_spin_destroy, (pthread_spinlock_t *l), (l), REAL, destroyMutex((const void *)l))
+INTERPOSE_ALSO(pthread_rwlock_init, (pthread_rwlock_t *l, const pthread_rwlockattr_t *a), (l, a), REAL,
+               (renew(l), rwLocks.erase(l)))
+INTERPOSE_ALSO(pthread_rwlock_destroy, (pthread_rwlock_t *l), (l), REAL, destroyRwLock(l))
+INTERPOSE_ALSO(pthread_cond_init, (pthread_cond_t *c, const pthread_condattr_t *a), (c, a), REAL_COND, renew(c))
+INTERPOSE_ALSO(pthread_cond_destroy, (pthread_cond_t *c), (c), REAL_COND, destroy(c))
+INTERPOSE_ALSO(sem_destroy, (sem_t *s), (s), REAL, (destroy(s), semaphores.erase(s)))
+#undef INTERPOSE_ALSO
+
 INTERPOSE(pthread_rwlock_rdlock, (pthread_rwlock_t *l), (l), rwLock(l, false))
 INTERPOSE(pthread_rwlock_wrlock, (pthread_rwlock_t *l), (l), rwLock(l, true))
 INTERPOSE(pthread_rwlock_tryrdlock, (pthread_rwlock_t *l), (l), rwLock(l, false, kTry))
@@ -350,7 +454,10 @@ INTERPOSE(sem_clockwait, (sem_t *s, clockid_t clk, const timespec *abs), (s, clk
 INTERPOSE(sem_getvalue, (sem_t *s, int *v), (s, v), semGetValue(s, v))
 int sem_init(sem_t *s, int pshared, unsigned v) {
   int r = REAL(sem_init)(s, pshared, v);
-  if (interposed()) semaphores[s] = {v, {}};
+  if (interposed() && r == 0) {
+    renew(s);
+    semaphores[s] = {v, {}};
+  }
   return r;
 }
 
@@ -385,11 +492,11 @@ void __cxa_guard_release(int64_t *g) {
   if (!interposed()) return REAL(__cxa_guard_release)(g);
   uint8_t one = 1;
   atomicStore(g, 1, Release, &one, self->lastSrc);
-  onceDone(g);
+  onceEnds(g, Once::Done);
 }
 void __cxa_guard_abort(int64_t *g) {
   if (!interposed()) return REAL(__cxa_guard_abort)(g);
-  onceFailed(g);
+  onceEnds(g, Once::NotRun);
 }
 
 int clock_gettime(clockid_t c, timespec *ts) {
@@ -397,6 +504,24 @@ int clock_gettime(clockid_t c, timespec *ts) {
     return REAL(clock_gettime)(c, ts);
   *ts = toTimespec(readClock(c));
   return 0;
+}
+
+int gettimeofday(timeval *tv, void *tz) {
+  if (!interposed()) return REAL(gettimeofday)(tv, tz);
+  timespec ts = toTimespec(readClock(CLOCK_REALTIME));
+  *tv = {ts.tv_sec, ts.tv_nsec / 1000};
+  return 0;
+}
+time_t time(time_t *t) {
+  if (!interposed()) return REAL(time)(t);
+  time_t now = toTimespec(readClock(CLOCK_REALTIME)).tv_sec;
+  if (t) *t = now;
+  return now;
+}
+int timespec_get(timespec *ts, int base) {
+  if (!interposed() || base != TIME_UTC) return REAL(timespec_get)(ts, base);
+  *ts = toTimespec(readClock(CLOCK_REALTIME));
+  return base;
 }
 
 int nanosleep(const timespec *d, timespec *rem) {
@@ -414,6 +539,16 @@ int usleep(useconds_t us) {
 unsigned sleep(unsigned s) {
   if (!interposed()) return REAL(sleep)(s);
   return sleepFor({(time_t)s, 0});
+}
+
+// Sleeps, if they wait for no file. Else they run as they are.
+int select(int n, fd_set *r, fd_set *w, fd_set *e, timeval *tv) {
+  if (!interposed() || r || w || e || !tv || tv->tv_sec < 0 || tv->tv_usec < 0) return REAL(select)(n, r, w, e, tv);
+  return sleepFor({tv->tv_sec, tv->tv_usec * 1000});
+}
+int poll(pollfd *fds, nfds_t n, int ms) {
+  if (!interposed() || n || ms < 0) return REAL(poll)(fds, n, ms);
+  return sleepFor(toTimespec(ms * 1000000ll));
 }
 
 #define UNSUPPORTED(name, params, ...) \

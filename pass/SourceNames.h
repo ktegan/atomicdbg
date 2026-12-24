@@ -23,6 +23,7 @@ public:
 
   // "file:line:col" of I: of the innermost place that is not in a system header.
   static std::string place(const llvm::Instruction &I);
+  static bool inSystemHeader(const llvm::Instruction &I); // no such place
 
   struct Field {
     llvm::Value *address;

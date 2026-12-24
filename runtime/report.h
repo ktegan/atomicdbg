@@ -29,6 +29,8 @@ void printResult(const TestResult &r);
 void writeJson(const TestResult &r);    // --json
 void writeResults(const TestResult &r); // --results
 
+[[noreturn]] void outputFailed(const std::string &file); // errno says why
+
 const char *statusName(int s);
 std::string eventText(const Event &e); // of S->events
 std::string executionJson(const char *test); // the execution in S, on one line

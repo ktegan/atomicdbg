@@ -32,6 +32,7 @@ enum WaitKind {
 struct Wait {
   WaitKind kind = WNone;
   const void *obj = nullptr;
+  const void *mutex = nullptr; // of a condition variable's waiter
   int tid = -1;
   uint32_t futexBits = 0;
   bool futexPrivate = false;
@@ -58,7 +59,7 @@ struct Thread {
   int timeouts = 0;       // timeouts in a row
   Spin spin;
   int joining = -1;       // at the scheduling point of a join of this thread
-  bool joined = false;
+  bool joined = false, detached = false;
   int spawnEv = -1, endEv = -1;
 
   // Happens-before.
@@ -91,6 +92,7 @@ struct Thread {
   struct ClockRead {
     uint32_t nevents = ~0u; // S->nevents then
     int64_t step = 0;       // how far the clock moved for it
+    int64_t time = 0;
   } lastClock;
   uint32_t nallocs = 0;     // heap blocks allocated so far (see heapKey)
 

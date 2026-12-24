@@ -174,7 +174,7 @@ Each test prints one line:
 Exit status:
 - 0: every test passed.
 - 1: a test did not pass, or the code did not compile.
-- 2: an option is wrong, or no test matches.
+- 2: an option is wrong, no test matches, or an output file cannot be written.
 - 3: a `--checkpoint` run was stopped by a signal. The same command resumes it.
 
 `explain` explains a failing execution by the standard's rules. It runs a
@@ -355,6 +355,17 @@ details: the models, load buffering, spinning, and what the search skips.
   `pthread_create` or C11 `thrd_create`. Instrumented code in any other
   thread is an error. So are `pthread_barrier_wait`, `pthread_cancel` and
   joins that may give up (`pthread_tryjoin_np` and the timed ones).
+- **Locks:**
+  - unlocking a mutex that the thread does not hold is reported as undefined
+    behaviour, also for a recursive mutex. POSIX returns `EPERM` for that type.
+  - robust mutexes act as plain ones. If their owner ends, the next thread to
+    lock it waits for ever.
+  - a mutex that is freed while locked, or whose owner ends, is not reported.
+- **Blocking system calls:** a call that waits for another thread, such as
+  `read` on a pipe, stops the whole execution. It ends as a hang.
+- **Memory errors:** using freed memory is reported only as a race: if no
+  synchronisation orders the free and the use. For other uses, run the test
+  under AddressSanitizer without atomicdbg.
 - **Optimization level:** tests are built at `-O0` by default. The compiler
   then reorders nothing, and all reordering comes from the memory model. Spin
   detection also relies on this. It hashes the stack of the instrumented code

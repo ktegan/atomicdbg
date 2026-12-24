@@ -140,6 +140,7 @@ struct TestOut {
   bool nondeterministic;
   uint16_t capped;               // Cap* limits that cut off some choice
   char unseen[160];              // CapUnseen: the first such call
+  bool graphsFailed;             // --graphs could not be written
   uint64_t hbChecks;             // happens-before query: B events checked
   uint64_t ignored[kMaxIgnore];  // executions each --ignore spec matched
   int nreach;

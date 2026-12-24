@@ -220,8 +220,9 @@ static const std::pair<ptrdiff_t, size_t> tls = [] {
   return r;
 }();
 
-// Its stack (its locals, at -O0), its thread_local variables, and what it
-// wrote elsewhere.
+// Its stack (its locals, at -O0), its thread_local variables, what it wrote
+// elsewhere, and the time it saw: a loop that polls a clock may keep only the
+// seconds.
 void Thread::observe() {
   uint64_t h = 0;
   auto add = [&h](const char *p, const char *end) {
@@ -229,7 +230,7 @@ void Thread::observe() {
   };
   if (frame) add(frame, stackTop);
   add((char *)&self + tls.first, (char *)&self + tls.first + tls.second);
-  spin.now.locals = mix(h, written);
+  spin.now.locals = mix(mix(h, written), lastClock.time);
 }
 
 bool spuriousWake(const void *obj) {
@@ -264,7 +265,7 @@ void progress(const Thread *restorer, uintptr_t a) {
 int64_t vclock;
 static int64_t clockBase[kClocks];
 constexpr int64_t kSecond = 1000000000;
-int64_t ns(const timespec &ts) { return ts.tv_sec * kSecond + ts.tv_nsec; }
+int64_t ns(const timespec &ts) { return std::min<int64_t>(ts.tv_sec, 1ll << 32) * kSecond + ts.tv_nsec; } // at most 136 years
 timespec toTimespec(int64_t t) { return {t / kSecond, t % kSecond}; }
 int64_t clockNow(clockid_t c) { return (c >= 0 && c < kClocks ? clockBase[c] : 0) + vclock; }
 
@@ -276,6 +277,7 @@ int64_t readClock(clockid_t c) {
   r.nevents = S->nevents;
   int64_t t = clockNow(c);
   self->tell(t);
+  r.time = t;
   return t;
 }
 

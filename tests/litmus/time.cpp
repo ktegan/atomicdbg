@@ -2,8 +2,13 @@
 #include "atomicdbg.h"
 #include <atomic>
 #include <chrono>
+#include <poll.h>
 #include <semaphore.h>
+#include <sys/select.h>
+#include <sys/time.h>
 #include <thread>
+#include <threads.h>
+#include <unistd.h>
 using namespace std;
 using namespace std::chrono_literals;
 using Clock = chrono::steady_clock;
@@ -99,4 +104,31 @@ ADBG_TEST(timeout_beside_counting_loop) {
   ADBG_ASSERT(sem_timedwait(&s, &at) == -1 && errno == ETIMEDOUT);
   go.store(1);
   t.join();
+}
+
+// Every clock and sleep uses the virtual time. Each look at a clock may move it a little.
+ADBG_TEST(one_virtual_time) {
+  auto now = [] { timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec; };
+  auto near = [&](time_t t) { ADBG_ASSERT(llabs(t - now()) < 100); };
+  auto check = [&] {
+    timeval v;
+    timespec s;
+    gettimeofday(&v, nullptr), timespec_get(&s, TIME_UTC);
+    near(time(nullptr)), near(v.tv_sec), near(s.tv_sec);
+  };
+  time_t start = now();
+  timespec d{1000, 0};
+  timeval e{1000, 0};
+  thrd_sleep(&d, nullptr);
+  check();
+  select(0, nullptr, nullptr, nullptr, &e);
+  poll(nullptr, 0, 1000000);
+  check();
+  ADBG_ASSERT(now() >= start + 3000);
+}
+// The seconds stay the same for many passes.
+ADBG_TEST(poll_seconds) {
+  atomic<int> go{0};
+  time_t end = time(nullptr) + 100;
+  while (!go.load() && time(nullptr) < end) usleep(1000);
 }

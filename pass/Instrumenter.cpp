@@ -258,7 +258,7 @@ private:
       if (copiesShared(CB, i)) return true;
     auto X = external(CB);
     if (!X) return false;
-    if (X->frees || !X->sizeArgs.empty() || X->sync || isGenericAtomic(CB) || unseen(CB, *X)) return true;
+    if (X->frees || !X->sizeArgs.empty() || X->sync || isGenericAtomic(CB) || unseen(CB, *X) || placed(CB, *X)) return true;
     return any_of(X->accesses, [&](const External::Access &A) { return Shared.mayBeShared(CB.getArgOperand(A.arg)); });
   }
 
@@ -269,7 +269,8 @@ private:
     const auto Known = external(*CB);
     if (!Known) return;
     const External &X = *Known;
-    if (X.frees) B.CreateCall(Runtime.Free, {CB->getArgOperand(0)});
+    if (X.frees) B.CreateCall(Runtime.Free, {CB->getArgOperand(0), src(CB)});
+    if (placed(*CB, X)) B.CreateCall(Runtime.At, {src(CB)});
     if (!X.sizeArgs.empty()) {
       Value *Size = B.getInt64(1);
       for (unsigned i : X.sizeArgs) Size = B.CreateMul(Size, B.CreateZExtOrTrunc(CB->getArgOperand(i), Runtime.I64));
@@ -281,6 +282,10 @@ private:
       if (Shared.mayBeShared(CB->getArgOperand(A.arg))) noteAccess(CB, A, X.what);
     if (unseen(*CB, X)) noteUnseen(CB, X, B);
   }
+
+  // Whether to tell the runtime where the call is: only the program's own
+  // place says more than that of the thread's last event.
+  static bool placed(const CallBase &CB, const External &X) { return X.replaced && !SourceNames::inSystemHeader(CB); }
 
   // Whether the call copies argument i, a struct passed by value, from memory
   // that other threads may see.

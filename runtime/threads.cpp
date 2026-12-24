@@ -107,7 +107,7 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
   certifySpawned(*n);
   self->tick();
   int r = REAL(pthread_create)(&n->handle, attr, trampoline, n);
-  *th = n->handle;
+  plainWrite((uintptr_t)th, sizeof *th, &n->handle, self->lastSrc); // the new thread may not rely on it
   if (!r) waitUntilReady(n);
   return r;
 }
@@ -126,6 +126,9 @@ int pthread_key_delete(pthread_key_t key) {
 int pthread_join(pthread_t th, void **ret) {
   Thread *t = interposed() ? byHandle(th) : nullptr;
   if (!t) return REAL(pthread_join)(th, ret);
+  if (t == self) return EDEADLK;
+  if (t->joined || t->detached)
+    fail(StAssert, self->lastSrc, "undefined behavior: T%d joins T%d, which was %s before", self->id, t->id, t->joined ? "joined" : "detached");
   self->joining = t->id;
   schedCommuting();
   self->joining = -1;
@@ -136,11 +139,17 @@ int pthread_join(pthread_t th, void **ret) {
   t->joined = true;
   if (t->clearedEv >= 0 && self->clearedEv < 0) self->clearedEv = S->nevents;
   logEv({.kind = EvJoin, .order = Acquire, .sync = t->endEv, .other = t->id, .src = self->lastSrc});
-  if (ret) *ret = t->ret;
+  if (ret) plainWrite((uintptr_t)ret, sizeof *ret, &t->ret, self->lastSrc);
   return 0;
 }
 
+int pthread_detach(pthread_t th) {
+  if (Thread *t = interposed() ? byHandle(th) : nullptr) t->detached = true;
+  return REAL(pthread_detach)(th);
+}
+
 void pthread_exit(void *ret) {
+  if (active() && !self->id) fail(StError, self->lastSrc, "pthread_exit in the test function is not supported");
   if (active()) self->ret = ret;
   ((void (*)(void *))dlsym(RTLD_NEXT, "pthread_exit"))(ret);
   __builtin_unreachable();

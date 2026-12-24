@@ -10,6 +10,8 @@ namespace adbg {
 bool access(uintptr_t a, uint64_t n, bool write, bool atomicKind, const char *src);
 // [a, a+n) was allocated: forgets all accesses to it.
 void newMemory(uintptr_t a, uint64_t n);
+// Forgets the locks, semaphores and once flags there (sync.cpp).
+void forgetLocks(uintptr_t a, uint64_t n);
 // The current thread frees [a, a+n). An access races with that until the
 // memory is allocated again.
 void freeMemory(uintptr_t a, uint64_t n, const char *src);

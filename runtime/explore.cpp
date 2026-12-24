@@ -86,7 +86,7 @@ static std::string extent(const TestResult &r) {
 static void writeCoverage() {
   if (O.coverage.empty()) return;
   FILE *f = fopen(O.coverage.c_str(), "a");
-  if (!f) return;
+  if (!f) outputFailed(O.coverage);
   for (const char *c : S->covered)
     if (c) fprintf(f, "%s\n", c);
   fclose(f);
@@ -109,6 +109,7 @@ bool checkTest(const Test &t) {
       r.how = extent(r);
     }
   }
+  if (S->graphsFailed) outputFailed(O.graphs);
   printResult(r);
   writeJson(r);
   writeResults(r);

@@ -1,5 +1,7 @@
 // Library locks and synchronization primitives beyond plain mutexes.
 #include <chrono>
+#include <cerrno>
+#include <climits>
 #include <condition_variable>
 #include <mutex>
 #include <pthread.h>
@@ -141,4 +143,105 @@ ADBG_TEST(wait_without_mutex) {
 ADBG_TEST(unlock_without_mutex) {
   mutex m;
   m.unlock();
+}
+// expect unlock_shared_of_other: assertion
+ADBG_TEST(unlock_shared_of_other) {
+  shared_mutex m;
+  m.lock_shared();
+  thread t([&] { m.unlock_shared(); });
+  t.join();
+}
+// expect spin_unlock_unheld: assertion
+ADBG_TEST(spin_unlock_unheld) {
+  pthread_spinlock_t s;
+  pthread_spin_init(&s, 0);
+  pthread_spin_unlock(&s);
+}
+// expect one_condvar_two_mutexes: assertion
+ADBG_TEST(one_condvar_two_mutexes) {
+  mutex a, b;
+  condition_variable cv;
+  auto wait = [&](mutex &m) { unique_lock l(m); cv.wait_for(l, 1s); };
+  thread t([&] { wait(a); });
+  wait(b);
+  t.join();
+}
+// expect use_destroyed_mutex: assertion
+ADBG_TEST(use_destroyed_mutex) {
+  pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_destroy(&m);
+  pthread_mutex_lock(&m);
+}
+// expect join_detached: assertion
+ADBG_TEST(join_detached) {
+  pthread_t t;
+  pthread_create(&t, nullptr, [](void *) -> void * { return nullptr; }, nullptr);
+  pthread_detach(t);
+  pthread_join(t, nullptr);
+}
+
+// This type of lock stops new readers while a writer waits, also a thread
+// that reads already.
+// expect recursive_read_deadlock: deadlock
+ADBG_TEST(recursive_read_deadlock) {
+  static pthread_rwlock_t l = PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP;
+  thread t([] { pthread_rwlock_wrlock(&l); pthread_rwlock_unlock(&l); });
+  pthread_rwlock_rdlock(&l), pthread_rwlock_rdlock(&l);
+  pthread_rwlock_unlock(&l), pthread_rwlock_unlock(&l);
+  t.join();
+}
+
+// Another thread may take the mutex between a spurious wakeup and the
+// waiter's return.
+ADBG_TEST(spurious_wakeup_in_the_middle) {
+  mutex m;
+  condition_variable cv;
+  int st = 0;
+  bool waited = false;
+  thread t([&] {
+    { lock_guard l(m); st = 1; }
+    { lock_guard l(m); st = 2; }
+    cv.notify_one();
+  });
+  {
+    unique_lock l(m);
+    while (!st) waited = true, cv.wait(l);
+    ADBG_REACHABLE(waited && st == 1, "woke in between");
+  }
+  t.join();
+}
+
+// A run that throws happens before the next one.
+ADBG_TEST(once_throws_then_runs) {
+  once_flag f;
+  int n = 0;
+  auto g = [&] { try { call_once(f, [&] { if (!n++) throw 1; }); } catch (int) {} };
+  thread t(g);
+  g();
+  t.join();
+}
+
+// Errors that Linux returns.
+ADBG_TEST(lock_errors) {
+  timespec bad{0, 1000000000}, past{0, 0};
+  pthread_mutexattr_t a;
+  pthread_mutexattr_init(&a);
+  pthread_mutexattr_settype(&a, PTHREAD_MUTEX_ERRORCHECK);
+  pthread_mutex_t checks, m = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t c = PTHREAD_COND_INITIALIZER;
+  pthread_mutex_init(&checks, &a);
+  ADBG_ASSERT(pthread_cond_wait(&c, &checks) == EPERM);
+  pthread_mutex_lock(&m);
+  ADBG_ASSERT(pthread_cond_timedwait(&c, &m, &bad) == EINVAL);
+  ADBG_ASSERT(pthread_cond_clockwait(&c, &m, CLOCK_BOOTTIME, &past) == EINVAL);
+  ADBG_ASSERT(pthread_mutex_timedlock(&m, &bad) == EINVAL);
+  ADBG_ASSERT(pthread_mutex_timedlock(&m, &past) == ETIMEDOUT);
+  pthread_mutex_unlock(&m);
+  sem_t s;
+  sem_init(&s, 0, SEM_VALUE_MAX);
+  ADBG_ASSERT(sem_post(&s) == -1 && errno == EOVERFLOW);
+  ADBG_ASSERT(sem_init(&s, 0, SEM_VALUE_MAX + 1u) == -1);
+  int v;
+  sem_getvalue(&s, &v);
+  ADBG_ASSERT(v == SEM_VALUE_MAX);
 }
