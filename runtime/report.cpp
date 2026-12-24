@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -194,10 +195,17 @@ static void printOutcomes() {
   }
 }
 
-static void printAnalysis() {
+// The reads that the promise analysis saw, by its answer.
+struct AnalysisCounts {
   int cleared = 0, may = 0, uncovered = 0;
-  for (const AnalysedRead &a : S->analysed)
-    if (a.src) ++(a.bits & NotAnalysed ? uncovered : a.bits & NoPromises ? cleared : may);
+  AnalysisCounts() {
+    for (const AnalysedRead &a : S->analysed)
+      if (a.src) ++(a.bits & NotAnalysed ? uncovered : a.bits & NoPromises ? cleared : may);
+  }
+};
+
+static void printAnalysis() {
+  auto [cleared, may, uncovered] = AnalysisCounts();
   printf("      promise analysis: %d reads need no later writes' values, %d may, %d not covered\n", cleared, may, uncovered);
   for (const AnalysedRead &a : S->analysed)
     if (a.src && a.bits & NotAnalysed) printf("        not covered: %s: %s\n", a.src, whyUnanalysed(a.src));
@@ -253,43 +261,65 @@ std::string graphJson() {
   return r + "\n]";
 }
 
+static const char *jsonBool(bool b) { return b ? "true" : "false"; }
+
+// "name":[f(0),f(1),...], with n items
+static std::string jsonList(const char *name, size_t n, const std::function<std::string(size_t)> &f) {
+  std::string r = std::string("\"") + name + "\":[";
+  for (size_t i = 0; i < n; ++i) r += (i ? "," : "") + f(i);
+  return r + "],";
+}
+
+// The fields of a test's result, without the failing execution.
+static std::string resultJson(const TestResult &r) {
+  auto n = [](auto v) { return std::to_string(v); };
+  auto field = [](const char *name, const std::string &v) { return std::string("\"") + name + "\":" + v + ","; };
+  std::string s = "\"tool\":\"atomicdbg\",\"kind\":\"check\",\"version\":1," + field("tests", n(O.ntests)) + field("test", jsonStr(r.test)) +
+                  field("result", S->status == StOk ? "\"pass\"" : S->status == StBound ? "\"incomplete\"" : "\"fail\"") +
+                  field("status", jsonStr(statusName(S->status))) + field("message", jsonStr(S->msg)) +
+                  field("model", jsonStr(O.model)) + field("base_model", jsonStr(O.baseModel));
+  s += jsonList("ignored", O.ignore.size(), [&](size_t k) {
+    return "{\"spec\":" + jsonStr(O.ignore[k]) + ",\"executions\":" + n(S->ignored[k]) + "}";
+  });
+  s += field("executions", n(r.search.n.execs)) + field("pruned", n(r.search.n.cutOff)) + field("complete", jsonBool(r.complete)) +
+       field("exhaustive", jsonBool(r.exhaustive)) + field("preemption_bound", n(r.bound()));
+  if (S->status == StOk) {
+    s += jsonList("limits", r.limits.size(), [&](size_t k) { return jsonStr(r.limits[k].what); });
+    s += jsonList("limit_kinds", r.limits.size(), [&](size_t k) { return jsonStr(r.limits[k].kind); });
+    s += field("how", jsonStr(r.how));
+  }
+  if (O.cxx && O.promiseAnalysis) {
+    AnalysisCounts c;
+    s += field("promise_analysis", "{\"cleared\":" + n(c.cleared) + ",\"may\":" + n(c.may) + ",\"uncovered\":" + n(c.uncovered) + "}");
+  }
+  if (!O.hbA.empty()) s += field("hb_query", "{\"a\":" + jsonStr(O.hbA) + ",\"b\":" + jsonStr(O.hbB) + ",\"checks\":" + n(S->hbChecks) + "}");
+  s += field("fail_src", jsonSrc(S->failSrc)) + field("fail_event", n(S->status == StOk ? -1 : S->failEvent));
+  s += jsonList("outcomes", S->noutcomes, [&](size_t i) {
+    const Outcome &o = S->outcomes[i];
+    std::string v;
+    for (uint32_t k = 0; k < o.n; ++k) v += (k ? "," : "") + jsonStr(o.names[k]) + ":" + n(o.vals[k]);
+    return "{" + v + "}";
+  });
+  s += field("outcomes_complete", jsonBool(!S->outcomesFull));
+  if (S->status == StRace)
+    s += field("race", "{\"tid\":" + n(S->raceTid) + ",\"what\":" + jsonStr(S->raceWhat) + ",\"src\":" + jsonSrc(S->raceSrc) + "}");
+  s.pop_back(); // the comma
+  return s;
+}
+
+void writeResults(const TestResult &r) {
+  if (O.results.empty()) return;
+  FILE *f = fopen(O.results.c_str(), "a");
+  if (!f) { perror(O.results.c_str()); return; }
+  fprintf(f, "{%s}\n", resultJson(r).c_str());
+  fclose(f);
+}
+
 void writeJson(const TestResult &r) {
   if (O.json.empty()) return;
   FILE *f = fopen(O.json.c_str(), "w");
   if (!f) { perror(O.json.c_str()); return; }
-  fprintf(f, "{\"tool\":\"atomicdbg\",\"kind\":\"check\",\"version\":1,\"tests\":%d,\n", O.ntests);
-  fprintf(f, "\"test\":%s,\"result\":\"%s\",\"status\":\"%s\",\"message\":%s,\n", jsonStr(r.test).c_str(),
-          S->status == StOk ? "pass" : S->status == StBound ? "incomplete" : "fail", statusName(S->status), jsonStr(S->msg).c_str());
-  fprintf(f, "\"model\":\"%s\",\"base_model\":\"%s\",", O.model.c_str(), O.baseModel);
-  fprintf(f, "\"ignored\":[");
-  for (size_t k = 0; k < O.ignore.size(); ++k)
-    fprintf(f, "%s{\"spec\":%s,\"executions\":%lu}", k ? "," : "", jsonStr(O.ignore[k]).c_str(), (unsigned long)S->ignored[k]);
-  fprintf(f, "],");
-  fprintf(f, "\"executions\":%lu,\"pruned\":%lu,\"complete\":%s,\"exhaustive\":%s,\"preemption_bound\":%d,\n",
-          (unsigned long)r.search.n.execs, (unsigned long)r.search.n.cutOff, r.complete ? "true" : "false",
-          r.exhaustive ? "true" : "false", r.bound());
-  if (S->status == StOk) {
-    fprintf(f, "\"limits\":[");
-    for (size_t k = 0; k < r.limits.size(); ++k) fprintf(f, "%s%s", k ? "," : "", jsonStr(r.limits[k]).c_str());
-    fprintf(f, "],\"how\":%s,\n", jsonStr(r.how).c_str());
-  }
-  if (!O.hbA.empty())
-    fprintf(f, "\"hb_query\":{\"a\":%s,\"b\":%s,\"checks\":%lu},\n", jsonStr(O.hbA).c_str(), jsonStr(O.hbB).c_str(),
-            (unsigned long)S->hbChecks);
-  fprintf(f, "\"fail_src\":%s,\"fail_event\":%d,\n", jsonSrc(S->failSrc).c_str(), S->status == StOk ? -1 : S->failEvent);
-  fprintf(f, "\"outcomes\":[");
-  for (uint32_t i = 0; i < S->noutcomes; ++i) {
-    const Outcome &o = S->outcomes[i];
-    fprintf(f, "%s{", i ? "," : "");
-    for (uint32_t k = 0; k < o.n; ++k) fprintf(f, "%s%s:%lld", k ? "," : "", jsonStr(o.names[k]).c_str(), (long long)o.vals[k]);
-    fprintf(f, "}");
-  }
-  fprintf(f, "],\"outcomes_complete\":%s,\n", S->outcomesFull ? "false" : "true");
-  if (S->status == StRace)
-    fprintf(f, "\"race\":{\"tid\":%d,\"what\":%s,\"src\":%s},\n", S->raceTid, jsonStr(S->raceWhat).c_str(),
-            jsonSrc(S->raceSrc).c_str());
-
-  fprintf(f, "%s,\n", graphJson().c_str());
+  fprintf(f, "{%s,\n%s,\n", resultJson(r).c_str(), graphJson().c_str());
   // Edges: po (program order), rf (reads-from), sw (synchronizes-with), mo (modification order).
   fprintf(f, "\"edges\":[\n");
   bool first = true;

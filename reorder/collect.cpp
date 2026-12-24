@@ -465,8 +465,10 @@ private:
     return add(o);
   }
 
+  // The source in R as written: a macro's argument, or else the whole macro call.
   std::string text(SourceRange R) {
-    CharSourceRange CR = CharSourceRange::getTokenRange(SM.getExpansionRange(R).getAsRange());
+    CharSourceRange CR = Lexer::makeFileCharRange(CharSourceRange::getTokenRange(R), SM, Ctx.getLangOpts());
+    if (CR.isInvalid()) CR = CharSourceRange::getTokenRange(SM.getExpansionRange(R).getAsRange());
     std::string s = Lexer::getSourceText(CR, SM, Ctx.getLangOpts()).str();
     for (char &c : s) if (c == '\n' || c == '\t') c = ' ';
     s.erase(std::unique(s.begin(), s.end(), [](char a, char b) { return a == ' ' && b == ' '; }), s.end());

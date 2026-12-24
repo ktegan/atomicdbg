@@ -49,21 +49,21 @@ static bool allReached(const TestResult &r) {
 }
 
 // What cut off some part of the search.
-static std::vector<std::string> limitsHit(const Search &s) {
-  std::vector<std::string> l;
-  auto add = [&](bool hit, const std::string &what) { if (hit) l.push_back(what); };
+static std::vector<Limit> limitsHit(const Search &s) {
+  std::vector<Limit> l;
+  auto add = [&](bool hit, const char *kind, const std::string &what) { if (hit) l.push_back({kind, what}); };
   auto n = [](long v) { return std::to_string(v); };
-  add(s.cutByBound, n(s.done) + " preemptions");
-  add(s.n.cutOff, n(O.maxSteps) + " operations per execution (--max-steps)");
-  add(S->capped & CapStale, n(O.staleRepeat) + " stale reads in a row (--stale-repeat)");
-  add(S->capped & CapSpurious, n(O.spurious) + " spurious CAS failures or wakeups in a row (--spurious)");
-  add(S->capped & CapSpin, n(kSpinCap) + " continued spin loop iterations");
-  add(S->capped & CapOffers, n(kMaxOfferVals) + " values per location and " + n(kMaxRounds) + " rounds for later writes (--model " + O.model + ")");
-  add(S->capped & CapPromise, n(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
-  add(S->capped & CapCert, n(kCertRuns) + " executions per certification (--model " + O.model + ")");
-  add(S->capped & CapLateSync, "releases not promised (racy loads and loads over 16 bytes take no promises)");
-  add(S->capped & CapUnconfirmed, "executions that crashed or timed out before a later write's value was written");
-  add(S->capped & CapUnseen, "what the " + std::string(S->unseen) + " does to shared memory (not modelled)");
+  add(s.cutByBound, "bound", n(s.done) + " preemptions");
+  add(s.n.cutOff, "max-steps", n(O.maxSteps) + " operations per execution (--max-steps)");
+  add(S->capped & CapStale, "stale-repeat", n(O.staleRepeat) + " stale reads in a row (--stale-repeat)");
+  add(S->capped & CapSpurious, "spurious", n(O.spurious) + " spurious CAS failures or wakeups in a row (--spurious)");
+  add(S->capped & CapSpin, "spin", n(kSpinCap) + " continued spin loop iterations");
+  add(S->capped & CapOffers, "offers", n(kMaxOfferVals) + " values per location and " + n(kMaxRounds) + " rounds for later writes (--model " + O.model + ")");
+  add(S->capped & CapPromise, "promise-events", n(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
+  add(S->capped & CapCert, "certification", n(kCertRuns) + " executions per certification (--model " + O.model + ")");
+  add(S->capped & CapLateSync, "late-sync", "releases not promised (racy loads and loads over 16 bytes take no promises)");
+  add(S->capped & CapUnconfirmed, "unconfirmed", "executions that crashed or timed out before a later write's value was written");
+  add(S->capped & CapUnseen, "unseen-call", "what the " + std::string(S->unseen) + " does to shared memory (not modelled)");
   return l;
 }
 
@@ -74,7 +74,7 @@ static std::string extent(const TestResult &r) {
   if (r.exhaustive) return "exhaustive";
   std::string how;
   if (r.complete)
-    for (const std::string &l : r.limits) how += (how.empty() ? "exhaustive up to " : ", ") + l;
+    for (const Limit &l : r.limits) how += (how.empty() ? "exhaustive up to " : ", ") + l.what;
   else if (s.deadline) how = "--time ran out, not exhaustive";
   else how = "stopped at --max-execs, not exhaustive; " + std::to_string(s.n.discarded) + " other runs discarded as already explored or invalid";
   if (s.deadline && s.done >= 0) how += "; --time ran out at " + std::to_string(s.done + 1);
@@ -110,6 +110,7 @@ bool checkTest(const Test &t) {
   }
   printResult(r);
   writeJson(r);
+  writeResults(r);
   writeCoverage();
   return S->status == StOk;
 }

@@ -2,16 +2,19 @@
 
 Each case returns (ok, detail). Run through tests/run.py.
 """
-import os, pathlib, platform, re, shutil, signal, subprocess, sys, tempfile, time
+import contextlib, json, os, pathlib, platform, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADBG = ROOT / "adbg"
 FIX = ROOT / "tests" / "tools"
 
 
+TMP = tempfile.TemporaryDirectory(prefix="adbg-tests-")  # what adbg leaves in the temporary directory goes at the end
+
+
 def adbg(*args, cwd=None, env=None):
     r = subprocess.run([sys.executable, str(ADBG), *map(str, args)], capture_output=True, text=True, cwd=cwd, timeout=600,
-                       env={**os.environ, **(env or {})})
+                       env={**os.environ, "TMPDIR": TMP.name, **(env or {})})
     return r.returncode, r.stdout + r.stderr
 
 
@@ -65,11 +68,11 @@ def weaken_cost():
     # the orders with a barrier come first; each change shows its effect on this machine's code, or that it has none
     rc, out = adbg("weaken", FIX / "weaken_cost" / "mp.cpp")
     tried = re.findall(r"^  mp.cpp:\d+ +(\w+) .*->", out.split("Compiled code")[0], re.M)
-    ok = rc == 0 and weakened(out) == 4
+    ok = rc == 0 and weakened(out) == 5
     if platform.machine() == "x86_64":
         ok &= (sorted(tried[:2]) == ["fence", "store"] and len(re.findall(r"^  mp.cpp:9 .*-> release: .*xchg", out, re.M)) == 1
                and len(re.findall(r"^  mp.cpp:13 .*the fence can go", out, re.M)) == 1
-               and len(re.findall(r"mp.cpp:(?:10|12) .*it makes no difference", out)) == 2)
+               and len(re.findall(r"mp.cpp:(?:10|12|15) .*it makes no difference", out)) == 3)
     return ok, out
 
 
@@ -112,6 +115,156 @@ def weaken_leaves_only_sources():
                 and "f.store(1, std::memory_order_release)" in left[0].read_text()), out + "\n" + "\n".join(map(str, left))
     finally:
         shutil.rmtree(tmp)
+
+
+@contextlib.contextmanager
+def sources(**files):
+    """A temporary directory with these sources. In a name, __ stands for a dot and "_in_" for a directory."""
+    with tempfile.TemporaryDirectory(prefix="adbg test ") as d:
+        for name, text in files.items():
+            path, _, sub = name.partition("_in_")
+            f = pathlib.Path(d, sub, path.replace("__", "."))
+            f.parent.mkdir(exist_ok=True)
+            f.write_text(text)
+        yield pathlib.Path(d)
+
+
+MP = """#include <atomicdbg.h>
+#include <atomic>
+#include <thread>
+ADBG_TEST(mp) {
+  std::atomic<int> f{0};
+  int d = 0;
+  std::thread t([&] { d = 1; f.store(1, REL); });
+  if (f.load(ACQ)) ADBG_ASSERT(d == 1);
+  t.join();
+}
+"""
+
+
+def weaken_other_headers():
+    # a header that is no target, found from the test's directory, itself includes the target: the test sees the weaker orders
+    test = '#include "helper.h"\n' + MP.replace("f.store(1, REL)", "publish(f)").replace("ACQ", "std::memory_order_acquire")
+    target = "#include <atomic>\ninline void publish(std::atomic<int> &f) { f.store(1, std::memory_order_release); }\n"
+    with sources(test__cpp=test, helper__h='#include "publish.h"\n', publish__h=target) as d:
+        rc, out = adbg("weaken", d / "test.cpp", "--target", d / "publish.h")
+        (d / "link").symlink_to(d)
+        (d / "helper.h").write_text('#include "link/publish.h"\n')
+        rc2, out2 = adbg("weaken", d / "test.cpp", "--target", d / "publish.h")
+        return rc == rc2 == 0 and weakened(out) == weakened(out2) == 0 and "1 memory_order arguments" in out, out + out2
+
+
+def weaken_macro_orders():
+    # orders written as a macro or a constant are listed; one in a macro's argument is weakened
+    test = ("#define REL std::memory_order_seq_cst\n" + MP).replace("ADBG_TEST", "constexpr auto ACQ = std::memory_order_seq_cst;\nADBG_TEST")
+    with sources(test__cpp=test, arg__cpp=MP.replace("REL", "std::memory_order_release").replace(
+            "if (f.load(ACQ)) ADBG_ASSERT(d == 1);", "ADBG_ASSERT(f.load(std::memory_order_seq_cst) >= 0);")) as d:
+        rc, out = adbg("weaken", d / "test.cpp")
+        rc2, out2 = adbg("weaken", d / "arg.cpp")
+        return (rc == rc2 == 0 and "2 operations take their order from a macro" in out and "test.cpp:9  f.store(1, REL)" in out
+                and weakened(out2) == 2 and re.search(r"arg.cpp:8 .*f.load\(std::memory_order_seq_cst\)$", out2, re.M)), out + out2
+
+
+def weaken_c_and_names():
+    # C sources keep C names; a test's name does not matter
+    c = """#include <atomicdbg.h>
+#include <pthread.h>
+#include <stdatomic.h>
+static atomic_int f; static int d;
+static void *w(void *a) { d = 1; atomic_store_explicit(&f, 1, memory_order_seq_cst); return a; }
+ADBG_TEST(pruned) {
+  pthread_t t;
+  atomic_store_explicit(&f, 0, memory_order_relaxed), d = 0;
+  pthread_create(&t, 0, w, 0);
+  if (atomic_load_explicit(&f, memory_order_acquire)) ADBG_ASSERT(d == 1);
+  pthread_join(t, 0);
+}
+"""
+    with sources(mp__c=c) as d:
+        rc, out = adbg("weaken", d / "mp.c", "--write")
+        text = (d / "mp.c").read_text()
+        return rc == 0 and weakened(out) == 1 and "atomic_store_explicit(&f, 1, memory_order_release)" in text, out + text
+
+
+def compiler_flags_everywhere():
+    # --cxxflags reach C files, are part of the cached binary's identity, and reach weaken's and reorder's parse
+    c = "#include <atomicdbg.h>\nADBG_TEST(t) { ADBG_ASSERT(V == 1); }\n"
+    test = MP.replace("REL", "std::memory_order_release").replace("ACQ", "std::memory_order_acquire").replace(
+        "  t.join();", "#ifdef FAST\n  f.load(std::memory_order_relaxed);\n#endif\n  t.join();")
+    with sources(v__c=c, mp__cpp=test) as d:
+        one, two = (adbg("check", d / "v.c", "--cxxflags", f"-DV={v}") for v in (1, 2))
+        two_again = adbg("check", d / "v.c", "-D", "V=2")
+        weak = adbg("weaken", d / "mp.cpp", "--cxxflags", "-DFAST")[1]
+        order = adbg("reorder", d / "mp.cpp", "--cxxflags", "-DFAST")[1]
+        return (one[0], two[0], two_again[0]) == (0, 1, 1) and "3 memory_order" in weak and "load relaxed" in order, one[1] + two[1] + weak + order
+
+
+def cache_tracks_headers():
+    # a changed header rebuilds the test, also in a directory with a space
+    test = '#include "publish.h"\n' + MP.replace("f.store(1, REL)", "publish(f)").replace("ACQ", "std::memory_order_acquire")
+    header = "#include <atomic>\ninline void publish(std::atomic<int> &f) { f.store(1, std::memory_order_%s); }\n"
+    with sources(test__cpp=test, publish__h_in_sub=header % "release") as d:
+        ok = adbg("check", d / "test.cpp", "-I", d / "sub")
+        (d / "sub" / "publish.h").write_text(header % "relaxed")
+        bad = adbg("check", d / "test.cpp", "-I", d / "sub")
+        return ok[0] == 0 and bad[0] == 1, ok[1] + bad[1]
+
+
+def options_that_do_nothing():
+    # a command refuses the options that it would ignore
+    f = ROOT / "tests" / "litmus" / "mp.cpp"
+    calls = [("weaken", f, "--json", "x"), ("weaken", f, "--graphs", "x"), ("weaken", f, "--random", 5),
+             ("explain", f, "--checkpoint", "x"), ("reorder", f, "--query", "foo"), ("reorder", f, "--query", "1,2x")]
+    out = [adbg(*c) for c in calls]
+    return all(rc == 2 for rc, _ in out), "".join(o for _, o in out)
+
+
+def explain_json():
+    with tempfile.TemporaryDirectory() as d:
+        rc, out = adbg("explain", ROOT / "tests" / "litmus" / "mp.cpp", "--test", "mp_release_acquire", "--json", f"{d}/r.json")
+        return rc == 0 and json.loads(pathlib.Path(d, "r.json").read_text())["test"] == "mp_release_acquire", out
+
+
+def results_per_test():
+    # --results has a line for each test
+    with tempfile.TemporaryDirectory() as d:
+        rc, out = adbg("check", ROOT / "tests" / "litmus" / "mp.cpp", "--results", f"{d}/r", "--bound", 1)
+        res = [json.loads(l) for l in pathlib.Path(d, "r").read_text().splitlines()]
+        return (len(res) == res[0]["tests"] == len(re.findall("^(?:PASS|FAIL)", out, re.M)) and
+                all((r["result"] == "pass") == (f"PASS  {r['test']}  " in out) for r in res)
+                and any("bound" in r.get("limit_kinds", []) for r in res)), out
+
+
+def reorder_input():
+    # C files are analysed; a file that does not compile is an error
+    c = "#include <stdatomic.h>\natomic_int f; int d;\nvoid w(void) { d = 1; atomic_store_explicit(&f, 1, memory_order_release); f = 2; }\n"
+    with sources(w__c=c, bad__cpp='#include "missing.h"\nint x;\n') as d:
+        rc, out = adbg("reorder", d / "w.c")
+        bad, why = adbg("reorder", d / "bad.cpp")
+        return (rc == 0 and "store release  f" in out and "store seq_cst (operator=)  f" in out
+                and bad == 1 and "'missing.h' file not found" in why), out + why
+
+
+def stress_thread_exit():
+    # threads that end in pthread_exit give their result to join, over many runs; detached ones free their slot
+    c = """#include <atomicdbg.h>
+#include <pthread.h>
+#include <stdatomic.h>
+static atomic_int n;
+static void *ends(void *a) { pthread_exit(a); }
+static void *adds(void *a) { atomic_fetch_add(&n, 1); return a; }
+ADBG_TEST(exits) {
+  int x; void *r = 0; pthread_t t, u;
+  pthread_create(&t, 0, ends, &x);
+  pthread_create(&u, 0, adds, 0);
+  pthread_detach(u);
+  pthread_join(t, &r);
+  ADBG_ASSERT(r == &x);
+}
+"""
+    with sources(t__c=c) as d:
+        rc, out = adbg("stress", d / "t.c", "--iterations", 2000)
+        return rc == 0 and "PASS  exits  2000 runs" in out, out
 
 
 def uninstrumented_warning():
@@ -514,4 +667,5 @@ CASES = [analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, wea
          stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, stuck_child_killed,
          jobs_same_result, checkpoint_resume, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
-         explain_names_limits]
+         explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
+         cache_tracks_headers, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit]

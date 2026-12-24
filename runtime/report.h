@@ -4,6 +4,12 @@
 
 namespace adbg {
 
+// Something that cut off part of the search.
+struct Limit {
+  const char *kind; // for programs, such as "stale-repeat"
+  std::string what; // for people
+};
+
 // How the check of a test ended. S has the rest: its status and message, the
 // failing execution, and what all executions add up to.
 struct TestResult {
@@ -11,7 +17,7 @@ struct TestResult {
   const Search &search;
   bool complete = false;           // the search with some bound ended
   bool exhaustive = false;         // ... and no limit cut anything off
-  std::vector<std::string> limits; // of a pass: those that did
+  std::vector<Limit> limits;       // of a pass: those that did
   std::string how;                 // of a pass: how far the search went, in words
   std::string output;              // of a failure: what the execution printed
 
@@ -20,7 +26,8 @@ struct TestResult {
 };
 
 void printResult(const TestResult &r);
-void writeJson(const TestResult &r); // --json
+void writeJson(const TestResult &r);    // --json
+void writeResults(const TestResult &r); // --results
 
 const char *statusName(int s);
 std::string eventText(const Event &e); // of S->events

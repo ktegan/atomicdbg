@@ -1,8 +1,9 @@
 // Native stress runs of ADBG_TEST tests (adbg stress). The tests are built
 // with the real compiler and optimization and no instrumentation, and run
-// many times on this machine's hardware. Prints how many runs failed an assertion and the histogram of
-// ADBG_OBSERVE outcomes. Seeing an outcome proves it can happen here; not
-// seeing it proves nothing.
+// many times on this machine's hardware. Prints how many runs failed an
+// assertion and how often each set of ADBG_OBSERVE values came up. Seeing an
+// outcome proves it can happen here; not seeing it proves nothing. So an
+// ADBG_REACHABLE condition that was never true is printed, but is no failure.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
@@ -82,6 +83,7 @@ typedef int (*create_t)(pthread_t *, const pthread_attr_t *, void *(*)(void *), 
 static create_t real_create;
 static int (*real_join)(pthread_t, void **);
 static int (*real_detach)(pthread_t);
+static __typeof__(&pthread_exit) real_exit;
 
 enum { Idle, Assigned, Done };
 #define POOL 64
@@ -89,7 +91,7 @@ enum { Idle, Assigned, Done };
 static struct slot {
   atomic_int state;
   atomic_int detached;
-  int started;
+  int started; // a worker runs for this slot
   void *(*fn)(void *);
   void *arg, *ret;
   unsigned spins, go;
@@ -110,15 +112,48 @@ static void pause_cpu(long n) {
   if (n > 1000000) sched_yield();
 }
 
-static void *worker(void *p) {
+static void resolve(void) {
+  if (real_create) return;
+  real_join = (int (*)(pthread_t, void **))dlsym(RTLD_NEXT, "pthread_join");
+  real_detach = (int (*)(pthread_t))dlsym(RTLD_NEXT, "pthread_detach");
+  real_exit = (__typeof__(&pthread_exit))dlsym(RTLD_NEXT, "pthread_exit");
+  real_create = (create_t)dlsym(RTLD_NEXT, "pthread_create");
+}
+
+static _Thread_local struct slot *mine; // the slot this worker runs for
+
+// The slot's thread has ended. The one that joins or detaches it frees the slot.
+static void publish(struct slot *s) {
+  atomic_store(&s->state, Done);
+  int done = Done;
+  if (atomic_load(&s->detached)) atomic_compare_exchange_strong(&s->state, &done, Idle);
+}
+
+// pthread_exit ends the worker too: the slot gets a new one.
+static void worker_exits(void *p) {
   struct slot *s = p;
+  real_detach(pthread_self());
+  s->started = 0;
+  publish(s);
+}
+
+void pthread_exit(void *ret) {
+  resolve();
+  if (mine) mine->ret = ret;
+  real_exit(ret);
+}
+
+static void *worker(void *p) {
+  struct slot *s = mine = p;
+  pthread_cleanup_push(worker_exits, s);
   for (;;) {
     for (long n = 0; atomic_load_explicit(&s->state, memory_order_acquire) != Assigned; ++n) pause_cpu(n);
     for (long n = 0; n < hold && atomic_load_explicit(&go, memory_order_acquire) == s->go; ++n) pause_cpu(0);
     for (volatile unsigned i = 0; i < s->spins; ++i) {}
     s->ret = s->fn(s->arg);
-    atomic_store_explicit(&s->state, s->detached ? Idle : Done, memory_order_release);
+    publish(s);
   }
+  pthread_cleanup_pop(0);
   return NULL;
 }
 
@@ -129,13 +164,6 @@ static void *trampoline(void *p) {
   free(p);
   for (volatile unsigned i = 0; i < s.spins; ++i) {}
   return s.fn(s.arg);
-}
-
-static void resolve(void) {
-  if (real_create) return;
-  real_join = (int (*)(pthread_t, void **))dlsym(RTLD_NEXT, "pthread_join");
-  real_detach = (int (*)(pthread_t))dlsym(RTLD_NEXT, "pthread_detach");
-  real_create = (create_t)dlsym(RTLD_NEXT, "pthread_create");
 }
 
 int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
@@ -180,7 +208,7 @@ int pthread_detach(pthread_t t) {
   resolve();
   struct slot *s = pooled(t);
   if (!s) return real_detach(t);
-  s->detached = 1;  // set before the thread ends, or it is ending now
+  atomic_store(&s->detached, 1); // before the state is read here: see publish()
   int done = Done;
   atomic_compare_exchange_strong(&s->state, &done, Idle);
   return 0;

@@ -101,6 +101,7 @@ const std::map<std::string, Option> kOptions = {
     {"--checkpoint-every", {[](Args &a) { O.checkpointSec = a.num(1); }, true}},
     // What to report.
     {"--json", {[](Args &a) { O.json = a.str(); }}},
+    {"--results", {[](Args &a) { O.results = a.str(); }}},
     {"--graphs", {[](Args &a) { O.graphs = a.str(); }}},
     {"--coverage", {[](Args &a) { O.coverage = a.str(); }}},
     {"--quiet", {[](Args &) { O.quiet = true; }, true}},

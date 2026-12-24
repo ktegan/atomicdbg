@@ -6,8 +6,11 @@ fields below.
 
 ## `adbg check --json FILE` (`"kind": "check"`)
 
-One report per test run. With several tests, the file holds the last test's
+The report on one test. With several tests, the file holds the last test's
 report, so pass `--test` to choose one.
+
+`--results FILE` appends a line per test instead, each a JSON object with the
+same fields except `locations`, `events`, `edges` and `output`.
 
 | field | meaning |
 |---|---|
@@ -20,6 +23,8 @@ report, so pass `--test` to choose one.
 | `complete` | true when the search finished |
 | `exhaustive` | true when the search finished and no limit cut off an execution. The limits are the preemption bound, `--max-steps`, `--promise-events`, and the caps on stale reads, spurious failures, spinning and later-write values |
 | `limits[]` | for a passing test: the caps the search ran into, with the text of the PASS line, e.g. `2 stale reads in a row (--stale-repeat)` |
+| `limit_kinds[]` | for a passing test: a fixed name for each entry of `limits`: `bound max-steps stale-repeat spurious spin offers promise-events certification late-sync unconfirmed unseen-call` |
+| `promise_analysis` | with `--model c++`, `mca` or a hardware name: `{cleared, may, uncovered}`, how many reads need no later writes' values, may need them, and are not covered by the analysis |
 | `how` | for a passing test: how far the search went (`exhaustive`, `exhaustive up to ...`, `stopped at --max-execs, ...`) |
 | `hb_query` | `{a, b, checks}` when `--hb` was given |
 | `fail_src`, `fail_event` | where the failure happened (src object, event id, or -1) |

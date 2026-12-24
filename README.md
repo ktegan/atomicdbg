@@ -183,9 +183,10 @@ It then lists changes that make the execution impossible. It first tries
 making one memory order stronger or adding one fence. If neither works, it
 tries two such changes in different threads.
 
-`weaken` accepts a result only when the search is exhaustive (within the
-preemption bound); a search cut off by `--max-execs` or `--max-steps`
-weakens nothing. It changes one order at a time and starts with those that
+`weaken` accepts a result only when the search finishes; a search cut off by
+`--max-execs` or `--max-steps` weakens nothing. The result names the limits it
+holds within, such as the preemption bound. Orders that a macro, constant or
+parameter chooses are listed, and stay as they are. It changes one order at a time and starts with those that
 cost a barrier. So the result is a local optimum: another combination of
 orders may be cheaper.
 

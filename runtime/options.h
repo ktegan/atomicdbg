@@ -35,6 +35,7 @@ struct Options {
   int timeoutSec = 10;
   std::string hbA, hbB;      // happens-before query: every B must be preceded by some A
   std::string json;          // write JSON report here
+  std::string results;       // append each test's result here, one JSON object per line
   std::string graphs;        // append each kept execution's graph here, one JSON object per line
   std::string coverage;      // write source lines of executed atomic operations here
   std::string test;          // only run this test
