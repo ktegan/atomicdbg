@@ -8,13 +8,15 @@ The last run of each check:
 
 | check | commit | date | result |
 |---|---|---|---|
-| herd7: `rc11`, `c++` and x86 on both corpora, aarch64 on the RMW corpus | dbb229d | 2026-12-23 | 22,436 tests, as in the table below |
+| herd7: `rc11`, `c++` and x86 on both corpora, aarch64 on the RMW corpus | 92d62c9 | 2026-12-24 | 22,436 tests, as in the table below |
+| the same tests with racy scopes for the relaxed locations: `rc11`, `c++` and x86 | 92d62c9 | 2026-12-24 | all 1,456 tests that have such locations give the results of the atomic versions |
 | herd7: aarch64 on the main corpus | 63767f7 | 2026-12-22 | as below |
 | herd7: riscv on both corpora | | 2026-12-16 | as below |
-| `axioms.py` on every execution of the 22,436 tests | dbb229d | 2026-12-23 | none breaks an axiom |
-| `test_axioms.py` | dbb229d | 2026-12-23 | all 35 pass |
-| `analysis_fuzz.py`, generated programs | dbb229d | 2026-12-23 | 585 of 606 tests compared, no difference; 21 reached the limit on executions |
-| `analysis_fuzz.py`, planted bugs | dbb229d | 2026-12-23 | all 9 caught |
+| `axioms.py` on every execution of these tests | 92d62c9 | 2026-12-24 | none breaks an axiom |
+| `test_axioms.py` | 39a4d9c | 2026-12-23 | all 35 pass |
+| `analysis_fuzz.py`, generated programs | 1f6183f | 2026-12-24 | 1,359 of 1,390 tests compared, no difference; 31 reached the limit on executions |
+| `analysis_fuzz.py`, planted bugs | 92d62c9 | 2026-12-24 | all 9 caught |
+| `sampled.py`, four models | 1f6183f | 2026-12-24 | 85 of 96 programs compared, `--random` finds nothing that the search misses; 11 searches did not finish |
 | `bounds.py` | 63767f7 | 2026-12-22 | no problem |
 | `hw_run.py`, generated part of the main corpus | 0205558 | 2026-12-21 | no state outside atomicdbg's |
 | `compiler_diff.py` | | 2026-12-16 | no state outside atomicdbg's |
@@ -60,6 +62,10 @@ seqlock writer.
   never allows a state that atomicdbg forbids.
 - Every explored execution of every run was also checked by `axioms.py`;
   none broke an axiom of its model.
+
+For a sample of 179 tests, `herd_diff.py --racy` runs herd7 on the relaxed
+atomic version. Under `rc11` all match. Under `c++` 169 match. The other 10 are
+dependency tests, which differ in the same way with plain atomics.
 
 ## Model bounds
 
