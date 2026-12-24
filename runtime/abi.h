@@ -45,6 +45,7 @@ void __adbg_access(void *p, uint64_t n, int write, const char *src); // the call
 void __adbg_alloc(void *p, uint64_t n);
 void __adbg_free(void *p);
 void __adbg_name(void *p, uint64_t n, const char *name);
+void __adbg_clear();
 
 // Called by a constructor of each instrumented module. tab: n pairs of a read
 // the promise analysis does not cover and the reason.

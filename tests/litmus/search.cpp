@@ -1,6 +1,7 @@
 // Soundness of the search itself: legal schedules and read values must not
 // be skipped, and a PASS must only claim what was explored.
 #include <atomic>
+#include <cstring>
 #include <thread>
 #include "atomicdbg.h"
 using namespace std;
@@ -110,6 +111,26 @@ ADBG_TEST(spin_unchanged_before_changed) {
 ADBG_TEST(spin_unchanged_forever) {
   thread t([] { sb.load(RLX); });
   while (!(sa.load(RLX) + sb.load(RLX) + sc.load(RLX) + sf.load(RLX))) {}
+  t.join();
+}
+
+// Every pass finds other leftovers of earlier calls below its stack frame.
+// They are not part of the loop's state: this is a livelock too.
+thread_local unsigned char passes;
+[[gnu::noinline]] void leaveBytes() {
+  unsigned char b[4000];
+  memset(b, ++passes, sizeof b);
+  asm volatile("" : : "r"(b) : "memory");
+}
+[[gnu::noinline]] int loadPadded() {
+  struct { char c; int unused[400], v; } r;
+  r.c = 1;
+  return r.v = sa.load(RLX);
+}
+// expect spin_leftover_stack: livelock
+ADBG_TEST(spin_leftover_stack) {
+  thread t([] { sb.load(RLX); });
+  do leaveBytes(); while (!loadPadded());
   t.join();
 }
 

@@ -236,6 +236,15 @@ int __adbg_cas(void *p, uint64_t n, int succ, int fail, int weak, void *expp, vo
   return ok;
 }
 
+// Runs before each call that a test makes: fills the stack the callee will use.
+// Leftovers of earlier calls would make equal passes of a spin loop look
+// different (see stackHash). Not zero, which would hide uninitialized variables.
+void __adbg_clear() {
+  char b[4096];
+  memset(b, 0xAA, sizeof b);
+  asm volatile("" : : "r"(b) : "memory");
+}
+
 void __adbg_name(void *p, uint64_t n, const char *name) { nameObject((uintptr_t)p, n, name); }
 
 void __adbg_fence(int order, const char *src) {

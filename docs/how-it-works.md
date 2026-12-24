@@ -190,6 +190,9 @@ The README has the commands and the limitations.
       to 64 more spin reads while the other threads stall. With `--bound -1`
       it may do so at most 8 times in a row.
 
+    Each call the test makes starts on a cleared stack (4 KB). Otherwise the
+    leftovers of earlier calls would make equal passes look different.
+
     The execution is a livelock when no thread can make progress and every
     waiting thread has gone around its loop once more.
   - **Search:** every scheduling and read-value choice is a branch in a

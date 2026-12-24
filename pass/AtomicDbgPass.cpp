@@ -89,7 +89,7 @@ struct Instrument : PassInfoMixin<Instrument> {
   Type *PtrTy, *I64, *I32, *VoidTy;
   StringMap<Constant *> SrcStrings;
   FunctionCallee FLoad, FStore, FRmw, FCas, FFence, FSfence, FRead, FWrite, FWriteNt, FMemcpy,
-      FMemset, FFree, FName, FAccess, FAlloc;
+      FMemset, FFree, FName, FAccess, FAlloc, FClear;
   DominatorTree DT;
   DenseMap<const Instruction *, adbg::ReadVerdict> Verdicts;
   std::vector<Constant *> Unanalysed; // (source, reason) pairs of reads the analysis does not cover
@@ -526,6 +526,7 @@ struct Instrument : PassInfoMixin<Instrument> {
     FName = ADBG_ENTRY(__adbg_name);
     FAccess = ADBG_ENTRY(__adbg_access);
     FAlloc = ADBG_ENTRY(__adbg_alloc);
+    FClear = ADBG_ENTRY(__adbg_clear);
     collectFieldNames(Mod);
     Verdicts = adbg::analysePromises(Mod, [&](const Instruction *I) {
       auto *S = cast<GlobalVariable>(src(const_cast<Instruction *>(I)));
@@ -534,9 +535,12 @@ struct Instrument : PassInfoMixin<Instrument> {
 
     for (Function &F : Mod) {
       if (F.isDeclaration() || F.getName().starts_with("__adbg")) continue;
-      SmallVector<Instruction *, 64> Work;
-      for (Instruction &I : instructions(F))
+      SmallVector<Instruction *, 64> Work, Calls;
+      for (Instruction &I : instructions(F)) {
         if (wanted(I)) Work.push_back(&I);
+        else if (auto *CB = dyn_cast<CallBase>(&I); CB && !isa<IntrinsicInst>(CB) && !CB->isInlineAsm()) Calls.push_back(CB);
+      }
+      for (Instruction *I : Calls) IRBuilder<>(I).CreateCall(FClear);
       DT.recalculate(F);
       nameLocals(F);
       for (Instruction *I : Work) handle(I);
