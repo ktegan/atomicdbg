@@ -100,7 +100,14 @@ static int mutexLock(const void *m, int kind, const Patience &p = kForever) {
   return relock(m, kind, p);
 }
 
-// The owner is unknown if something not instrumented locked m.
+// The current thread must hold m. The owner is unknown if something not
+// instrumented locked m: then m itself says that it is locked.
+static void checkHeld(const pthread_mutex_t *m, const char *does) {
+  if (mutexes[m].owner == -1 && !m->__data.__lock)
+    fail(StAssert, self->lastSrc, "undefined behavior: T%d %s mutex %s, which no thread holds", self->id, does,
+         symbolize((uintptr_t)m).c_str());
+}
+
 static void unlock(const void *m) {
   Mutex &M = mutexes[m];
   if (M.owner != -1 && M.owner != self->id)
@@ -111,12 +118,20 @@ static void unlock(const void *m) {
   M.rel = release(mutexObj(m));
 }
 
-static int mutexUnlock(const void *m, int kind) {
+static int mutexUnlock(const pthread_mutex_t *m) {
   sched();
-  if (kind == PTHREAD_MUTEX_ERRORCHECK_NP && mutexes[m].owner != self->id) return EPERM;
+  if (kindOf(m) == PTHREAD_MUTEX_ERRORCHECK_NP && mutexes[m].owner != self->id) return EPERM;
+  checkHeld(m, "unlocks");
   unlock(m);
   return 0;
 }
+
+static int spinUnlock(const void *l) {
+  sched();
+  unlock(l);
+  return 0;
+}
+
 
 // ---------------------------------------------------------------- reader-writer locks
 // std::shared_mutex. Readers synchronize with earlier writers, writers with
@@ -258,6 +273,7 @@ static int semGetValue(sem_t *s, int *v) {
 static int condWait(pthread_cond_t *c, pthread_mutex_t *m, const Patience &p = kForever) {
   sched();
   const char *src = self->lastSrc;
+  checkHeld(m, "waits with");
   unlock(m);
   int ev = logEv({.kind = EvWait, .addr = (uintptr_t)c, .src = src});
   bool timeout = !spuriousWake(c) && blockUntil({.kind = WCond, .obj = c, .clock = p.clock}, p.until);
@@ -306,11 +322,11 @@ INTERPOSE(pthread_mutex_timedlock, (pthread_mutex_t *m, const timespec *abs), (m
           mutexLock(m, kindOf(m), {false, abs}))
 INTERPOSE(pthread_mutex_clocklock, (pthread_mutex_t *m, clockid_t clk, const timespec *abs), (m, clk, abs),
           mutexLock(m, kindOf(m), {false, abs, clk}))
-INTERPOSE(pthread_mutex_unlock, (pthread_mutex_t *m), (m), mutexUnlock(m, kindOf(m)))
+INTERPOSE(pthread_mutex_unlock, (pthread_mutex_t *m), (m), mutexUnlock(m))
 
 INTERPOSE(pthread_spin_lock, (pthread_spinlock_t *l), (l), mutexLock((const void *)l, PTHREAD_MUTEX_NORMAL))
 INTERPOSE(pthread_spin_trylock, (pthread_spinlock_t *l), (l), mutexLock((const void *)l, PTHREAD_MUTEX_NORMAL, kTry))
-INTERPOSE(pthread_spin_unlock, (pthread_spinlock_t *l), (l), mutexUnlock((const void *)l, PTHREAD_MUTEX_NORMAL))
+INTERPOSE(pthread_spin_unlock, (pthread_spinlock_t *l), (l), spinUnlock((const void *)l))
 
 INTERPOSE(pthread_rwlock_rdlock, (pthread_rwlock_t *l), (l), rwLock(l, false))
 INTERPOSE(pthread_rwlock_wrlock, (pthread_rwlock_t *l), (l), rwLock(l, true))

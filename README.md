@@ -288,8 +288,13 @@ details: the models, load buffering, spinning, and what the search skips.
   - A weak CAS fails spuriously at most `--spurious` times in a row.
 
   The output names the last two only if they removed a choice that could
-  matter. Each pruned branch still costs a fork, so the search grows quickly with the number of concurrent
-  threads.
+  matter. Each pruned branch still costs a fork, so the search grows
+  quickly with the number of concurrent threads.
+- **Polling through a lock:** a loop around `try_lock`, or one that locks a
+  mutex to look at a plain flag, is not recognized as spinning. The search then
+  runs such loops up to `--max-steps`, and the PASS line says so.
+- **`memory_order_consume`** counts as `memory_order_acquire`, as in
+  C++26 and in the main compilers.
 - **`--model mca`:** the compiler is assumed to move operations only as
   their memory orders allow. A compiler that reasoned about the whole
   program could in principle do more, up to all that `c++` allows.

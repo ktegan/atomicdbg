@@ -175,7 +175,8 @@ The README has the commands and the limitations.
     may wake spuriously.
     `pthread_mutex_trylock` and similar calls, and waits that time out, are
     steps of the thread too. A `try_lock` never fails spuriously, which C++
-    allows it to. Unlocking a mutex that another thread holds is a failure.
+    allows it to. It is a failure to unlock
+    a mutex, or to wait on a condition variable with it, without holding it.
   - **Time:** during a test, clocks show the time the run started plus a
     virtual offset, the same in every execution. A wait with a deadline may
     time out: for free when no other thread can run, otherwise at the cost

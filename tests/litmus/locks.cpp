@@ -126,3 +126,19 @@ ADBG_TEST(sem_handoff_ok) {
   sem_post(&sem);
   t.join();
 }
+
+// Undefined behaviour: waiting or unlocking without the mutex.
+// expect wait_without_mutex: assertion
+ADBG_TEST(wait_without_mutex) {
+  pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t c = PTHREAD_COND_INITIALIZER;
+  timespec soon;
+  clock_gettime(CLOCK_REALTIME, &soon);
+  pthread_cond_timedwait(&c, &m, &soon);
+}
+
+// expect unlock_without_mutex: assertion
+ADBG_TEST(unlock_without_mutex) {
+  mutex m;
+  m.unlock();
+}
