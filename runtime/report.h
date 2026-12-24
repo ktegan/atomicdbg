@@ -31,6 +31,6 @@ void writeResults(const TestResult &r); // --results
 
 const char *statusName(int s);
 std::string eventText(const Event &e); // of S->events
-std::string graphJson(); // the execution in S: "locations":[...],"events":[...]
+std::string executionJson(const char *test); // the execution in S, on one line
 
 } // namespace adbg

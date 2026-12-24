@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -23,9 +24,10 @@ static const char *orderName(int o) {
 }
 
 static const char *kindName(int k) {
-  static const char *n[] = {"load", "store", "rmw", "cas_fail", "fence", "read", "write", "spawn",
-                            "start", "end", "join", "lock", "unlock", "wait", "notify", "assert", "free", "poll"};
-  return k < 17 ? n[k] : "?";
+  static constexpr const char *n[] = {"load", "store", "rmw", "cas_fail", "fence", "read", "write", "spawn",
+                                      "start", "end", "join", "lock", "unlock", "wait", "notify", "assert", "free", "poll"};
+  static_assert(std::size(n) == EvPoll + 1);
+  return n[k];
 }
 
 struct Src { std::string file; int line = 0, col = 0; };
@@ -236,7 +238,8 @@ static std::string jsonSrc(const char *p) {
          ",\"text\":" + jsonStr(sourceLine(s)) + "}";
 }
 
-std::string graphJson() {
+// The execution in S: "locations":[...],"events":[...]
+static std::string graphJson() {
   std::string r;
   char buf[512];
   r += "\"locations\":[";
@@ -261,6 +264,20 @@ std::string graphJson() {
   return r + "\n]";
 }
 
+// ADBG_OBSERVE values, as {name: value}
+static std::string outcomeJson(const Outcome &o) {
+  std::string r = "{";
+  for (uint32_t k = 0; k < o.n; ++k) r += (k ? "," : "") + jsonStr(o.names[k]) + ":" + std::to_string(o.vals[k]);
+  return r + "}";
+}
+
+std::string executionJson(const char *test) {
+  std::string r = "{\"test\":" + jsonStr(test) + ",\"status\":" + jsonStr(statusName(S->status)) + ",\"model\":" + jsonStr(O.model) +
+                  ",\"base_model\":" + jsonStr(O.baseModel) + ",\"outcome\":" + outcomeJson(S->obs) + "," + graphJson() + "}";
+  std::replace(r.begin(), r.end(), '\n', ' ');
+  return r;
+}
+
 static const char *jsonBool(bool b) { return b ? "true" : "false"; }
 
 // "name":[f(0),f(1),...], with n items
@@ -274,9 +291,12 @@ static std::string jsonList(const char *name, size_t n, const std::function<std:
 static std::string resultJson(const TestResult &r) {
   auto n = [](auto v) { return std::to_string(v); };
   auto field = [](const char *name, const std::string &v) { return std::string("\"") + name + "\":" + v + ","; };
+  // S->msg belongs to the last run, which only a failure ends the search with.
+  std::string message = S->status == StOk ? "" : S->status != StBound ? S->msg
+                        : r.search.n.execs ? r.search.n.cutOffBy : "all runs were discarded";
   std::string s = "\"tool\":\"atomicdbg\",\"kind\":\"check\",\"version\":1," + field("tests", n(O.ntests)) + field("test", jsonStr(r.test)) +
                   field("result", S->status == StOk ? "\"pass\"" : S->status == StBound ? "\"incomplete\"" : "\"fail\"") +
-                  field("status", jsonStr(statusName(S->status))) + field("message", jsonStr(S->msg)) +
+                  field("status", jsonStr(statusName(S->status))) + field("message", jsonStr(message)) +
                   field("model", jsonStr(O.model)) + field("base_model", jsonStr(O.baseModel));
   s += jsonList("ignored", O.ignore.size(), [&](size_t k) {
     return "{\"spec\":" + jsonStr(O.ignore[k]) + ",\"executions\":" + n(S->ignored[k]) + "}";
@@ -294,13 +314,8 @@ static std::string resultJson(const TestResult &r) {
   }
   if (!O.hbA.empty()) s += field("hb_query", "{\"a\":" + jsonStr(O.hbA) + ",\"b\":" + jsonStr(O.hbB) + ",\"checks\":" + n(S->hbChecks) + "}");
   s += field("fail_src", jsonSrc(S->failSrc)) + field("fail_event", n(S->status == StOk ? -1 : S->failEvent));
-  s += jsonList("outcomes", S->noutcomes, [&](size_t i) {
-    const Outcome &o = S->outcomes[i];
-    std::string v;
-    for (uint32_t k = 0; k < o.n; ++k) v += (k ? "," : "") + jsonStr(o.names[k]) + ":" + n(o.vals[k]);
-    return "{" + v + "}";
-  });
-  s += field("outcomes_complete", jsonBool(!S->outcomesFull));
+  s += jsonList("outcomes", S->noutcomes, [](size_t i) { return outcomeJson(S->outcomes[i]); });
+  s += field("outcomes_complete", jsonBool(!S->outcomesFull)) + field("deterministic", jsonBool(!S->nondeterministic));
   if (S->status == StRace)
     s += field("race", "{\"tid\":" + n(S->raceTid) + ",\"what\":" + jsonStr(S->raceWhat) + ",\"src\":" + jsonSrc(S->raceSrc) + "}");
   s.pop_back(); // the comma

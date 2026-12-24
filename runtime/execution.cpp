@@ -126,13 +126,7 @@ static void finalize() {
 
 // --graphs: appends this execution as one line.
 static void writeGraph() {
-  std::string g = "{\"test\":\"" + std::string(curTest) + "\",\"status\":\"" + std::string(statusName(S->status)) + "\",\"model\":\"" +
-                  O.baseModel + "\",\"outcome\":{";
-  for (uint32_t k = 0; k < S->obs.n; ++k)
-    g += (k ? ",\"" : "\"") + std::string(S->obs.names[k]) + "\":" + std::to_string(S->obs.vals[k]);
-  g += "}," + graphJson() + "}";
-  for (char &c : g) if (c == '\n') c = ' ';
-  g += '\n';
+  std::string g = executionJson(curTest) + "\n";
   int fd = open(O.graphs.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
   if (fd < 0) return;
   for (size_t off = 0; off < g.size();) {
@@ -157,7 +151,7 @@ void end(Status st, const char *msg, const char *src) {
   // The report code below must not reach the runtime's interposed functions
   // (its function-local statics would run the scheduler).
   g_active = false;
-  if (!O.graphs.empty() && st != StDiscarded && st != StCert && S->mode != Mode::Certify) writeGraph();
+  if (!O.graphs.empty() && st != StDiscarded && st != StBound && st != StCert && S->mode != Mode::Certify) writeGraph();
   fflush(stdout);
   fflush(stderr);
   leave(st == StOk ? 0 : 1);

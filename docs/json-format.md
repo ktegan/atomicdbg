@@ -1,6 +1,6 @@
 # JSON formats
 
-Both reports are single JSON objects with `"tool": "atomicdbg"`, a `"kind"`
+The check and reorder reports are single JSON objects with `"tool": "atomicdbg"`, a `"kind"`
 and `"version": 1`. `ui/render.py` is one consumer. Other UIs can rely on the
 fields below.
 
@@ -15,7 +15,7 @@ same fields except `locations`, `events`, `edges` and `output`.
 | field | meaning |
 |---|---|
 | `tests` | number of tests in the run; the report is on the last one checked |
-| `test`, `result` (`pass`/`fail`/`incomplete`), `status`, `message` | outcome. `incomplete` means every execution was cut off (status `bound`), so nothing was checked. `status` is one of `ok assertion data_race deadlock livelock happens_before signal hang bound error` |
+| `test`, `result` (`pass`/`fail`/`incomplete`), `status`, `message` | outcome. `incomplete` means every execution was cut off (status `bound`), so nothing was checked. `message` says what failed or what cut the executions off, and is empty on a pass. `status` is one of `ok assertion data_race deadlock livelock happens_before signal hang bound error` |
 | `model` | `--model` as given: `rc11`, `c++`, `mca` or a hardware name (`x86`, `aarch64`, `arm64`, `riscv`, `power`, `armv7`) |
 | `base_model` | the model it means: `rc11`, `c++` or `mca` |
 | `ignored[]` | `{spec, executions}` per `--ignore` spec: how many executions it matched |
@@ -35,6 +35,7 @@ same fields except `locations`, `events`, `edges` and `output`.
 | `output` | what the program printed in that execution |
 | `outcomes[]` | each distinct set of `ADBG_OBSERVE` values over the passing executions, as `{name: value}` |
 | `outcomes_complete` | false if the table of outcomes filled up |
+| `deterministic` | false if the test did not repeat itself under the same schedule. Its results may then be incomplete |
 
 Fields of each entry in `events[]`:
 - `id`, `tid`
@@ -49,8 +50,9 @@ Fields of each entry in `events[]`:
 - `addr`, `size`
 - `value`: the value loaded or stored. For an RMW, the new value.
 - `old`: for an RMW, the previous value
-- `rf`: the event this load read from. -1 means the initial value; -2 means
-  the event is not a load.
+- `rf`: the event this load read from. -1 means the initial value. -2 in a
+  load means a promised value that no write has provided yet. In other events
+  -2 means nothing.
 - `stale`: true if the load read a value that was not the newest
 - `racy`: true for an access inside a racy scope
 - `pair`: with `--model mca` or a hardware name, true for an RMW the
@@ -77,7 +79,7 @@ Edge `type`:
 ## `adbg check --graphs FILE`
 
 Appends one JSON object per line for every explored execution that was not cut
-off. Its fields are `test`, `status`, `model` (the base model), `outcome` (the
+off. Its fields are `test`, `status`, `model`, `base_model`, `outcome` (the
 `ADBG_OBSERVE` values), and `locations[]` and `events[]` as above. It includes
 every plain access, so races can be checked without the runtime.
 
