@@ -8,15 +8,15 @@ The last run of each check:
 
 | check | commit | date | result |
 |---|---|---|---|
-| herd7: `rc11`, `c++` and x86 on both corpora, aarch64 on the RMW corpus | af294cb | 2026-12-24 | 22,436 tests, as in the table below |
-| the same tests with racy scopes for the relaxed locations: `rc11`, `c++` and x86 | af294cb | 2026-12-24 | all 1,456 tests that have such locations give the results of the atomic versions |
+| herd7: `rc11`, `c++` and x86 on both corpora, aarch64 on the RMW corpus | 04b12ee | 2026-12-24 | 22,436 tests, as in the table below |
+| the same tests with racy scopes for the relaxed locations: `rc11`, `c++` and x86 | 04b12ee | 2026-12-24 | all 1,456 tests that have such locations give the results of the atomic versions |
 | herd7: aarch64 on the main corpus | 63767f7 | 2026-12-22 | as below |
 | herd7: riscv on both corpora | | 2026-12-16 | as below |
-| `axioms.py` on every execution of these tests | af294cb | 2026-12-24 | none breaks an axiom |
+| `axioms.py` on every execution of these tests | 04b12ee | 2026-12-24 | none breaks an axiom |
 | `test_axioms.py` | 39a4d9c | 2026-12-23 | all 35 pass |
 | `analysis_fuzz.py`, generated programs | af294cb | 2026-12-24 | 243 of 250 tests compared, no difference; 7 reached the limit on executions. 1,359 more at 1f6183f |
 | `analysis_fuzz.py`, planted bugs | af294cb | 2026-12-24 | all 9 caught |
-| `sampled.py`, four models | af294cb | 2026-12-24 | 68 of 120 programs compared, `--random` finds nothing that the search misses; 50 searches were not exhaustive and 2 programs fail |
+| `sampled.py`, four models | af294cb | 2026-12-24 | 496 of 600 programs compared, `--random` finds nothing that the search misses; 98 searches were not exhaustive and 6 programs fail |
 | `bounds.py` | 63767f7 | 2026-12-22 | no problem |
 | `hw_run.py`, generated part of the main corpus | 0205558 | 2026-12-21 | no state outside atomicdbg's |
 | `compiler_diff.py` | | 2026-12-16 | no state outside atomicdbg's |
