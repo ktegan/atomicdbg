@@ -13,6 +13,8 @@ Tools for debugging and validating C++ atomics and memory orders.
 - **`adbg weaken`** finds the weakest memory orders for which the tests still
   pass. It flags orders on operations that the tests never execute, rather
   than weakening them.
+- **`adbg stress`** runs the tests natively, optimized, many times on this
+  machine. It can show a bug, but not that there is none.
 
 The core prints text and writes JSON. `ui/render.py` turns that JSON into an
 HTML graph; nothing in the core depends on it.
@@ -45,7 +47,8 @@ ADBG_TEST(message_passing) {
 
 - `ADBG_TEST(name)` defines a test. It is run many times, so it must be
   deterministic apart from thread scheduling.
-- `ADBG_ASSERT(cond, msg)` fails the execution.
+- `ADBG_ASSERT(cond, msg)` fails the execution if `cond` is false. The message
+  is optional.
 - `ADBG_REACHABLE(cond, name)` fails the run if `cond` is never true. Use it
   to confirm that a weak outcome can actually happen.
 - `ADBG_RACY_SCOPE()` marks deliberate races, such as a seqlock payload copy.
@@ -71,6 +74,7 @@ ordering almost always show up at that size.
 ./adbg reorder examples/fastqueue_test.cpp --func write --query 27,35
 ./adbg weaken examples/spsc_test.cpp --target examples/spsc_ring.h
 ./adbg explain examples/seqlock_cases.c --test no_fences
+./adbg stress examples/seqlock_cases.c --time 10
 ./adbg check tests/litmus/mp.cpp --json out.json && ui/render.py out.json   # -> out.html
 tests/run.py                                                               # all tests
 ```
@@ -146,7 +150,7 @@ previous run.
   Limitations. `--ignore-file FILE` reads specs from FILE, one per line. `#`
   starts a comment.
 - `--graphs FILE`: append every explored execution to FILE as one JSON line,
-  for an independent check (`validate/check.py`). It includes every plain
+  for an independent check (`validate/check_graphs.py`). It includes every plain
   access. With these logged, fewer executions count as equal, so the search
   may run more of them. It finds the same behaviours.
 - `-I`, `-D`, `--std`, `--opt`, `--cxxflags ...`: passed to the compiler.
@@ -156,6 +160,7 @@ previous run.
 Compiled tests are cached in `build/tests`, reused while their sources, the
 headers they include and the tool are unchanged. The cache keeps binaries
 used in the last two days, up to `ADBG_CACHE_MB` (default 1024) megabytes.
+`ADBG_CACHE` names another directory for it.
 
 Each test prints one line:
 - `PASS ... (exhaustive)`: every execution was explored.
@@ -209,7 +214,7 @@ CppCon 2024 talk. The writer marks the slot it is about to overwrite with a
 the payload, then checks `mWriteCounter` with an *acquire* load.
 
 ```
-FAIL  fastqueue_talk  (assertion, execution 23)
+FAIL  fastqueue_talk  (assertion, execution 4)
   assertion failed: reader accepted a torn or overwritten message
   ...
      25  T1   store release  mWriteCounter = 48                         fastqueue.h:30
@@ -253,10 +258,10 @@ programming language memory models?":
 - `validate/axioms.py` checks every explored execution (`--graphs`):
   coherence, atomicity, the seq_cst order S, data races. It is written from
   the standard's text and shares no code with the runtime.
-- GenMC on programs with loops (`validate/cases.py`).
+- GenMC on programs with loops (`validate/genmc_diff.py`).
 - Hardware models: herd7's x86, AArch64 and RISC-V models run each test. They
   run it compiled with the standard mappings (`herd_diff.py --arch`), and as
-  clang -O2 compiles it (`compiled.py`). `--model x86|aarch64|riscv` must
+  clang -O2 compiles it (`compiler_diff.py`). `--model x86|aarch64|riscv` must
   allow every outcome they allow.
 - Hardware: litmus7 runs the tests on this machine. atomicdbg must allow every
   outcome the machine shows (`validate/hw_run.py`).
@@ -346,8 +351,9 @@ details: the models, load buffering, spinning, and what the search skips.
 - **Optimization level:** tests are built at `-O0` by default. The compiler
   then reorders nothing, and all reordering comes from the memory model. Spin
   detection also relies on this. It hashes the stack of the instrumented code
-  and its `thread_local` variables, and at `-O0` locals live on the stack. At higher `--opt` levels a loop may keep its
-  state in registers, and can then be taken for a pure spinner.
+  and its `thread_local` variables, and at `-O0` locals live on the stack. At
+  higher `--opt` levels a loop may keep its state in registers. It can then be
+  taken for a pure spinner.
 - **Racy scopes:**
   - a racy write that covers only part of a unit is placed last in
     modification order, after all other writes to the unit.
@@ -358,9 +364,9 @@ details: the models, load buffering, spinning, and what the search skips.
     relies on each word of a racy copy being whole, check it with
     `--granule 1`.
   - smaller units multiply the executions. For `examples/seqlock_test.cpp`,
-    the search is exhaustive at `--granule 4` (3420 executions). At 2 and 1 it
-    reaches `--max-execs 100000`. At 1, those 100,000 executions miss the bug
-    in the unfenced version. `--random 100000 --seed 1` finds it at execution
+    the search is exhaustive at `--granule 4` (3420 executions). With
+    `--max-execs 100000`, it does not finish at 2 or 1. At 1, those 100,000
+    executions miss the bug in the unfenced version. `--random 100000 --seed 1` finds it at execution
     223. Prefer `--random` when the search cannot finish.
   - x86 lets a string store write a byte again after another processor has
     stored to it. So a racy `memset` or `memcpy` may store a unit again after

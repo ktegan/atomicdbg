@@ -1,36 +1,26 @@
 # Results
 
-From the last full run (2026-12-16, herdtools7 7.59, clang 21.1, GenMC v0.20.0,
-AMD Ryzen 7 5800H). The tables come from `validate/results.py` over the
-reports. `README.md` has the commands. The herd7 comparisons, `hw_run.py` and
-`test_axioms.py` were run again at commit 0205558 (2026-12-21). The herd7
-tables were the same. All 27 axiom tests passed. No hardware state was outside
-atomicdbg's (below).
+Made with herdtools7 7.59, clang 21.1 and GenMC v0.20.0 on an AMD Ryzen 7
+5800H. `validate/report_table.py` prints the herd7 tables from the reports.
+`README.md` has the commands.
 
-The herd7 comparisons except riscv were run again at commit 63767f7
-(2026-12-22), with the same results. atomicdbg alone was then run again at
-8c8bc70, which has `--jobs`, `--checkpoint` and the full futex model. For
-`c++`, `rc11` and x86 it ran both corpora. For aarch64 it ran the RMW corpus,
-because without RMWs the aarch64 model is the same as x86. Every test had the
-same verdict, states and execution count. This run did not check the
-executions with `axioms.py`.
+The last run of each check:
 
-The same four runs were repeated at commit 69d6c44 (2026-12-23), which has the
-faster search. All 22,436 tests had the same verdict, states and execution
-count. This time `axioms.py` checked every execution. None broke an axiom of
-its model. All 33 axiom tests passed. riscv was not run again.
+| check | commit | date | result |
+|---|---|---|---|
+| herd7: `rc11`, `c++` and x86 on both corpora, aarch64 on the RMW corpus | dbb229d | 2026-12-23 | 22,436 tests, as in the table below |
+| herd7: aarch64 on the main corpus | 63767f7 | 2026-12-22 | as below |
+| herd7: riscv on both corpora | | 2026-12-16 | as below |
+| `axioms.py` on every execution of the 22,436 tests | dbb229d | 2026-12-23 | none breaks an axiom |
+| `test_axioms.py` | dbb229d | 2026-12-23 | all 35 pass |
+| `analysis_fuzz.py`, generated programs | dbb229d | 2026-12-23 | 585 of 606 tests compared, no difference; 21 reached the limit on executions |
+| `analysis_fuzz.py`, planted bugs | dbb229d | 2026-12-23 | all 9 caught |
+| `bounds.py` | 63767f7 | 2026-12-22 | no problem |
+| `hw_run.py`, generated part of the main corpus | 0205558 | 2026-12-21 | no state outside atomicdbg's |
+| `compiler_diff.py` | | 2026-12-16 | no state outside atomicdbg's |
 
-`fuzz.py` was run at the same commit. It generated 1,986 programs with 3,972
-tests, and ran each test with and without the promise analysis. 3,872 tests
-were compared, with no difference. The other 100 reached the limit on
-executions. All 9 planted analysis bugs were caught.
-
-Both were repeated at commit dbb229d (2026-12-23), after the runtime was split
-into files and the recognition of spin loops was corrected. All 22,436 corpus
-tests had the same verdict, states and execution count, and no execution broke
-an axiom. All 35 axiom tests passed. `fuzz.py` compared 585 of 606 generated
-tests, with no difference. The other 21 reached the limit on executions. All 9
-planted bugs were caught.
+Without RMWs the aarch64 model is the same as x86. So its main corpus is run
+less often.
 
 ## atomicdbg against herd7
 
@@ -60,7 +50,7 @@ seqlock writer.
   `expected-rc11.txt`.
 - `race_extra` (hardware models): atomicdbg reports a data race. The C++ test
   has undefined behaviour whatever the hardware does.
-- `not_translated` (hardware models): `asm.py` cannot translate the test to
+- `not_translated` (hardware models): `mappings.py` cannot translate the test to
   assembly. These 12 tests have branches, address arithmetic or 128-bit
   values.
 - `allows_more_than_hardware`: atomicdbg allows states the hardware model
@@ -98,13 +88,13 @@ rule.
 
 | check | tests | result |
 |---|---|---|
-| `compiled.py` (clang -O2 assembly on herd7's models), RMW corpus | 2033 × aarch64, riscv, x86 | 0 states outside atomicdbg's |
-| `compiled.py`, main corpus | 4768 × aarch64 (v8.0 and v8.1 LSE), riscv, x86; 4745–4748 compiled and run per target | 0 states outside atomicdbg's |
+| `compiler_diff.py` (clang -O2 assembly on herd7's models), RMW corpus | 2033 × aarch64, riscv, x86 | 0 states outside atomicdbg's |
+| `compiler_diff.py`, main corpus | 4768 × aarch64 (v8.0 and v8.1 LSE), riscv, x86; 4745–4748 compiled and run per target | 0 states outside atomicdbg's |
 | `hw_run.py` (litmus7 on this x86 machine), main corpus | 4749 tests, 5374M iterations | 0 states outside atomicdbg's; 2645 allowed states not seen |
 | `hw_run.py`, generated part of the main corpus, at 0205558 | 4699 tests, 5182M iterations | 0 states outside atomicdbg's; 3042 allowed states not seen |
 | `nt_stress.cpp` (seqlock, non-temporal payload stores) | no SFENCE; SFENCE; plain stores | 20.9M torn and 72K stale of 26.4M accepted reads; 0 of 18.3M; 0 of 11.3M. atomicdbg fails the first and passes the others (`tests/litmus/nontemporal.cpp`) |
 
-`compiled.py` skips about 20 tests per target, for one of three reasons:
+`compiler_diff.py` skips about 20 tests per target, for one of three reasons:
 - atomicdbg has no result for the test, because it was not translated or herd7
   failed on it.
 - herd7 rejects the assembly.
@@ -120,7 +110,7 @@ running.
 
 ## Programs with loops
 
-`validate/cases.py examples/seqlock_cases.c`: atomicdbg (`--model rc11`,
+`validate/genmc_diff.py examples/seqlock_cases.c`: atomicdbg (`--model rc11`,
 exhaustive up to 2 stale reads in a row) and GenMC (RC11, unbounded) give
 the expected verdict on all ten seqlock variants. `docs/seqlock.md` has
 every layer for these variants, including the litmus versions on each
