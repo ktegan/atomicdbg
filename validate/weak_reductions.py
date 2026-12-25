@@ -1,4 +1,4 @@
-"""Compares the outcomes of a test with and without the reductions of the ARM64 search: arm64_reductions.py PROGRAM TEST SECONDS"""
+"""Compares the outcomes of a test with and without the reductions of the ARM64 and RISC-V search: weak_reductions.py PROGRAM TEST SECONDS"""
 import pathlib, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from binary import promising

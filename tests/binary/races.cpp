@@ -31,6 +31,29 @@ ADBG_TEST(flag_store_relaxed) {
   ADBG_OBSERVE("r", r);
 }
 
+// outcomes flag_fences: -1 1
+ADBG_TEST(flag_fences) {
+  atomic<int> f{0}; int d = 0, r = -1;
+  both([&] { d = 1; atomic_thread_fence(REL); f.store(1, RLX); }, [&] { if (f.load(RLX)) { atomic_thread_fence(ACQ); r = d; } });
+  ADBG_OBSERVE("r", r);
+}
+
+// outcomes flag_release_fence: -1 1
+// outcomes ARM64 RISC-V flag_release_fence: -1 0 1
+ADBG_TEST(flag_release_fence) {
+  atomic<int> f{0}; int d = 0, r = -1;
+  both([&] { d = 1; atomic_thread_fence(REL); f.store(1, RLX); }, [&] { if (f.load(RLX)) r = d; });
+  ADBG_OBSERVE("r", r);
+}
+
+// outcomes flag_late_data: -1 1
+// outcomes ARM64 RISC-V flag_late_data: -1 0 1
+ADBG_TEST(flag_late_data) {  // the fence does not cover what comes after it
+  atomic<int> f{0}; int d = 0, r = -1;
+  both([&] { atomic_thread_fence(REL); d = 1; f.store(1, RLX); }, [&] { if (f.load(RLX)) { atomic_thread_fence(ACQ); r = d; } });
+  ADBG_OBSERVE("r", r);
+}
+
 // outcomes try_locks: 101 110 212 221
 ADBG_TEST(try_locks) {  // each reads what the other wrote, or skips
   atomic<int> l{0}; int d = 0, r = 0, s = 0;
