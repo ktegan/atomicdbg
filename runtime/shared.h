@@ -93,6 +93,16 @@ struct Asked { uint64_t addr; uint32_t size, tids; };
 constexpr uint32_t kMaxWide = 4096, kMaxPromisedBytes = 16;
 struct WideVal { uint64_t key; uint8_t bytes[kMaxPromisedBytes]; }; // key 0: empty
 
+// Where the units of racy-scope accesses in one aligned 8-byte word end.
+struct RacyWord {
+  uint64_t key;    // heapKey of the word, 0: empty slot
+  uint8_t cuts;    // bit i: some access starts or ends at byte i
+  uint8_t inner;   // bit i: bytes i-1 and i are in one atomic location
+  uint16_t before; // the word is part of a larger atomic location, of `size`
+  uint16_t size;   // bytes, that starts `before` bytes before it
+};
+constexpr uint32_t kMaxRacyWords = 4096;
+
 // --model c++: an atomic read executed, with the promise analysis's verdict
 // bits (ReadBits).
 constexpr uint32_t kMaxAnalysed = 1024;
@@ -140,6 +150,9 @@ struct TestOut {
   Asked asked[kMaxOfferSets];          // hash set by addr and size
   bool askedFull;
   WideVal wide[kMaxWide];               // hash set by key
+  RacyWord racyWords[kMaxRacyWords];    // in use: hash set by key
+  RacyWord newRacyWords[kMaxRacyWords]; // found since
+  bool racyWordsGrew;                   // there are some
   uint32_t spawners[kMaxThreads];       // per thread id, mask of threads that spawned it
   CertEntry certs[kMaxCerts];
 };

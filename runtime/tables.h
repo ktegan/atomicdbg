@@ -42,6 +42,14 @@ void noteAsked(uint64_t a, uint32_t n, uint32_t mask);
 // new one. If none could, another round would only repeat this one.
 bool mergeOffers();
 
+// What is known of the word named `key`, or null.
+const RacyWord *racyWord(uint64_t key);
+// An execution found r. Returns whether that is new to this round.
+bool noteRacyWord(const RacyWord &r);
+// The executions so far found new units: the search uses them from now on, and
+// must start again.
+bool adoptRacyWords();
+
 // The result of the certification `key`, or null.
 const CertEntry *findCert(uint64_t key);
 // False if the table was full: it drops the older results.

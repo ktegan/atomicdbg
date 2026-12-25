@@ -71,6 +71,10 @@ static void searchSubtree(const Test &t, uint32_t floor, const Search &r, Worker
       w.failed = work.stop = true;
       return;
     }
+    if (S->racyWordsGrew) {
+      work.stop = true;
+      return;
+    }
     if (work.pause) {
       if (!work.putBack(floor)) w.cut = work.stop = true; // it cannot be saved
       return;
@@ -163,6 +167,10 @@ void searchParallel(const Test &t, Search &r) {
       setRunOutput("", 0);
       r.failed = true;
       return;
+    }
+    if (startAgain(r)) {
+      work().addWholeTree();
+      continue;
     }
     if (cut) return;
     if (!work().finished()) { // paused: the list holds the rest of the round

@@ -47,6 +47,20 @@ void takeNextChoice(int i) {
   S->prefixLen = i + 1;
 }
 
+static void beginBound(Search &r) {
+  newSearch();
+  r.rounds = 0;
+}
+
+bool startAgain(Search &r) {
+  if (!adoptRacyWords()) return false;
+  r.n.discarded += r.n.execs - r.execsBefore;
+  r.n.execs = r.execsBefore, r.n.cutOff = r.cutOffBefore;
+  dropSnapshots(0);
+  beginBound(r);
+  return true;
+}
+
 bool nextRound(Search &r) {
   if (!O.cxx || !mergeOffers()) return false;
   if (++r.rounds == kMaxRounds) {
@@ -192,13 +206,15 @@ static void sample(const Test &t, Search &r) {
     S->seed = O.seed * 1000003 + r.n.runs();
     if (!runChoices(t, r.n)) { r.failed = true; return; }
     if (O.cxx) mergeOffers();
+    if (adoptRacyWords()) dropSnapshots(0);
   } while (r.n.execs < O.randomRuns && !r.outOfBudget(r.n.runs()));
 }
 
 static void searchAlone(const Test &t, Search &r) {
   for (S->prefixLen = 0;;) {
     if (!runChoices(t, r.n)) { r.failed = true; return; }
-    if (int i = lastOpenChoice(); i >= 0) takeNextChoice(i);
+    if (startAgain(r)) S->prefixLen = 0;
+    else if (int i = lastOpenChoice(); i >= 0) takeNextChoice(i);
     else if (nextRound(r)) S->prefixLen = 0;
     else { r.boundComplete = true; return; }
     if (r.outOfBudget(r.n.runs())) return;
@@ -207,11 +223,11 @@ static void searchAlone(const Test &t, Search &r) {
 
 void search(const Test &t, Search &r) {
   if (!r.resumed) {
-    newSearch();
+    beginBound(r);
+    r.execsBefore = r.n.execs, r.cutOffBefore = r.n.cutOff;
     S->boundHit = false;
     S->bound = r.bound;
     S->mode = O.randomRuns ? Mode::Sample : Mode::Search;
-    r.rounds = 0;
     r.boundComplete = false;
   }
   if (O.randomRuns) sample(t, r);

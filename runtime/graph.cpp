@@ -131,7 +131,7 @@ static uint64_t graphHash() {
     const Event &e = S->events[i];
     if (!inGraph(e)) continue;
     Event k = e;
-    if (e.loc >= 0) k.addr = AllLocs[e.loc]->key;
+    if (e.loc >= 0) k.addr = AllLocs[e.loc]->key + (e.addr - AllLocs[e.loc]->addr);
     k.value = heapKey(e.value), k.old = heapKey(e.old); // pointers into heap blocks too
     th[e.tid] = mix(th[e.tid], eventHash(k, graphId));
   }

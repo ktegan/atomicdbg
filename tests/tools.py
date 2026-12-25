@@ -784,6 +784,12 @@ def jobs_same_result():
         outs += dep + unused + seq
     return ok, outs[-2000:]
 
+def racy_units_same_with_jobs():
+    # each worker may be the first to find where a racy unit ends: the counts stay the same
+    f = ROOT / "tests" / "litmus" / "racy.cpp"
+    counts = [re.findall(r"^PASS .*", adbg("check", f, "--jobs", j)[1], re.M) for j in (1, 3)]
+    return counts[0] == counts[1] and len(counts[0]) > 10, f"{counts}"
+
 def full_certification_table():
     # results dropped from a full table are found again: replays stay as recorded, and nothing is lost
     outs, counts = "", set()
@@ -1188,7 +1194,7 @@ CASES = [analysis_hidden_flow, unusual_calls, source_names,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, analysis_library_effects, cutoff_warning,
          stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, stuck_child_killed,
-         jobs_same_result, full_certification_table, checkpoint_resume, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
+         jobs_same_result, racy_units_same_with_jobs, full_certification_table, checkpoint_resume, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
          cache_tracks_headers, cache_tracks_libraries, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit,

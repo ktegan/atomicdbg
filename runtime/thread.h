@@ -124,7 +124,7 @@ struct Thread {
   int racyDepth = 0; // adbg::RacyScopes entered
   // Units written by the thread's current or just-ended string operation
   // (strRepeat); strOpen while it runs.
-  struct StrUnit { Loc *L; uintptr_t b, e; uint8_t bytes[8]; const char *src; int w; };
+  struct StrUnit { Loc *L; uint8_t bytes[8]; const char *src; int w; };
   std::vector<StrUnit> str;
   bool strOpen = false;
 

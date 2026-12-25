@@ -65,7 +65,7 @@ static std::vector<Limit> limitsHit(const Search &s) {
   add(S->capped & CapPromise, "promise-events", n(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
   add(S->capped & CapCert, "certification", n(kCertRuns) + " executions per certification (--model " + O.model + ")");
   add(S->capped & CapUnpromised, "unpromised",
-      "some loads that never read later writes (of atomics over 16 bytes, of mixed sizes, or of parts of a --granule unit)");
+      "some loads that never read later writes (of atomics over 16 bytes or of mixed sizes)");
   add(S->capped & CapUnconfirmed, "unconfirmed", "executions that crashed or timed out before a later write's value was written");
   add(S->capped & CapWide, "wide-values", n(kMaxWide) + " values of 9 to 16 bytes that a load may read before they are written");
   add(S->capped & CapReuse, "heap-reuse", "glibc's choice of the freed memory that an allocation gets");

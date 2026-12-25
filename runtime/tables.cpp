@@ -100,6 +100,44 @@ bool mergeOffers() {
   return grew;
 }
 
+static RacyWord *wordSlot(RacyWord (&tab)[kMaxRacyWords], uint64_t key) {
+  return findSlot(tab, key, [&](auto &w) { return w.key == key; }, [](auto &w) { return !w.key; });
+}
+
+const RacyWord *racyWord(uint64_t key) {
+  const RacyWord *w = wordSlot(S->racyWords, key);
+  return w && w->key ? w : nullptr;
+}
+
+// Returns whether r says more than the table did.
+static bool addRacyWord(RacyWord (&tab)[kMaxRacyWords], const RacyWord &r) {
+  RacyWord *w = wordSlot(tab, r.key);
+  if (!w) return false;
+  bool more = (r.cuts & ~w->cuts) || (r.inner & ~w->inner) || r.size > w->size;
+  w->key = r.key, w->cuts |= r.cuts, w->inner |= r.inner;
+  if (r.size > w->size) w->before = r.before, w->size = r.size;
+  return more;
+}
+
+bool noteRacyWord(const RacyWord &r) {
+  const RacyWord *w = racyWord(r.key);
+  if (w && !(r.cuts & ~w->cuts) && !(r.inner & ~w->inner) && r.size <= w->size) return false;
+  addRacyWord(S->newRacyWords, r);
+  if (!wordSlot(S->newRacyWords, r.key)) return false;
+  return S->racyWordsGrew = true;
+}
+
+bool adoptRacyWords() {
+  if (!S->racyWordsGrew) return false;
+  bool more = false;
+  for (const RacyWord &r : S->newRacyWords)
+    if (r.key) more |= addRacyWord(S->racyWords, r);
+  memset(S->newRacyWords, 0, sizeof S->newRacyWords);
+  memset(S->certs, 0, sizeof S->certs); // they depend on the units
+  S->racyWordsGrew = false;
+  return more;
+}
+
 static CertEntry *certSlot(uint64_t key) {
   return findSlot(S->certs, key, [&](auto &c) { return c.key == key; }, [](auto &c) { return !c.key; });
 }
@@ -146,6 +184,9 @@ void mergeWorker(const Shared &w) {
   for (const Asked &x : w.asked)
     if (x.addr) noteAsked(x.addr, x.size, x.tids);
   S->askedFull |= w.askedFull;
+  S->racyWordsGrew |= w.racyWordsGrew;
+  for (const RacyWord &r : w.newRacyWords)
+    if (r.key) addRacyWord(S->newRacyWords, r);
   for (const WideVal &v : w.wide)
     if (v.key) {
       WideVal *d = wideSlot(v.key);

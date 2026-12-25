@@ -58,9 +58,9 @@ static Place performRead(const EarlierPromises &earlier, const ReadChoice &c, in
 }
 
 uint64_t readLoc(Loc &L, int order, const ReadUse &use, const char *src) {
-  EarlierPromises earlier(L);
+  EarlierPromises earlier(L, use.span);
   auto c = chooseRead(L, earlier, use, src);
-  performRead(earlier, c, logAtomic(EvLoad, order, L, c.val(), src));
+  performRead(earlier, c, use.racy ? logRacy(EvLoad, L, use.span, c.val(), src) : logAtomic(EvLoad, order, L, c.val(), src));
   opDone();
   return c.val();
 }

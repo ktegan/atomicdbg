@@ -9,6 +9,7 @@
 //    writer's clock, and acquire reads join it. Release and acquire fences use
 //    the usual fence rules.
 #pragma once
+#include <climits>
 #include "shared.h"
 #include "thread.h"
 
@@ -29,10 +30,18 @@ struct WriteRec {
 };
 
 // Thread tid read write w at its clock clk. Coherence orders what happens after.
+// The bytes [lo, hi) of a location.
+struct Span {
+  int lo = 0, hi = INT_MAX;
+  bool meets(Span o) const { return lo < o.hi && o.lo < hi; }
+  bool covers(Span o) const { return lo <= o.lo && o.hi <= hi; }
+};
+
 struct ReadRec {
   int tid;
   uint32_t clk;
   int w;
+  Span span = {};
   bool mixed = false; // part of a mixedLoad
 };
 
@@ -41,7 +50,7 @@ struct Loc {
   uintptr_t addr;
   uint64_t key;               // identity in execution graphs (heapKey)
   int size;
-  bool racy;                  // a unit of racy-scope accesses
+  bool racy;                  // a unit that only racy-scope accesses have used
   std::vector<int> mo;        // write ids, oldest first
   std::vector<ReadRec> reads;
   std::vector<int> ops;       // indices into Ops
@@ -55,6 +64,7 @@ struct AOp {
   int rw = -1, ww = -1; // write read, write made
   VC pre, post;         // thread clock before and after the operation
   uint8_t kind, order;
+  Span span = {};       // the bytes accessed
 };
 
 // A thread's start, end or join, or an operation on a lock or semaphore: an
@@ -76,8 +86,10 @@ extern std::vector<Loc *> AllLocs;      // including freed ones
 // Appends event e of the current thread and returns its index. Fills in e.tid.
 // An atomic operation or fence also gets an entry in Ops.
 int logEv(Event e);
-// The same for an atomic operation on L.
+// The same for an atomic operation on L, with the value that it reads or writes.
 int logAtomic(EvKind kind, int order, const Loc &L, uint64_t value, const char *src);
+// The same for a racy-scope access to some bytes of L. value: of all of L.
+int logRacy(EvKind kind, const Loc &L, Span span, uint64_t value, const char *src);
 
 // ---------------------------------------------------------------- values
 // Values of up to 8 bytes are held as integers, larger ones as a hash of
@@ -89,11 +101,17 @@ void fromVal(void *out, uint64_t v, uint64_t n);
 bool promisable(uint64_t v, uint64_t n);
 
 // ---------------------------------------------------------------- locations
+// Accesses in racy scopes use units of up to --granule bytes. No access covers
+// only part of a unit, except a racy read of part of an atomic location. So the
+// units depend on all the accesses of the test. The search learns them: an
+// execution whose accesses do not fit its units is discarded, and the search
+// starts again with smaller ones (see RacyWord).
+
 // The location of an atomic access, made on first use. An access that
-// overlaps a location of another size is an error.
+// overlaps an atomic location of another size is an error.
 Loc &atomicLoc(uintptr_t a, uint64_t n, const char *src);
-// The unit that holds byte b of a racy-scope access.
-Loc &racyUnit(uintptr_t b, const char *src);
+// The unit or atomic location that holds byte b of a racy-scope access to [b, e).
+Loc &racyUnit(uintptr_t b, uintptr_t e);
 // The location at a, or null.
 const Loc *findLoc(uintptr_t a);
 // Forgets the locations in [a, a+n): the memory is freed or new.
@@ -105,9 +123,9 @@ bool pointerHeld(uintptr_t a, uintptr_t end);
 
 // The position of write w in L.mo.
 int pos(const Loc &L, int w);
-// The oldest position in L.mo that thread t may still read. Its next write
-// goes after that one.
-int oldestReadable(const Loc &L, const Thread &t);
+// The oldest position in L.mo that thread t may still read in these bytes. Its
+// next write goes after the oldest one for all bytes.
+int oldestReadable(const Loc &L, const Thread &t, Span span = {});
 
 // ---------------------------------------------------------------- reads and writes
 // What an atomic access does with the value it reads.
@@ -117,6 +135,8 @@ struct ReadUse {
   uint64_t expected = 0;             // of a CAS
   const Spin::Retry *weak = nullptr; // of a weak CAS: its spurious failures so far
   int atLeast = -1;                  // a write: it reads this one or a newer one
+  bool racy = false;                 // in a racy scope
+  Span span = {};                    // the bytes read; all but racy loads read the whole location
   bool writes(uint64_t v) const { return kind == Rmw || (kind == Cas && v == expected); }
 };
 

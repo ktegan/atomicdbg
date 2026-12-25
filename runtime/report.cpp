@@ -49,8 +49,11 @@ static std::string sourceLine(const Src &s) {
 }
 
 static std::string locName(const Event &e) {
-  if (e.loc >= 0 && e.loc < (int)S->nlocs) return S->locs[e.loc].name;
-  return symbolize(e.addr);
+  if (e.loc < 0 || e.loc >= (int)S->nlocs) return symbolize(e.addr);
+  const LocInfo &l = S->locs[e.loc];
+  if (!e.racy || e.size == l.size) return l.name;
+  uint64_t lo = e.addr - l.addr;
+  return std::string(l.name) + " bytes " + std::to_string(lo) + "-" + std::to_string(lo + e.size - 1);
 }
 
 // The length of the UTF-8 character at s[i], or 0 if there is none.

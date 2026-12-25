@@ -34,7 +34,7 @@ public:
   bool putBack(uint32_t floor);
 
   std::atomic<uint64_t> runs;   // of all workers
-  std::atomic<bool> stop;       // the search ends: a worker failed, or ran out of budget
+  std::atomic<bool> stop;       // the round ends early: a worker failed, ran out of budget, or found new racy units
   std::atomic<bool> pause;      // the explorer wants to save: workers put back their subtrees
   std::atomic<uint32_t> spawners[kMaxThreads]; // TestOut::spawners of all workers
 

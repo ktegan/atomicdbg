@@ -76,9 +76,9 @@ void checkKeepable() {
   }
 }
 
-EarlierPromises::EarlierPromises(Loc &L) : L(L) {
+EarlierPromises::EarlierPromises(Loc &L, Span span) : L(L), span(span) {
   for (size_t i = 0; i < Promises.size(); ++i)
-    if (Promises[i].L == &L && self->vc.c[Promises[i].rd[0].tid] >= Promises[i].rd[0].clk) earlier.push_back(i);
+    if (const Reader &r = Promises[i].rd[0]; Promises[i].L == &L && self->vc.c[r.tid] >= r.clk && Ops[r.op].span.meets(span)) earlier.push_back(i);
 }
 
 bool EarlierPromises::mayRead(int w) const {
@@ -115,13 +115,13 @@ std::vector<int> EarlierPromises::joinable(const ReadUse &use) const {
   if (!use.mayTakePromise) return r;
   for (int k : earlier) {
     const Promise &p = Promises[k];
-    if ((use.writes(p.val) && p.adj) || (p.high >= 0 && oldestReadable(L, *self) >= pos(L, p.high))) continue;
+    if ((use.writes(p.val) && p.adj) || (p.high >= 0 && oldestReadable(L, *self, span) >= pos(L, p.high))) continue;
     if (std::any_of(earlier.begin(), earlier.end(), [&](int j) { return j != k && precedes(p.id, Promises[j]); })) continue;
     r.push_back(k);
   }
   // Promised values count as stale ones: a thread reads at most
   // --stale-repeat of either in a row.
-  if (!r.empty() && !self->spin.mayReadStale(L.addr)) S->capped |= CapStale, r.clear();
+  if (!r.empty() && !self->spin.mayReadStale(L.addr + span.lo)) S->capped |= CapStale, r.clear();
   return r;
 }
 
@@ -134,14 +134,14 @@ std::vector<PromisedValue> EarlierPromises::values(const std::vector<int> &c, co
   for (int j : joined) known.push_back(Promises[j].val);
   std::vector<PromisedValue> r;
   if (use.mayTakePromise)
-    for (uint64_t v : offeredVals(L, self->spin.mayReadStale(L.addr) && (int)earlier.size() < O.staleRepeat, known)) r.push_back({v, -1});
+    for (uint64_t v : offeredVals(L, self->spin.mayReadStale(L.addr + span.lo) && (int)earlier.size() < O.staleRepeat, known)) r.push_back({v, -1});
   for (int j : joined) r.push_back({Promises[j].val, j});
   return r;
 }
 
 int EarlierPromises::read(const PromisedValue &v, int ev) const {
   Thread &t = *self;
-  int low = L.mo[oldestReadable(L, t)], k = v.promise;
+  int low = L.mo[oldestReadable(L, t, span)], k = v.promise;
   Reader r{t.id, t.clock(), ev, (int)Ops.size() - 1, t.op};
   bool fresh = k < 0; // a new promise's write is newer than the earlier ones'; a joined one's may equal them
   if (fresh) {
@@ -153,7 +153,7 @@ int EarlierPromises::read(const PromisedValue &v, int ev) const {
   }
   for (int j : earlier)
     if (j != k) Promises[k].before.push_back({Promises[j].id, fresh});
-  t.spin.readPromised(L.addr, v.val, S->events[ev].src);
+  t.spin.readPromised(L.addr + span.lo, v.val, S->events[ev].src);
   if (fresh) certifyNew(Promises[k]);
   return k;
 }
@@ -326,7 +326,7 @@ static void keep(size_t i, int id, const Acquirers &a) {
     Kept.push_back({r.tid, r.ev, id});
     if (r.tid != w.tid) checkAnalysis(w.tid, w.ev, S->events[r.ev].src, "a promised read reads a later write of it");
     ordersChanged(Ops[r.op].sc);
-    p.L->reads.push_back({r.tid, r.clk, id});
+    p.L->reads.push_back({r.tid, r.clk, id, Ops[r.op].span});
   }
   orderKept(*p.L, p, id);
   allKept = Promises.empty();

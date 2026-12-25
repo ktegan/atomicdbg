@@ -17,10 +17,9 @@ same time.
 With the default `--model rc11`, a load only reads writes that have already
 executed. The load-buffering outcome (`r1 = r2 = 1` in LB) then never appears,
 although the C++ standard allows it. With `--model c++`:
-- Some loads never read later writes: those of atomics over 16 bytes, those
-  that overlap atomics of other sizes, and racy ones if the write covers only
-  part of a `--granule` unit. If a search may have needed that, the PASS line
-  says so.
+- Some loads never read later writes: those of atomics over 16 bytes, and
+  those that overlap atomics of other sizes. If a search may have needed that,
+  the PASS line says so.
 - It follows the promising semantics, with the differences listed in
   [CHANGES.md](../validate/cat/CHANGES.md).
 - The C++ axioms allow more, because the standard only recommends against
@@ -64,13 +63,18 @@ A racy scope is code marked with `ADBG_RACY_SCOPE()`. Its plain accesses are
 deliberate data races, such as a seqlock's copy of its payload. The checker
 treats them as relaxed atomic accesses to units of a few bytes. Below, a racy
 read or write is one made in such a scope.
-- A racy write that covers only part of a unit is placed last in modification
-  order, after all other writes to the unit.
-- Units are `--granule` bytes, default 8. Aligned scalar moves of up to 8
-  bytes are single-copy atomic on x86, AArch64 and RISC-V. A `memcpy` or
-  `memset` may instead run as a string instruction, which may store its bytes
-  in any order. glibc uses `REP MOVSB` for larger copies. If code relies on
-  each word of a racy copy being whole, check it with `--granule 1`.
+- Units are `--granule` bytes, default 8, or smaller. They end wherever some
+  racy access in the test starts or ends. So if the test copies a struct of two
+  `int`s and also writes one of them, the copy may tear between the two.
+- A racy access to an atomic counts as a relaxed one. A racy read may cover
+  part of the atomic: it then reads those bytes of any value that a relaxed
+  load could return. A racy write to part of an atomic is an error. So is a
+  racy write to a whole atomic of more than `--granule` bytes.
+- A unit does not tear: aligned scalar moves of up to 8 bytes are single-copy
+  atomic on x86, AArch64 and RISC-V. A `memcpy` or `memset` may instead run as
+  a string instruction, which may store its bytes in any order. glibc uses
+  `REP MOVSB` for larger copies. If code relies on each word of a racy copy
+  being whole, check it with `--granule 1`.
 - Smaller units multiply the executions. Prefer `--random` when the search
   cannot finish. For example, `examples/seqlock_test.cpp` takes 3420
   executions at `--granule 4`, and does not finish in 100,000 at 2 or 1. At 1,
@@ -86,7 +90,7 @@ read or write is one made in such a scope.
   compare-exchange, as libatomic does; up to 256 bytes.
 - A load that overlaps atomics of other sizes, as in `std::shared_ptr`, reads
   the newest value of each. The PASS line says so if it could have read an
-  older one. Other accesses of mixed sizes are errors.
+  older one. Other atomic accesses of mixed sizes are errors.
 - `memory_order_consume` counts as `memory_order_acquire`, as in C++26 and in
   the main compilers.
 

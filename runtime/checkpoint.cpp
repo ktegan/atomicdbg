@@ -65,7 +65,7 @@ struct Header {
   int64_t clocks[kClocks]; // clockBase
   Work::Sizes work;
 };
-constexpr char kMagic[8] = "adbgck8";
+constexpr char kMagic[8] = "adbgck9";
 static_assert(std::is_trivially_copyable_v<Shared> && std::is_trivially_copyable_v<Header>);
 
 // Calls io for each part after the header, until one fails.

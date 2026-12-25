@@ -24,6 +24,8 @@ std::vector<WriteRec> W;
 std::map<uintptr_t, Loc *> Locs;
 std::vector<Loc *> AllLocs;
 
+constexpr uint64_t kMaxAtomic = 256;
+
 // Whether the event may bring in other threads' values. Plain reads do not
 // count: one that saw another thread's write without happens-before is a race.
 static bool isInput(int k) { return k == EvLoad || k == EvRmw || k == EvCasFail || k == EvLock || k == EvPoll || k == EvJoin || k == EvWait; }
@@ -55,14 +57,26 @@ int logEv(Event e) {
 
 int logAtomic(EvKind kind, int order, const Loc &L, uint64_t value, const char *src) {
   bool pair = kind == EvRmw && O.mca && O.rmwPairs == RmwPairsAll;
-  return logEv({.kind = kind, .order = (uint8_t)order, .racy = L.racy, .pair = pair, .loc = L.uid, .addr = L.addr,
+  return logEv({.kind = kind, .order = (uint8_t)order, .pair = pair, .loc = L.uid, .addr = L.addr,
                 .size = (uint64_t)L.size, .value = value, .src = src});
+}
+
+int logRacy(EvKind kind, const Loc &L, Span span, uint64_t value, const char *src) {
+  Event e{.kind = kind, .order = Relaxed, .racy = true, .loc = L.uid, .addr = L.addr + span.lo,
+          .size = (uint64_t)(span.hi - span.lo), .value = value, .src = src};
+  if (e.size != (uint64_t)L.size) {
+    uint8_t b[kMaxAtomic];
+    fromVal(b, value, L.size);
+    e.value = toVal(b + span.lo, e.size);
+  }
+  int ev = logEv(e);
+  Ops.back().span = span;
+  return ev;
 }
 
 // ---------------------------------------------------------------- values
 uint64_t mask(uint64_t v, int n) { return n >= 8 ? v : v & ((1ull << (8 * n)) - 1); }
 
-constexpr uint64_t kMaxAtomic = 256;
 static std::unordered_map<uint64_t, std::string> Blobs; // the bytes of values larger than 8, by their hash
 
 uint64_t toVal(const void *p, uint64_t n) {
@@ -148,7 +162,7 @@ static Loc &newLoc(uintptr_t a, int n, bool racy) {
 static void dropUnwritten(uintptr_t a, uint64_t n) {
   auto plain = [](int w) { return W[w].plain; };
   while (Loc *o = findOverlap(a, n)) {
-    if (o->racy || !std::all_of(o->mo.begin(), o->mo.end(), plain)) return;
+    if (!std::all_of(o->mo.begin(), o->mo.end(), plain)) return;
     noteUnpromised(*o, true);
     eraseLocs(o->addr, o->size);
   }
@@ -164,33 +178,70 @@ static Loc &takeOutsideWrite(Loc &L) {
   return L;
 }
 
+// ---------------------------------------------------------------- racy units
+constexpr uintptr_t kWord = 8;
+static uintptr_t wordOf(uintptr_t a) { return a & ~(kWord - 1); }
+
+[[noreturn]] static void unitsChanged() { discard("the units of racy accesses change"); }
+
+// Notes that a racy access starts or ends at a. Returns whether that is new.
+static bool cutAt(uintptr_t a) {
+  int i = a - wordOf(a);
+  return i % O.racyGranule && noteRacyWord({heapKey(wordOf(a)), (uint8_t)(1 << i), 0, 0, 0});
+}
+
+// Notes that [a, a+n) is an atomic location. Returns whether that is new.
+static bool noteAtomic(uintptr_t a, uint64_t n) {
+  uintptr_t w = wordOf(a), i = a - w;
+  if (i + n <= kWord) {
+    unsigned ends = (1u << i | 1u << (i + n)) & 0xfe, inner = (1u << (i + n)) - (2u << i);
+    return noteRacyWord({heapKey(w), (uint8_t)ends, (uint8_t)inner, 0, 0});
+  }
+  bool fresh = false;
+  for (; !i && w < a + n; w += kWord) fresh |= noteRacyWord({heapKey(w), 0, 0, (uint16_t)(w - a), (uint16_t)n});
+  return fresh;
+}
+
+Loc &racyUnit(uintptr_t b, uintptr_t e) {
+  if (Loc *o = findOverlap(b, 1)) {
+    uintptr_t end = o->addr + o->size;
+    if (o->racy && (b != o->addr || e < end)) {
+      bool fresh = cutAt(b);
+      if (cutAt(std::min(e, end)) || fresh) unitsChanged();
+    }
+    return takeOutsideWrite(*o);
+  }
+  const uintptr_t w = wordOf(b);
+  const RacyWord *r = racyWord(heapKey(w));
+  if (r && r->size) return atomicLoc(w - r->before, r->size, nullptr);
+  auto inner = [&](uintptr_t a) { return r && r->inner >> (a - w) & 1; };
+  auto splits = [&](uintptr_t a) { return a == w || a == w + kWord || (!inner(a) && ((a - w) % O.racyGranule == 0 || (r && r->cuts >> (a - w) & 1))); };
+  uintptr_t lo = b, hi = b + 1;
+  while (!splits(lo)) --lo;
+  while (!splits(hi)) ++hi;
+  if (inner(hi - 1) && hi - lo > 1) return atomicLoc(lo, hi - lo, nullptr);
+  // The search starts again after this execution if it notes a new cut.
+  cutAt(b), cutAt(std::min(e, hi));
+  lo = b, hi = std::min(e, hi);
+  auto next = Locs.lower_bound(b);
+  if (next != Locs.end()) hi = std::min(hi, next->first);
+  return newLoc(lo, hi - lo, true);
+}
+
+// ---------------------------------------------------------------- atomic locations
 Loc &atomicLoc(uintptr_t a, uint64_t n, const char *src) {
   if (n > kMaxAtomic) fail(StError, src, "%lu-byte atomics are not supported", (unsigned long)n);
   auto it = Locs.find(a);
-  if (it != Locs.end() && it->second->size == (int)n && !it->second->racy) return takeOutsideWrite(*it->second);
+  if (it != Locs.end() && it->second->size == (int)n) {
+    it->second->racy = false;
+    return takeOutsideWrite(*it->second);
+  }
+  if (Loc *o = findOverlap(a, n); o && o->racy && noteAtomic(a, n)) unitsChanged();
   dropUnwritten(a, n);
   if (Loc *o = findOverlap(a, n))
     fail(StError, src, "atomic access to %s (%lu bytes) overlaps %s location %s (%d bytes); mixed-size access is not supported",
            symbolize(a).c_str(), (unsigned long)n, o->racy ? "racy-scope" : "atomic", symbolize(o->addr).c_str(), o->size);
   return newLoc(a, n, false);
-}
-
-// Racy-scope bytes are grouped into units of up to O.racyGranule bytes that
-// never overlap an atomic location. Each unit tears independently.
-Loc &racyUnit(uintptr_t b, const char *src) {
-  uintptr_t G = O.racyGranule;
-  uintptr_t lo = b & ~(G - 1), hi = lo + G;
-  auto it = Locs.lower_bound(overlapFrom(lo));
-  for (; it != Locs.end() && it->first < hi; ++it) {
-    Loc &L = *it->second;
-    uintptr_t s = L.addr, e = s + L.size;
-    if (b >= s && b < e) {
-      if (L.racy) return takeOutsideWrite(L);
-      fail(StError, src, "racy-scope access to %s overlaps atomic %s", symbolize(b).c_str(), symbolize(s).c_str());
-    }
-    if (e <= b) lo = std::max(lo, e); else hi = std::min(hi, s);
-  }
-  return newLoc(lo, hi - lo, true);
 }
 
 // ---------------------------------------------------------------- reads and writes
@@ -203,12 +254,12 @@ int pos(const Loc &L, int w) {
 // Whether write w happens before what t does next.
 static bool happensBefore(const WriteRec &w, const Thread &t) { return w.tid < 0 || t.vc.c[w.tid] >= w.clk; }
 
-int oldestReadable(const Loc &L, const Thread &t) {
+int oldestReadable(const Loc &L, const Thread &t, Span span) {
   int lo = 0;
   for (int i = L.mo.size() - 1; i > 0; --i)
     if (happensBefore(W[L.mo[i]], t)) { lo = i; break; }
   for (const ReadRec &r : L.reads)
-    if (t.vc.c[r.tid] >= r.clk)
+    if (t.vc.c[r.tid] >= r.clk && r.span.meets(span))
       for (int i = L.mo.size() - 1; i > lo; --i)
         if (L.mo[i] == r.w) lo = i;
   return lo;
@@ -217,16 +268,17 @@ int oldestReadable(const Loc &L, const Thread &t) {
 std::vector<int> candidates(const Loc &L, const ReadUse &use, const char *src) {
   Thread &t = *self;
   t.observe();
-  int newest = L.mo.size() - 1, lo = oldestReadable(L, t);
+  int newest = L.mo.size() - 1, lo = oldestReadable(L, t, use.span);
   if (use.atLeast >= 0) lo = std::max(lo, pos(L, use.atLeast));
   std::vector<int> c;
   for (int i = newest; i >= lo; --i)
     if (i == newest || use.kind != ReadUse::Rmw || !W[L.mo[i]].rmwTaken) c.push_back(L.mo[i]);
   // Bound how often a thread reads stale values of L in a row, so spin loops
   // eventually observe newer writes. Rereading the last write read is no loss if nothing else changed.
-  if (c.size() > 1 && !t.spin.mayReadStale(L.addr)) {
+  const uintptr_t at = L.addr + use.span.lo;
+  if (c.size() > 1 && !t.spin.mayReadStale(at)) {
     for (size_t i = 1; i < c.size(); ++i)
-      if (!t.spin.wouldRepeat(L.addr, src, c[i])) S->capped |= CapStale;
+      if (!t.spin.wouldRepeat(at, src, c[i])) S->capped |= CapStale;
     c.resize(1);
   }
   return c;
@@ -249,10 +301,12 @@ void applyRead(int ev, int w) {
     t.pendAcq.join(wr.msg);
     if (wr.relEv >= 0) t.pendRelEv = wr.relEv;
   }
-  // A later read at the same clock replaces the earlier one.
-  if (!L.reads.empty() && L.reads.back().tid == t.id && L.reads.back().clk == t.clock()) L.reads.back().w = w;
-  else L.reads.push_back({t.id, t.clock(), w});
-  t.spin.read(L.addr, wr.val, e.src, w, e.stale);
+  // A later read of the same bytes at the same clock replaces the earlier one.
+  const Span span = Ops.back().span;
+  ReadRec *last = L.reads.empty() ? nullptr : &L.reads.back();
+  if (last && last->tid == t.id && last->clk == t.clock() && span.covers(last->span)) *last = {t.id, last->clk, w, span, last->mixed};
+  else L.reads.push_back({t.id, t.clock(), w, span});
+  t.spin.read(e.addr, wr.val, e.src, w, e.stale);
 }
 
 // Chooses the index in L.mo for a new write. rmw: the open promise that the
@@ -344,7 +398,7 @@ void eraseLocs(uintptr_t a, uint64_t n) {
 
 bool mixedLoad(uintptr_t a, uint64_t n, int order, void *out, const char *src) {
   auto it = Locs.find(a);
-  if (n > 8 || (it != Locs.end() && it->second->size == (int)n && !it->second->racy)) return false;
+  if (n > 8 || (it != Locs.end() && it->second->size == (int)n)) return false;
   dropUnwritten(a, n);
   Loc *o = findOverlap(a, n);
   if (!o || o->racy) return false;
@@ -352,7 +406,7 @@ bool mixedLoad(uintptr_t a, uint64_t n, int order, void *out, const char *src) {
   self->observe();
   for (it = Locs.lower_bound(overlapFrom(a)); it != Locs.end() && it->first < a + n; ++it) {
     Loc &L = *it->second;
-    if (L.addr + L.size <= a || L.racy) continue;
+    if (L.addr + L.size <= a) continue;
     int w = L.mo.back();
     if (oldestReadable(L, *self) < (int)L.mo.size() - 1) S->capped |= CapMixed;
     applyRead(logAtomic(EvLoad, order, L, W[w].val, src), w);

@@ -215,7 +215,8 @@ struct McaGraph {
 void McaGraph::addProgramOrder() {
   for (int t = 0; t < nthreads; ++t) {
     int afterAcq = -1, reads = -1, beforeRel = -1, afterRelFence = -1, sc = -1;
-    std::unordered_map<Loc *, int> last;
+    struct Last { int node; Span span; };
+    std::unordered_map<Loc *, std::vector<Last>> last; // accesses that no later one covers
     auto sync = syncs[t].begin();
     auto addSyncs = [&](int until) { // events
       for (; sync != syncs[t].end() && SyncOps[*sync].ev < until; ++sync) {
@@ -249,8 +250,11 @@ void McaGraph::addProgramOrder() {
       if (r && acq) feed(afterAcq, i);
       if (r) feed(reads, i);
       feed(beforeRel, writeNode[i]);
-      auto [it, fresh] = last.emplace(o.L, writeNode[i]);
-      if (!fresh) { adj[it->second].push_back(i); it->second = writeNode[i]; }
+      auto &before = last[o.L];
+      for (const Last &l : before)
+        if (l.span.meets(o.span)) adj[l.node].push_back(i);
+      std::erase_if(before, [&](const Last &l) { return o.span.covers(l.span); });
+      before.push_back({writeNode[i], o.span});
     }
     addSyncs(INT_MAX);
   }
@@ -327,12 +331,13 @@ static bool mcaCyclic() {
 static bool incoherent() {
   for (Loc *L : AllLocs) {
     auto mpos = positions(*L);
+    auto lastKey = [&](const AOp &o) { return o.ww >= 0 ? 2 * mpos[o.ww] : 2 * mpos[o.rw] + 1; };
     std::vector<int> ops[kMaxThreads], last[kMaxThreads]; // per thread: ops, prefix max of last keys
     for (int i : L->ops) {
       const AOp &o = Ops[i];
       if (o.rw < 0 && o.ww < 0) continue;
       if (o.rw >= 0 && o.ww >= 0 && mpos[o.ww] != mpos[o.rw] + 1) return true;
-      int k = o.ww >= 0 ? 2 * mpos[o.ww] : 2 * mpos[o.rw] + 1;
+      int k = lastKey(o);
       ops[o.tid].push_back(i);
       last[o.tid].push_back(last[o.tid].empty() ? k : std::max(k, last[o.tid].back()));
     }
@@ -342,7 +347,8 @@ static bool incoherent() {
         int first = o.rw >= 0 ? 2 * mpos[o.rw] + 1 : 2 * mpos[o.ww];
         for (int u = 0; u < nthreads; ++u) {
           auto it = std::partition_point(ops[u].begin(), ops[u].end(), [&](int a) { return a != b && hbOp(Ops[a], o); });
-          if (it != ops[u].begin() && last[u][it - ops[u].begin() - 1] > first) return true;
+          if (it == ops[u].begin() || last[u][it - ops[u].begin() - 1] <= first) continue;
+          if (std::any_of(ops[u].begin(), it, [&](int a) { return lastKey(Ops[a]) > first && Ops[a].span.meets(o.span); })) return true;
         }
       }
   }

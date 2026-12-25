@@ -599,14 +599,15 @@ ADBG_TEST(lb_wide_cxx) {
 }
 
 // args lb_part_of_unit_cxx: --model c++ --bound -1
-// expect lb_part_of_unit_cxx: bounded
 ADBG_TEST(lb_part_of_unit_cxx) {
   alignas(8) int x[2] = {0, 0};
   alignas(8) atomic<int> y{0};
-  thread t([&] { { ADBG_RACY_SCOPE(); (void)*(volatile int *)x; } y.store(1, memory_order_release); });
+  int r = 0;
+  thread t([&] { { ADBG_RACY_SCOPE(); r = x[0]; } y.store(1, memory_order_release); });
   x[1] = y.load(RLX);
   { ADBG_RACY_SCOPE(); x[0] = 1; }
   t.join();
+  ADBG_REACHABLE(r == 1 && x[1] == 1, "load buffering");
 }
 
 // args lb_mixed_sizes_cxx: --model c++ --bound -1

@@ -83,7 +83,7 @@ Include `atomicdbg.h`. It is harmless in a production build.
   every distinct outcome. Two threads may not record the same name at the same
   time.
 - `ADBG_RACY_SCOPE()` marks deliberate data races, such as the payload copy of a
-  seqlock. Plain accesses inside it act as relaxed atomics of `--granule`
+  seqlock. Plain accesses inside it act as relaxed atomics of up to `--granule`
   bytes. Torn and stale copies are then explored, not reported as data races.
 
 Keep tests small: 2 or 3 threads with a few operations each. Bugs in memory

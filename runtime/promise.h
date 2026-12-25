@@ -26,7 +26,8 @@ struct PromisedValue {
 // Reading or keeping a promise changes the open ones: then make a new object.
 class EarlierPromises {
 public:
-  explicit EarlierPromises(Loc &L);
+  // span: the bytes that the access reads.
+  explicit EarlierPromises(Loc &L, Span span = {});
   bool mayRead(int w) const;     // each promised write can precede write w
   bool mayWriteAt(int q) const;  // ... and one placed at index q of L.mo
   void precede(int w) const;     // the access reads or makes w: notes that they do
@@ -39,6 +40,7 @@ public:
 private:
   std::vector<int> joinable(const ReadUse &use) const;
   Loc &L;
+  Span span;
   std::vector<int> earlier; // indices in Promises of those on L that happen before the access
 };
 

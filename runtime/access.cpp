@@ -164,54 +164,54 @@ void freeMemory(uintptr_t a, uint64_t n, const char *src) {
 }
 
 // ---------------------------------------------------------------- racy scopes
+// The end of the --granule unit that holds b, or `end` if that is before it.
+static uintptr_t granuleEnd(uintptr_t b, uintptr_t end) { return std::min<uintptr_t>((b | (O.racyGranule - 1)) + 1, end); }
+
 void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
   hbPre(src);
-  for (uintptr_t b = a; b < a + n;) {
+  for (uintptr_t b = a, e; b < a + n; b = e) {
     sched(NtStores::Stay);
-    Loc &L = racyUnit(b, src);
-    access(b, std::min<uint64_t>(L.addr + L.size, a + n) - b, AtomicRead, src);
+    e = granuleEnd(b, a + n);
+    Loc &L = racyUnit(b, e);
+    e = std::min(e, L.addr + L.size);
+    access(b, e - b, AtomicRead, src);
     // The analysis has no verdict on plain reads. But after a read that it
     // cleared, nothing that the thread does reaches another thread.
     int verdict = self->clearedEv >= 0 ? NoPromises : 0;
-    uint64_t v = readLoc(L, Relaxed, {ReadUse::Load, mayTakePromise(verdict, src)}, src);
-    for (; b < a + n && b < L.addr + L.size; ++b) out[b - a] = (uint8_t)(v >> (8 * (b - L.addr)));
+    ReadUse use{ReadUse::Load, mayTakePromise(verdict, src)};
+    use.racy = true;
+    use.span = {int(b - L.addr), int(e - L.addr)};
+    std::vector<uint8_t> v(L.size);
+    fromVal(v.data(), readLoc(L, Relaxed, use, src), L.size);
+    memcpy(out + (b - a), v.data() + use.span.lo, e - b);
   }
   hbPost(src);
 }
 
-// Writes bytes [b, e) of racy unit L; returns the write. `last`: the write
-// goes last in modification order.
-static int racyStore(Loc &L, uintptr_t b, uintptr_t e, const uint8_t *in, const char *src, bool last) {
-  access(b, e - b, AtomicWrite, src);
-  // The other bytes of a partly written unit keep their newest values,
-  // so the write goes last in modification order.
-  bool partial = b != L.addr || e != L.addr + L.size;
-  if (partial) noteUnpromised(L, true);
-  last |= partial;
-  uint64_t v = W[L.mo.back()].val;
-  for (uintptr_t x = b; x < e; ++x) {
-    int sh = 8 * (x - L.addr);
-    v = (v & ~(0xffull << sh)) | ((uint64_t)in[x - b] << sh);
-  }
-  return insertWrite(logAtomic(EvStore, Relaxed, L, v, src), {last ? Place::Last : Place::Any});
+// Writes unit L; returns the write. `last`: it goes last in modification order.
+static int racyStore(Loc &L, const uint8_t *in, const char *src, bool last) {
+  access(L.addr, L.size, AtomicWrite, src);
+  return insertWrite(logRacy(EvStore, L, {0, L.size}, toVal(in, L.size), src), {last ? Place::Last : Place::Any});
 }
 
 void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src, bool string) {
   hbPre(src);
   string &= !O.ntPlain;
   Thread &t = *self;
-  for (uintptr_t b = a; b < a + n;) {
+  for (uintptr_t b = a, e; b < a + n; b = e) {
     t.strOpen = string && b != a; // the first point ends an earlier operation's window
     sched(NtStores::Stay);
-    Loc &L = racyUnit(b, src);
-    uintptr_t e = std::min<uint64_t>(L.addr + L.size, a + n);
-    int w = racyStore(L, b, e, in + (b - a), src, false);
+    e = granuleEnd(b, a + n);
+    Loc &L = racyUnit(b, e);
+    if (b != L.addr || e < L.addr + L.size)
+      fail(StError, src, "racy-scope write to part of atomic %s (%d bytes) is not supported", symbolize(L.addr).c_str(), L.size);
+    e = L.addr + L.size;
+    int w = racyStore(L, in + (b - a), src, false);
     if (string) {
-      Thread::StrUnit u{&L, b, e, {}, src, w};
+      Thread::StrUnit u{&L, {}, src, w};
       memcpy(u.bytes, in + (b - a), e - b);
       t.str.push_back(u);
     }
-    b = e;
     opDone();
   }
   t.strOpen = false;
@@ -231,7 +231,7 @@ void strRepeat() {
     for (int i = (int)L.mo.size() - 1; i >= 0 && L.mo[i] != u.w; --i) later |= W[L.mo[i]].tid != t.id;
     if (!later || !choose(2, ChStr)) continue;
     operationStarts();
-    u.w = racyStore(L, u.b, u.e, u.bytes, u.src, true);
+    u.w = racyStore(L, u.bytes, u.src, true);
     opDone();
   }
   if (!t.strOpen) t.str.clear();

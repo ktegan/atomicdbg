@@ -33,6 +33,7 @@ struct Search {
   int doneBound = kNone; // the largest bound searched completely
   bool cutByBound = false; // that bound cut off some schedule
   int rounds = 0;        // --model c++: rounds of the current bound
+  uint64_t execsBefore = 0, cutOffBefore = 0; // those of the smaller bounds
   bool boundComplete = false; // the current bound is searched
   bool failed = false;   // the last execution failed; its result is in S
   bool resumed = false;  // from a checkpoint, and not gone on yet
@@ -53,6 +54,9 @@ bool runChoices(const Test &t, Counts &n);
 int lastOpenChoice(uint32_t floor = 0);
 // Makes the next run take the next alternative there.
 void takeNextChoice(int i);
+// If the executions found new units of racy accesses (RacyWord), makes the
+// search of this bound start again.
+bool startAgain(Search &r);
 // All choices are explored. --model c++: whether to search again, because this
 // round found values that some read could take.
 bool nextRound(Search &r);

@@ -277,6 +277,18 @@ reads both counts at once) reads the newest value of each. If it could have
 read an older one, that is a limit of the search. Atomic locations never
 written are dropped when a differently sized access covers them.
 
+Accesses in racy scopes use units that no access covers only in part. The
+checker does not know all accesses in advance, so it learns the units:
+- A new unit covers what the first access to it covers, up to `--granule` bytes.
+- If a later access covers only part of a unit, the execution is discarded. The
+  search notes where that access starts and ends, and starts again with smaller
+  units.
+- An atomic access that overlaps racy units makes them one location in the same
+  way.
+
+A racy read of part of an atomic is a relaxed load of the whole that uses only
+those bytes. Reads of different bytes of one atomic do not order each other.
+
 ### Race detection
 
 Plain accesses go through FastTrack-style race detection.

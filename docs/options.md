@@ -43,8 +43,8 @@ These options apply to `c++` and the models built on it:
 - `--spurious N`: how many times in a row a `compare_exchange_weak` may fail
   spuriously, or a condition variable or futex wait may wake spuriously.
   Default 1.
-- `--granule N`: the bytes copied as one unit in racy scopes: 1, 2, 4 or 8,
-  default 8.
+- `--granule N`: the most bytes copied as one unit in racy scopes: 1, 2, 4 or
+  8, default 8.
 - `--max-execs N`: stops the search after N executions, default 1000000.
   Discarded ones count.
 - `--max-steps N`: cuts off an execution after N operations, default 20000.
