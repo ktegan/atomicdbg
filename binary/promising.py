@@ -539,7 +539,7 @@ class Alone:
         loop, its accesses to ORDERED memory). The result does not depend on the order, except that the times in views have other
         numbers. So it is kept with the times numbered from 1."""
         instruction = self.emulator.decoded.get(th.pc)
-        if instruction and instruction.kind in ("atomic", "exclusive") and th.pc not in self.search.models: return th, 0, False, ()
+        if instruction and (instruction.exclusive or instruction.kind == "atomic") and th.pc not in self.search.models: return th, 0, False, ()
         used = union(th.views, union(getattr(th, name) for name in VIEWS))
         for items in th.mem, th.notes:
             for x in items.values():
@@ -601,6 +601,7 @@ class Alone:
                     for r, x in out: regs[r], views[r] = x, v
                     if kind == "branch": th.control |= v
                 elif kind == "load":
+                    if i.exclusive: break  # the store-exclusive needs `monitor`, which is not kept
                     if count > PRIVATE_STEPS and not th.alone: return th, count, True
                     parts = self.reads(i, regs)
                     for a, n in parts: search.share(th, a, n, False)  # raises UsesOrder before the load changes th
