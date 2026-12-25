@@ -393,9 +393,9 @@ class Search:
         the two orders must stay), w comes after the last write in its own thread (`view`), or a thread sees the last write and
         then loads what was there before w. The search may learn the third one later."""
         if not writes: return True
-        last, units = writes[-1], range(w.address & ~3, w.address + w.size, 4)
-        if units[-1] >= last.address & ~3 or view >> len(writes) - 1 & 1: return True
-        keys = [(last.address, last.thread, unit) for unit in units]
+        last = writes[-1]
+        if w.address + w.size > last.address or view >> len(writes) - 1 & 1: return True
+        keys = [(last.address, last.thread, unit) for unit in range(w.address & ~3, w.address + w.size, 4)]
         if any(k in self.noticed for k in keys): return True
         for k in keys: self.waiting[k].append(writes + (w,))
         return False
@@ -604,7 +604,7 @@ class Alone:
     # ------------------------------------------------------------ running
     def proceed(self, th, ahead):
         """Runs th up to its next choice. Sets th.stop if there is none: "end" or a Failure or NoVerdict. It may change th."""
-        count, search = 0, self.search
+        count, search, loaded = 0, self.search, set()
         try:
             while True:
                 th, steps, paused, trace = self.segment(th)
@@ -617,7 +617,10 @@ class Alone:
                     new = (weak_models.SYSCALL if i else search.models[th.pc]).run(self, th, ahead)
                     if new is None: break
                     th = new
-                elif i.kind == "load" and count <= PRIVATE_STEPS:
+                elif i.kind == "load":
+                    place = th.pc, i.base(th.regs)
+                    if place in loaded: break  # it may spin
+                    loaded.add(place)
                     choices = [self.choices(th, ahead, i, a, n) for a, n in self.reads(i, th.regs)]
                     if any(len(c) != 1 for c in choices): break
                     self.load(th, ahead, i, [c[0] for c in choices])
@@ -881,9 +884,10 @@ class Alone:
         # Its own promise comes later in the thread, so the load cannot see that write or one after it.
         if own := [t for t in times if t in th.promises]: times = [t for t in times if t < own[0]]
         self.loading(before, address, n, ahead)
-        if address % 4 + n > 4:  # it can see one of two writes to different bytes
-            for t in times: self.loading(at(t), address, n, ahead)
         writes = {t: self.write_at(t, ahead) for t in times}
+        for t, w in writes.items():
+            if w.address > address or address + n > w.address + w.size:  # it can see this write and not one to its other bytes
+                self.loading(at(t), address, n, ahead)
 
         def view(t):
             """The view of a load that sees the write of time t."""

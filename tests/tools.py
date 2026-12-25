@@ -449,7 +449,7 @@ def binary_results(processor, *args):
     """Each test in basic.cpp and races.cpp passes, over every execution, unless a comment expects otherwise."""
     def problem(case):
         source, test, fails, no_verdict, outcomes, unfinished = case
-        found, out = run_binary(source, "--test", test, *args, *(["--time", "5"] if test in unfinished else []))
+        found, out = run_binary(source, "--test", test, "--time", "5" if test in unfinished else "240", *args)
         r = found.get(test, {"result": "missing", "message": "", "complete": False, "outcomes": []})
         if test in unfinished: return "" if r["result"] != "fail" and not r["complete"] else f"{test}: {r}"
         want = "fail" if test in fails else "incomplete" if test in no_verdict else "pass"

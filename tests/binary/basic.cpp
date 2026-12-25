@@ -142,7 +142,7 @@ ADBG_TEST(shared_pointers) {
 
 static thread_local int own = 5;
 static thread_local unique_ptr<int> destroyed;
-// not finished ARM64 thread_locals: it takes minutes
+// not finished ARM64 thread_locals: it takes 90 seconds
 ADBG_TEST(thread_locals) {
   auto f = [] { ADBG_ASSERT(own == 5); own = 6; destroyed = make_unique<int>(1); ADBG_ASSERT(own == 6); };
   own = 5;

@@ -256,7 +256,10 @@ race on it.
   be impossible on yours.
 - **ARM64 and RISC-V take longer than x86.** They allow more executions. Code
   that takes the C library's loader lock, such as a `thread_local` variable with
-  a destructor, may need minutes.
+  a destructor, may need a minute or two: raise `--time`.
+- **Copies of single bytes** that another thread reads at the same time have too
+  many orders on ARM64 and RISC-V. Clang makes them for `memcpy` on RISC-V if it
+  does not know the alignment. `-mno-strict-align` makes it copy whole words.
 - **Loops that count** without a limit have no end of new states. The search
   then stops at `--time` (60 seconds for each test by default), and a pass says
   "not exhaustive".
