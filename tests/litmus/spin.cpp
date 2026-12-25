@@ -75,3 +75,22 @@ ADBG_TEST(stack_filled) {
   pthread_create(&t, nullptr, thread_filled, nullptr);
   pthread_join(t, nullptr);
 }
+
+// After a spurious failure the loop reads more before it tries the CAS again.
+// expect rereads_before_the_retry: pass
+// args rereads_before_the_retry: --spurious 3 --bound -1
+ADBG_TEST(rereads_before_the_retry) {
+  atomic<int> head{0}, other[4] = {};
+  int e = 0;
+  while (!head.compare_exchange_weak(e, 1))
+    for (auto &o : other) (void)o.load(), (void)o.load();
+}
+
+// A loop that does not try the CAS again still counts as spinning.
+// expect no_retry: livelock
+ADBG_TEST(no_retry) {
+  atomic<int> head{0}, stop{0};
+  int e = 0;
+  if (!head.compare_exchange_weak(e, 1))
+    while (!stop.load()) (void)head.load();
+}

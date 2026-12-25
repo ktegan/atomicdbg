@@ -40,6 +40,10 @@ The compiler is assumed to move operations only as their memory orders allow.
 A compiler that reasoned about the whole program could in principle do more,
 up to all that `c++` allows.
 
+`atomic_signal_fence` orders nothing between threads, as in the standard. So
+code that relies on it as a compiler barrier, with x86 for the rest, fails
+under `--model x86`, although the compiled program is correct.
+
 ### Progress
 Every write is assumed to reach the other threads eventually, and every thread
 that can run is assumed to run eventually. AMD's manual, read literally, lets

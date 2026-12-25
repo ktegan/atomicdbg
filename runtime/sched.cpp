@@ -247,12 +247,14 @@ bool spuriousWake(const void *obj) {
   bool spurious = r.n < O.spurious && choose(2, ChWake) == 1;
   if (r.n >= O.spurious && r.at != spin.now) S->capped |= CapSpurious;
   r.note(spurious, spin.now);
+  if (spurious) retryMaySucceed();
   return spurious;
 }
 
 void retryMaySucceed() {
   idleRounds = 0;
   self->spin.idle.clear();
+  self->spin.last.clear();
 }
 
 // If the change only restored the writer's earlier state, such as a guard
