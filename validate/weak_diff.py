@@ -1,50 +1,52 @@
-"""Compares the ARM64 search of adbg binary with herd7's AArch64 model on assembly litmus tests, such as those of diy7.
-usage: arm64_diff.py TEST.litmus...
+"""Compares the search of adbg binary with herd7's AArch64 and RISC-V models on assembly litmus tests, such as those of diy7.
+usage: weak_diff.py TEST.litmus...
 
 Both run the same instructions, so the outcomes must be equal."""
 import collections, itertools, os, pathlib, re, subprocess, sys, tempfile, time
 from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-from binary import arm64, promising
+from binary import arm64, promising, riscv64
 from binary.process import NoVerdict
 from binary.promising import Search, Thread
 
+TARGET = {arm64: ["--target=aarch64", "-march=armv8.4-a"], riscv64: ["--target=riscv64", "-march=rv64gc", "-mno-relax"]}
 CODE, DATA, LIMIT = 0x10000, 0x40000, 8  # seconds for each test
 
 
-def assemble(lines):
-    source = "\n".join(re.sub(r"\b(LC\d+|Fail\d+|L\w*\d+)\b", r".L\1", l) for l in lines) + "\n"
+def assemble(lines, arch):
+    source = "\n".join(re.sub(r"\b(LC\d+|Fail\d+|L[a-z]*\d+)\b", r".L\1", l) for l in lines) + "\n"
     with tempfile.TemporaryDirectory() as d:
-        subprocess.run(["clang-21", "--target=aarch64", "-march=armv8.4-a", "-c", "-x", "assembler", "-", "-o", d + "/o"], input=source.encode(), check=True)
+        subprocess.run(["clang-21", *TARGET[arch], "-c", "-x", "assembler", "-", "-o", d + "/o"], input=source.encode(), check=True)
         subprocess.run(["llvm-objcopy-21", "-O", "binary", "-j", ".text", d + "/o", d + "/b"], check=True)
         return pathlib.Path(d, "b").read_bytes()
 
 
-def parse(text):
+def parse(text, arch):
     """(code of each thread, initial registers of each, {location: address}, initial memory)"""
     body = text[text.index("{"):]
     initial, rest = body[1:body.index("}")], body[body.index("}") + 1:]
     table = re.split(r"\n(?=exists|forall|~exists|locations|filter)", rest, maxsplit=1)[0]
     rows = [r.rstrip().rstrip(";").split("|") for r in table.strip().splitlines()]
-    codes = [assemble([r[t].strip() for r in rows[1:] if r[t].strip()]) for t in range(len(rows[0]))]
-    places, regs, mem = {}, [[0] * arm64.COUNT for _ in codes], {}
+    codes = [assemble([r[t].strip() for r in rows[1:] if r[t].strip()], arch) for t in range(len(rows[0]))]
+    places, regs, mem = {}, [[0] * arch.COUNT for _ in codes], {}
     place = lambda name: places.setdefault(name, DATA + 64 * len(places))
     for entry in re.split(r"[;\n]", initial):
-        if m := re.match(r"\s*(\d+):X(\d+)=(\w+)\s*$", entry): regs[int(m[1])][int(m[2])] = int(m[3], 0) if m[3][0].isdigit() else place(m[3])
+        if m := re.match(r"\s*(\d+):[Xx](\d+)=(\w+)\s*$", entry): regs[int(m[1])][int(m[2])] = int(m[3], 0) if m[3][0].isdigit() else place(m[3])
         elif m := re.match(r"\s*(?:(u?int\d+_t|int) )?\[?(\w+)\]?=(\w+)\s*$", entry): mem[place(m[2])] = int(m[3], 0)
     return codes, regs, places, mem
 
 
 def ours(text, wanted):
     """The outcomes that adbg allows: sets of "0:X1=2" and "[x]=1", for what `wanted` names."""
-    codes, regs, places, mem = parse(text)
+    arch = riscv64 if text.startswith("RISCV") else arm64
+    codes, regs, places, mem = parse(text, arch)
     memory = {CODE: bytearray(0x10000), DATA: bytearray(0x10000)}
     for t, c in enumerate(codes): memory[CODE][t * 4096:t * 4096 + len(c)] = c
     for a, v in mem.items(): memory[DATA][a - DATA:a - DATA + 8] = v.to_bytes(8, "little")
     root = CODE + 0xf000
-    first = Thread(0, root, [0] * arm64.COUNT, {}, (1,))
-    search = Search(arm64.Emulator(memory), {}, {root, *(CODE + t * 4096 + len(c) for t, c in enumerate(codes))}, first, time.time() + LIMIT)
+    first = Thread(0, root, [0] * arch.COUNT, {}, (1,))
+    search = Search(arch.Emulator(memory), {}, {root, *(CODE + t * 4096 + len(c) for t, c in enumerate(codes))}, first, time.time() + LIMIT, arch=arch)
     for t, r in enumerate(regs):
         kid = search.thread_id(0, t)
         first.kids[kid] = Thread(kid, CODE + t * 4096, r, {}, (0,) * (kid + 1)).simplify()
@@ -71,7 +73,7 @@ def ours(text, wanted):
             private.update((w, d) for w, (d, _, _) in notes.items())
             outcome = set()
             for name in wanted:
-                if m := re.match(r"(\d+):X(\d+)$", name): value = ends[int(m[1])].log[0][1][int(m[2])] & 0xffffffff
+                if m := re.match(r"(\d+):[Xx](\d+)$", name): value = ends[int(m[1])].log[0][1][int(m[2])] & 0xffffffff
                 else: value = int.from_bytes({**private, **final}.get(places.get(name.strip("[]")), bytes(8))[:4], "little")
                 outcome.add(f"{name}={value}")
             found.add(frozenset(outcome))
@@ -82,7 +84,7 @@ class WithRegisters(promising.Alone):
     """The outcomes of litmus tests need all registers."""
 
     def end(self, th, first):
-        return super().end(th, first)._replace(log=(("saw", tuple(th.regs[:31])),))
+        return super().end(th, first)._replace(log=(("saw", tuple(th.regs[:32])),))
 
 
 promising.Alone = WithRegisters

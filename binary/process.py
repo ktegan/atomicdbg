@@ -95,7 +95,7 @@ class Process:
         word = lambda a: struct.unpack("<Q", self.read(a, 8))[0]
         dtv = word(self.tp + {"x86_64": 8, "aarch64": 0, "riscv64": -16}[self.machine])
         self.dtv, self.dtv_size = dtv - 16, 16 * (word(dtv - 16) + 2)  # glibc's table: where each module's variables are
-        blocks = [b for b in (word(self.dtv + i) for i in range(32, self.dtv_size, 16)) if abs(b - self.tp) < 1 << 20]
+        blocks = [b for b in (word(self.dtv + i) for i in range(32, self.dtv_size, 16)) if b and abs(b - self.tp) < 1 << 20]  # 0: not in use
         self.tls = min([self.handle, *blocks]) & ~63
         end = max([self.handle + 0xa00, *(b + self.variables for b in blocks if b >= self.tp)])
         self.thread_data = self.read(self.tls, end - self.tls)

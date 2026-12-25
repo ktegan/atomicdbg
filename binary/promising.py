@@ -1,6 +1,6 @@
-"""Explores every execution of a compiled test on ARM64.
+"""Explores every execution of a compiled test on ARM64 or RISC-V.
 
-The model is Promising-ARM (Pulte, Pichon-Pharabod, Kang, Lee, Hur, "Promising-ARM/RISC-V", PLDI 2019). Memory is the order of
+The model is Promising-ARM/RISC-V (Pulte, Pichon-Pharabod, Kang, Lee, Hur, "Promising-ARM/RISC-V", PLDI 2019). Memory is the order of
 the writes that threads share. The n-th has time n. A thread's view says what it must have seen. Registers have views too, which
 carry dependencies. A thread may promise a write early, if it can keep the promise whatever the other threads do.
 
@@ -24,11 +24,11 @@ acquire load picks it up. This is correct while no execution has a race on them 
 starts again with that memory in the order (`Search.check_races`)."""
 import collections, itertools, time
 
-from . import arm64, weak_models
-from .arm64 import RESULT, SP, STRONG
+from . import arm64, riscv64, weak_models
 from .clocks import at, before, bits, merged, passed, union
 from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS, STUB, Failure, Step
 from .process import NoVerdict
+from .stepper import STRONG
 
 # data: bytes, or None if the memory is freed. thread: who writes. note: what a load-acquire that sees it learns: (hb, notes), or None.
 Write = collections.namedtuple("Write", "address size data thread note", defaults=(None,))
@@ -38,6 +38,7 @@ End = collections.namedtuple("End", "result mem view clock kids log hb notes")
 Event = collections.namedtuple("Event", "step moment kid end", defaults=(None, None))
 PRIVATE, ORDERED, RACY = 0, 1, 2  # memory that other threads: do not use at the same time; use, but never race on; race on
 
+ARCHES = {"aarch64": arm64, "riscv64": riscv64}
 MAX_WRITES = 200          # in the order of writes
 MAX_AHEAD = 40            # writes that a thread makes, on its own, to show that it can keep a promise
 VIEWS = "old_reads", "old_writes", "new_reads", "new_writes", "control", "release"  # those of a Thread
@@ -68,6 +69,8 @@ class Thread:
     forward: {(address, size): (time, view, exclusive)} of the thread's own last write: reading that gives the smaller view.
     old_reads, old_writes: the views of all loads and stores. new_reads, new_writes: what later ones must have seen.
     control: the view of branches and addresses. release: the view of the STLRs. monitor: what the last load-exclusive saw.
+    sent: what its writes carry since its last release fence, as Write.note. heard: the same of the writes that its loads saw since its last
+    acquire fence. unsent: how often `sent` counted up without a write that carries it. fenced: no store came after the last release fence.
     promises: the times of its writes that it has not made yet. kids: {thread: the state in which it started}.
     wait: the time since when it sleeps in a futex call. mixed: it has joined a thread, and others still run.
     silent: the states in which it wrote what was already there, since its last other write.
@@ -80,7 +83,9 @@ class Thread:
         self.coherence, self.forward, self.kids, self.monitor, self.promises, self.log = {}, {}, {}, None, frozenset(), ()
         self.old_reads = self.old_writes = self.new_reads = self.new_writes = self.control = self.release = 0
         self.alone, self.start, self.created, self.heap, self.key, self.stop = False, 0, 0, 0, None, None
+        self.last = 0  # the view of its last write, for the instruction that made it
         self.wait, self.mixed, self.silent, self.trace = None, False, frozenset(), None
+        self.sent, self.heard, self.unsent, self.fenced = None, None, 0, False
 
     def copy(self):
         new = Thread.__new__(Thread)
@@ -117,36 +122,37 @@ class Thread:
         self.key = (self.id, self.pc, tuple(self.regs), tuple(self.views), frozenset(self.mem.items()), frozenset(self.coherence.items()),
                     frozenset(self.forward.items()), self.old_reads, self.old_writes, self.new_reads, self.new_writes, self.control,
                     self.release, self.monitor, self.promises, tuple((t, k.key) for t, k in self.kids.items()), self.alone, self.start,
-                    self.created, self.heap, self.log, self.clock, self.wait, self.mixed, self.silent, frozenset(self.notes.items()), self.hb)
+                    self.created, self.heap, self.log, self.clock, self.wait, self.mixed, self.silent, frozenset(self.notes.items()), self.hb,
+                    self.sent, self.heard, self.unsent, self.fenced)
         return self
 
 
 def of(process, start_time, limit):
     """The Search for a copied program."""
-    destructors = process.symbols.get("__call_tls_dtors", [0])[0]
-    code, end = arm64.stub(destructors)
+    arch, destructors = ARCHES[process.machine], process.symbols.get("__call_tls_dtors", [0])[0]
+    code, end = arch.stub(destructors)
     memory = {**process.memory, STACKS: range(STACK * MAX_THREADS), BLOCKS: range(BLOCK * MAX_THREADS), HEAPS: range(HEAP * MAX_THREADS),
               STUB: code.ljust(4096, b"\0")}
-    emulator, handles, first = arm64.Emulator(memory), [], None
+    emulator, handles = arch.Emulator(memory), []
     for t in range(MAX_THREADS):
         copy, thread_pointer, handle = process.thread_copy(t)
         for address, data in copy: emulator.uc.mem_write(address, data)
         handles.append((handle, thread_pointer))
-    first = Thread(0, process.test, arm64.start(0, STACKS + STACK - 4096, STUB + end, process.tp), {}, (0,))
+    first = Thread(0, process.test, arch.start(0, STACKS + STACK - 4096, STUB + end, process.tp), {}, (0,))
+    for r, name in arch.CONSTANTS.items(): first.regs[r] = process.symbols.get(name, [0])[0]
     first.alone = True
     models = {a: m for n, m in weak_models.FUNCTIONS.items() for a in process.symbols.get(n, [])}
-    return Search(emulator, models, [STUB + end], first.simplify(), start_time + limit, handles, process)
+    return Search(emulator, models, [STUB + end], first.simplify(), start_time + limit, handles, process, arch)
 
 
 class Search:
-    """emulator: arm64.Emulator. models: {address: what replaces the function there} (weak_models.py).
+    """arch: arm64 or riscv64. emulator: arch.Emulator. models: {address: what replaces the function there} (weak_models.py).
     ended: the addresses where a thread has ended. first: the first thread's state. handles: (pthread_t, thread pointer) of each thread.
     sizes: of the allocated blocks. process: gives names to addresses. here: (thread, address of its next instruction, its state) for the
     threads that a failure is about."""
 
-    arch = arm64
-
-    def __init__(self, emulator, models, ended, first, deadline, handles=(), process=None):
+    def __init__(self, emulator, models, ended, first, deadline, handles=(), process=None, arch=arm64):
+        self.arch = arch
         self.emulator, self.models, self.ended, self.first, self.deadline = emulator, models, frozenset(ended), first, deadline
         self.handles, self.sizes, self.starting, self.process = handles, {}, False, process
         self.tracing, self.events, self.here, self.initial = False, [], [], first
@@ -278,7 +284,7 @@ class Search:
     def waiting_text(self):
         joining = lambda th: th.pc in self.models
         if spinning := [f"T{th.id}" for th in self.waits if not joining(th) and not th.wait]: return f"livelock: {', '.join(spinning)} never ends"
-        where = lambda th: self.models[th.pc].name if joining(th) else f"a futex call on {self.name(th.regs[0])}"
+        where = lambda th: self.models[th.pc].name if joining(th) else f"a futex call on {self.name(th.regs[self.arch.ARGUMENTS[0]])}"
         return "deadlock: " + ", ".join(f"T{th.id} waits in {where(th)}" for th in self.waits)
 
     def name(self, address):
@@ -290,7 +296,7 @@ class Search:
 
     def callers(self, th):
         """Addresses in the functions that called the code which th runs. They are what looks like a return address, so some may be wrong."""
-        words, sp = [th.regs[arm64.LR]], th.regs[SP] & ~7
+        words, sp = [th.regs[self.arch.LR]], th.regs[self.arch.SP] & ~7
         for w in range(sp, min(sp + 1024, STACKS + (th.id + 1) * STACK), 8):
             data = (th.notes.get(w) or th.mem.get(w) or (self.emulator.word(w),))[0]
             words.append(int.from_bytes(data, "little"))
@@ -444,6 +450,7 @@ class Alone:
     thread that has it; stuck_at; ended, {End: node}; settled, one where it has kept its promises."""
 
     def __init__(self, search, first, order, run=True):
+        self.arch = search.arch
         self.search, self.emulator, self.order, self.count, self.t = search, search.emulator, order, len(order), first.id
         self.times_of, self.tidied, self.size, self.loads, self.seen = {}, {}, 0, set(), set()
         self.accesses, self.trace = collections.defaultdict(set), None
@@ -537,7 +544,7 @@ class Alone:
             if th.stop == "end": self.ends.setdefault(self.end(th, first), i)
             elif th.stop: pass
             elif (model := search.models.get(th.pc)) and model.name == "pthread_join":
-                waits[i] = search.alone(th.kids[weak_models.joined(search, th, th.regs[0])], self.order)
+                waits[i] = search.alone(th.kids[weak_models.joined(search, th, th.regs[self.arch.RESULT])], self.order)
         self.ended, self.ends = self.ends, list(self.ends)
         self.settled = min((i for i in settled if not nodes[i][1]), default=0)
         moving = leading_to(writing | {i for i in settled if nodes[i][0].stop} | {i for i, k in waits.items() if not k.stuck}, real)
@@ -569,7 +576,7 @@ class Alone:
         left = lambda w: not any(lo <= w < hi for lo, hi in gone)
         mem = frozenset((w, d) for w, (d, _) in th.mem.items() if first.mem.get(w, (None,))[0] != d and left(w))
         notes = frozenset((w, (d, 0, stamp)) for w, (d, _, stamp) in th.notes.items() if left(w))
-        return End(th.regs[RESULT], mem, th.everything(), passed(th.id, th.clock), tuple(th.kids.values()), th.log, passed(th.id, th.hb), notes)
+        return End(th.regs[self.arch.RESULT], mem, th.everything(), passed(th.id, th.clock), tuple(th.kids.values()), th.log, passed(th.id, th.hb), notes)
 
     def settle(self, th):
         """The last other thread has ended. What it and th wrote is now in th's own memory."""
@@ -577,6 +584,7 @@ class Alone:
         now = view.bit_length()
         th.mem.update((w, (d, 0)) for w, (d, _, _) in th.notes.items())
         th.notes, th.hb = {}, (th.created << 32,) * len(th.hb)  # later than all before
+        th.sent = th.heard = None
         for t in range(th.start + 1, now + 1):
             w = self.order[t - 1]
             if w.address >= weak_models.QUEUES: continue
@@ -618,7 +626,7 @@ class Alone:
         except (Failure, NoVerdict) as failure: th.stop = failure
         (lo, hi), _ = weak_models.ranges(th.id)
         for known in th.mem, th.notes:
-            for w in [w for w in known if lo <= w < (hi if th.stop == "end" else th.regs[SP] & ~7)]: del known[w]
+            for w in [w for w in known if lo <= w < (hi if th.stop == "end" else th.regs[self.arch.SP] & ~7)]: del known[w]
         return th.simplify(self)
 
     def segment(self, th):
@@ -638,7 +646,7 @@ class Alone:
         times = list(bits(used))
         same_numbers = used == (1 << len(times)) - 1
         start = th if same_numbers else self.renamed(th.copy(), {t: n for n, t in enumerate(times, 1)})
-        key = (th.id, th.pc, tuple(th.regs), th.hb, th.clock, th.heap, th.log, th.alone, tuple(start.views),
+        key = (th.id, th.pc, tuple(th.regs), th.hb, th.sent, th.heard, th.unsent, th.fenced, th.clock, th.heap, th.log, th.alone, tuple(start.views),
                *[getattr(start, name) for name in VIEWS], frozenset(start.mem.items()), frozenset(start.notes.items()))
         found = self.search.segments.get(key)
         if not found:
@@ -648,7 +656,7 @@ class Alone:
         end, steps, paused, trace = found
         if not same_numbers: end = self.renamed(end.copy(), dict(enumerate(times, 1)))
         th.stop = found[0].stop
-        for name in ("pc", "heap", "log", *VIEWS): setattr(th, name, getattr(end, name))
+        for name in ("pc", "heap", "log", "hb", "sent", "heard", "unsent", "fenced", *VIEWS): setattr(th, name, getattr(end, name))
         th.regs, th.views, th.mem, th.notes = list(end.regs), list(end.views), dict(end.mem), dict(end.notes)
         return th, steps, paused, trace
 
@@ -688,7 +696,7 @@ class Alone:
                 if kind == "local" or kind == "branch":
                     out, _, th.pc = e.run(i, regs)
                     v = 0
-                    for r in i.reads: v |= views[r]
+                    for r in i.sources: v |= views[r]
                     for r, x in out: regs[r], views[r] = x, v
                     if kind == "branch": th.control |= v
                 elif kind == "load":
@@ -702,10 +710,9 @@ class Alone:
                     th.pc = i.next
                     (th, _, _), = self.store(th, (), i)
                 elif kind == "fence":
-                    v = ("R" in i.before and th.old_reads) | ("W" in i.before and th.old_writes)
-                    if "R" in i.after: th.new_reads |= v
-                    th.new_writes, th.pc = th.new_writes | v, i.next
+                    self.fence(th, i.fences)
                     self.note(th, "fence", pc)
+                    th.pc = i.next
                 elif kind == "nothing": th.pc = i.next
                 elif kind == "isb": th.new_reads, th.pc = th.new_reads | th.control, i.next
                 elif kind in ("exclusive", "atomic"): break
@@ -717,6 +724,24 @@ class Alone:
         except UsesOrder: pass
         except (Failure, NoVerdict) as failure: th.stop = failure
         return th, count, False
+
+    def fence(self, th, pairs):
+        """pairs: the accesses before and after the fence that it orders."""
+        for before, after in pairs:
+            v = ("R" in before and th.old_reads) | ("W" in before and th.old_writes)
+            if "R" in after: th.new_reads |= v
+            if "W" in after: th.new_writes |= v
+        if any("R" in before and after == "RW" for before, after in pairs) and th.heard:
+            self.take(th, th.heard)
+            th.heard, th.unsent = None, 0
+        if {(b, "W") for before, after in pairs for b in before if "W" in after} == {("R", "W"), ("W", "W")}:
+            th.fenced, count = True, th.sent[0][th.id] if th.sent else 0
+            if th.hb[th.id] >= count:  # it has used ORDERED memory since the last release fence
+                if th.unsent == 2: return  # a loop that waits: with more counts it would have no end of states
+                th.unsent += 1
+                hb = passed(th.id, th.hb)
+            else: hb = th.hb[:th.id] + (count,) + th.hb[th.id + 1:]
+            th.sent = hb, known(th)
 
     def steps(self, th, ahead):
         """The choices of a thread that has stopped: (its next state, its new writes, those that can be promised now, whether
@@ -804,16 +829,21 @@ class Alone:
             else: th.mem[w] = b"", 0
 
     def record(self, th, ahead, i, address, n, write):
-        sync = bool(i.acquire or i.release or i.kind in ("atomic", "exclusive"))
+        sync = bool(i.acquire or i.release or i.kind in ("atomic", "exclusive") or th.fenced)
+        if write: th.fenced = False
+        if th.sent and th.sent[0][th.id] > th.hb[th.id]: th.hb = passed(th.id, th.hb)  # `sent` does not cover this access
         access = th.id, th.hb, write, address, n, sync
         for unit in range(address & ~3, address + n, 4):
             if self.trace is not None: self.trace.append((unit, access))
             elif not ahead: self.accesses[unit].add(access)
 
-    def learn(self, th, times, ahead=()):
-        """th has seen the writes of these times with a load-acquire: a time, a tuple of them, or None."""
+    def learn(self, th, times, ahead, acquire):
+        """th has seen the writes of these times: a time, a tuple of them, or None. acquire: with a load-acquire, else it learns from them
+        at its next acquire fence."""
         for t in {times} if type(times) is int else set(times or ()):
-            if t and (note := self.write_at(t, ahead).note): self.take(th, note)
+            if not t or not (note := self.write_at(t, ahead).note) or merged(note[0], th.hb) == th.hb: continue
+            if acquire: self.take(th, note)
+            elif th.heard != note: th.heard = joined(th.heard, note) if th.heard else note
 
     def take(self, th, note):
         hb, notes = note
@@ -837,9 +867,13 @@ class Alone:
             self.loads.add(unit)
             for t in bits(before): self.search.notice(self.write_at(t, ahead), unit)
 
+    def low_of_load(self, th, i):
+        """What a load must have seen, without its address."""
+        return th.new_reads | (th.release if i.acquire == STRONG else 0) | (th.old_reads | th.old_writes if i.release and i.kind == "load" else 0)
+
     def choices(self, th, ahead, i, address, n):
         """What a load of these bytes can see: [(address, bytes, view, the times of the writes it sees or None if private)]."""
-        before = union((th.views[r] for r in i.address), th.new_reads | (th.release if i.acquire == STRONG else 0))
+        before = union((th.views[r] for r in i.address), self.low_of_load(th, i))
         if (kind := self.search.share(th, address, n, False)) != RACY:
             if kind == ORDERED: self.record(th, ahead, i, address, n, False)
             data, views = self.private(th, address, n)
@@ -856,7 +890,7 @@ class Alone:
             """The view of a load that sees the write of time t."""
             w = writes[t]
             own = th.forward.get((w.address, w.size))
-            return own[1] if own and own[0] == t and not (own[2] and i.acquire) else at(t)
+            return own[1] if own and own[0] == t and not (own[2] and (i.acquire or self.arch.ONE_STEP)) else at(t)
 
         out = []
         if all(w.address <= address and address + n <= w.address + w.size for w in writes.values()):
@@ -904,9 +938,9 @@ class Alone:
             self.saw(th, i, a, len(d), view, times)
         if i.exclusive: th.monitor = chosen[0][0], sum(len(c[1]) for c in chosen), chosen[0][3]
         whole = union(c[2] for c in chosen)
-        if i.acquire:
-            th.see(whole)
-            for c in chosen: self.learn(th, c[3], ahead)
+        if i.acquire: th.see(whole)
+        if i.release: th.release |= whole
+        for c in chosen: self.learn(th, c[3], ahead, i.acquire)
         parts = len(chosen) // len(i.results) if i.results and i.one_by_one else 0
         views = dict(th_view for th_view in ((r, whole) for r, _ in out))
         for k, r in enumerate(i.results if parts else ()):
@@ -942,11 +976,13 @@ class Alone:
         if not monitor or monitor[:2] != (address, i.size): return [(failed, (), ())]
         data = b"".join(((0 if r is None else th.regs[r]) & (1 << 8 * i.each) - 1).to_bytes(i.each, "little") for r in i.data)
         view = union(th.views[r] for r in i.data if r is not None)
+        if i.acquire: view |= th.release
         self.note(failed, "fail", i.pc, writes=((address, data),))
         done = []
         for new, more, promises in self.write(th, ahead, i, address, data, union(th.views[r] for r in i.address), view, monitor[2], True):
             new.monitor, new.pc = None, i.next
-            if i.status is not None: new.regs[i.status], new.views[i.status] = 0, 0
+            if i.status is not None: new.regs[i.status], new.views[i.status] = 0, new.last if self.arch.ONE_STEP else 0
+            if i.acquire: new.see(new.last)
             done.append((new, more, promises))
         return [(failed, (), ())] + done
 
@@ -965,18 +1001,21 @@ class Alone:
             if i.compare:
                 wanted = b"".join(((0 if r is None else th.regs[r]) & (1 << 8 * i.each) - 1).to_bytes(i.each, "little") for r in i.compare)
                 if wanted != old:
-                    if i.acquire:
-                        new.see(view)
-                        self.learn(new, times, ahead)
+                    if i.acquire: new.see(view)
+                    self.learn(new, times, ahead, i.acquire)
                     self.note(new, "run", i.pc, ((address, old),), moment=moment)
                     found.append((new, (), ()))
                     continue
+            if self.arch.ONE_STEP: data_view |= self.low_of_load(th, i)
             data = bytearray(old)
             for a, d in writes: data[a - address:a - address + len(d)] = d
             for after, more, promises in self.write(new, ahead, i, address, bytes(data), address_view, data_view, times, False, th.old_reads, read=((address, old),)):
-                if i.acquire:
-                    after.see(view | (after.old_writes if i.release else 0))
-                    self.learn(after, times, ahead)
+                if self.arch.ONE_STEP:  # what sees its result, or comes after its load, comes after its write too
+                    for r in i.writes: after.views[r] |= after.last
+                    after.old_reads |= after.last
+                    if i.acquire: after.see(after.last)
+                elif i.acquire: after.see(view | (after.old_writes if i.release else 0))
+                self.learn(after, times, ahead, i.acquire)
                 found.append((after, more, promises))
         return found
 
@@ -991,6 +1030,7 @@ class Alone:
             self.put(th, address, data, view, kind)
             th.old_writes, th.control = th.old_writes | low, th.control | address_view
             if i.release == STRONG: th.release |= low
+            th.last = low
             self.note(th, "run", i.pc, read, ((address, data),), (low.bit_length(), 1))
             return [(th, (), ())]
         low |= self.behind(th, address, n)
@@ -1007,7 +1047,8 @@ class Alone:
             return True
 
         core, note = None, None
-        if i.release: note = passed(th.id, th.hb), frozenset((w, (d, 0, stamp)) for w, (d, _, stamp) in th.notes.items())
+        if i.release: note = passed(th.id, th.hb), known(th)
+        elif th.sent and address < weak_models.QUEUES: note = th.sent
         for t in {seen} if type(seen) is int else set(seen or ()):  # an atomic operation passes on what it saw
             if t and (old := self.write_at(t, ahead).note): note = joined(old, note) if note else old
         write, out, now = Write(address, n, data, th.id, note), [], self.count + len(ahead) + 1
@@ -1032,7 +1073,9 @@ class Alone:
             new.coherence[address, n], new.old_writes, new.control = at(t), th.old_writes | at(t), th.control | address_view
             if i.release == STRONG: new.release |= at(t)
             new.forward[address, n] = t, view, exclusive or i.kind == "atomic"
-            new.promises = th.promises - {t}
+            new.promises, new.last = th.promises - {t}, at(t)
+            if note: new.unsent = 0
+            if address < weak_models.QUEUES: new.fenced = False
             if i.release: new.hb = passed(th.id, th.hb)
             if data is not None: self.note(new, "run", i.pc, read, ((address, data),), (t, 0))
             out.append((new, (write,) if t == now else (), ((write, low),) if t == now and first <= self.count else ()))
@@ -1074,6 +1117,11 @@ def worse(a, b):
 def same(values):
     """One value if all bytes of a word have the same, else a tuple."""
     return values[0] if len(set(values)) == 1 else tuple(values)
+
+
+def known(th):
+    """What a release passes on of `notes`."""
+    return frozenset((w, (d, 0, stamp)) for w, (d, _, stamp) in th.notes.items())
 
 
 def each(stamp):

@@ -16,7 +16,7 @@ ADBG_TEST(flag_acquire) {  // data without a race
 }
 
 // outcomes flag_relaxed: -1 1
-// outcomes ARM64 flag_relaxed: -1 0 1
+// outcomes ARM64 RISC-V flag_relaxed: -1 0 1
 ADBG_TEST(flag_relaxed) {  // a race
   atomic<int> f{0}, d{0}; int r = -1;
   both([&] { d.store(1, RLX); f.store(1, REL); }, [&] { if (f.load(RLX)) r = d.load(RLX); });
@@ -24,7 +24,7 @@ ADBG_TEST(flag_relaxed) {  // a race
 }
 
 // outcomes flag_store_relaxed: -1 1
-// outcomes ARM64 flag_store_relaxed: -1 0 1
+// outcomes ARM64 RISC-V flag_store_relaxed: -1 0 1
 ADBG_TEST(flag_store_relaxed) {
   atomic<int> f{0}, d{0}; int r = -1;
   both([&] { d.store(1, RLX); f.store(1, RLX); }, [&] { if (f.load(ACQ)) r = d.load(RLX); });
@@ -39,7 +39,7 @@ ADBG_TEST(try_locks) {  // each reads what the other wrote, or skips
 }
 
 // outcomes try_lock_relaxed: 101 110 212 221
-// outcomes ARM64 try_lock_relaxed: 101 110 111 212 221
+// outcomes ARM64 RISC-V try_lock_relaxed: 101 110 111 212 221
 ADBG_TEST(try_lock_relaxed) {  // the lock does not order the data
   atomic<int> l{0}, d{0}; int r = 0, s = 0;
   auto f = [&](int &out) { if (!l.exchange(1, RLX)) { out = d.load(RLX) + 1; d.store(out, RLX); l.store(0, REL); } };
@@ -71,6 +71,7 @@ ADBG_TEST(bytes_of_a_word) {  // each byte has its own owner
 }
 
 // outcomes two_locks: 1 10 11
+// outcomes RISC-V two_locks: 0 1 10 11
 ADBG_TEST(two_locks) {
   atomic<int> l{0}, m{0}; int d = 0, e = 0, r = 0, s = 0;
   both([&] { if (!l.exchange(1, ACQ)) { d = 1; l.store(0, REL); } if (!m.exchange(1, ACQ)) { r = e; m.store(0, REL); } },
@@ -79,7 +80,7 @@ ADBG_TEST(two_locks) {
 }
 
 // outcomes early_store: 0 1 11
-// outcomes ARM64 early_store: 0 1 10 11
+// outcomes ARM64 RISC-V early_store: 0 1 10 11
 ADBG_TEST(early_store) {  // the store after the flag may come first
   atomic<int> f{0}, x{0}; int r = 0, s = 0;
   both([&] { f.store(1, REL); x.store(1, RLX); }, [&] { r = x.load(RLX); s = f.load(ACQ); });

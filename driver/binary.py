@@ -67,7 +67,7 @@ def run_tests(program, only, limit):
     made_by = subprocess.run(["readelf", "-p", ".comment", program], capture_output=True, text=True).stdout
     made_by = ", ".join(dict.fromkeys(re.findall(r"\]\s+(.*)", made_by))) or "unknown"
     print(f"program: sha256 {hashlib.sha256(data).hexdigest()[:16]}, compilers: {made_by}", flush=True)
-    if (machine := machine_of(program)) not in ("x86_64", "aarch64"): sys.exit(f"adbg: programs for {NAMES.get(machine, machine)} are not supported")
+    if (machine := machine_of(program)) not in NAMES: sys.exit(f"adbg: programs for {machine} are not supported")
     try: command = starter(program)
     except NoVerdict as e: sys.exit(f"adbg: {e}")
     listed = subprocess.run([*command, program, "--list"], capture_output=True, text=True, stdin=subprocess.DEVNULL)

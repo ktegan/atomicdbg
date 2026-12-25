@@ -107,9 +107,15 @@ class Call:
 
 
 class Model:
-    def __init__(self, name, act, leave=None):
-        self.name, self.act, self.leave = name, act, leave
+    def __init__(self, name, act):
+        self.name, self.act = name, act
         self.uses_order = act in (pthread_create, pthread_join)
+
+    def leave(self, alone, th, result):
+        """Goes on after the call."""
+        arch = alone.search.arch
+        if self.act is not syscall: arch.leave(th, result)
+        else: th.regs[arch.RESULT], th.views[arch.RESULT], th.pc = result & (1 << 64) - 1, 0, th.pc + 4
 
     def runs(self, alone, th, ahead):
         """All ways to run it: Calls that have ended. None if it asks for no choice but waits."""
@@ -119,7 +125,7 @@ class Model:
             c = Call(alone, th, ahead, script)
             try:
                 result = self.act(c, *(th.regs[r] for r in alone.search.arch.ARGUMENTS))
-                if not c.waits: (self.leave or alone.search.arch.leave)(c.th, result)
+                if not c.waits: self.leave(alone, c.th, result)
                 out.append(c)
             except Undecided as u: scripts += [(*script, k) for k in range(u.args[0])]
             except Blocked: pass
@@ -134,7 +140,7 @@ class Model:
         try: result = self.act(c, *(th.regs[r] for r in alone.search.arch.ARGUMENTS))
         except (Undecided, Blocked): return None
         if c.waits or c.spurious: return None
-        (self.leave or alone.search.arch.leave)(c.th, result)
+        self.leave(alone, c.th, result)
         return c.th
 
 
@@ -152,7 +158,7 @@ def pthread_create(c, out, attributes, function, argument, *_):
     th.see(view)
     th.clock, th.hb = passed(th.id, th.clock), passed(th.id, th.hb)
     mem = {w: (d, 0) for w, (d, _) in th.mem.items()}
-    kid = type(th)(t, function, search.arch.start(argument, STACKS + (t + 1) * STACK - 4096, STUB, search.handles[t][1]), mem,
+    kid = type(th)(t, function, search.arch.start(argument, STACKS + (t + 1) * STACK - 4096, STUB, search.handles[t][1], th.regs), mem,
                    th.clock + (0,) * (t + 1 - len(th.clock)))
     kid.new_reads = kid.new_writes = view
     kid.notes = {w: (d, 0, stamp) for w, (d, _, stamp) in th.notes.items()}
@@ -221,7 +227,7 @@ def futex(c, address, operation, value, timeout):
             if not events: raise Blocked
             c.th.wait = None
             c.th.see(at(events[0]))
-            alone.learn(c.th, events[0], c.ahead)
+            alone.learn(c.th, events[0], c.ahead, True)
             return 0
         if timeout: check_time(c, timeout)
         barrier(c.th)
@@ -277,11 +283,7 @@ def waiters(c, queue):
 
 
 FUNCTIONS = {n: Model(n, f) for n, f in {**library.FUNCTIONS, "pthread_create": pthread_create, "pthread_join": pthread_join}.items()}
-SYSCALL = Model("system call", syscall, lambda th, result: syscall_returns(th, result))
-
-
-def syscall_returns(th, result):
-    th.regs[0], th.views[0], th.pc = result & (1 << 64) - 1, 0, th.pc + 4
+SYSCALL = Model("system call", syscall)
 
 
 def ranges(t):

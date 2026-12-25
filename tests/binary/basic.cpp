@@ -3,7 +3,7 @@
 //   // no verdict <test>: <part of the message>
 //   // outcomes <test>: <every value of ADBG_OBSERVE>
 //   // not finished <test>: <why>             the search takes too long
-// ARM64 before the name: only there.
+// ARM64 or RISC-V before the name: only there.
 #include <atomicdbg.h>
 #include <chrono>
 #include <condition_variable>

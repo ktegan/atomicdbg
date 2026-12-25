@@ -194,7 +194,7 @@ def main():
     p.add_argument("--time", type=float, default=60, metavar="SEC", help="stop the search of a test after SEC seconds (default 60)")
     p.add_argument("--results", metavar="FILE", help="append each test's result to FILE, one JSON object per line")
     p.add_argument("--opt", default="-O2")
-    p.add_argument("--target", choices=["aarch64"], help="compile for ARM64 (with Clang) and check its executions")
+    p.add_argument("--target", choices=["aarch64", "riscv64"], help="compile for ARM64 or RISC-V (with Clang) and check the executions there")
     add_compile_options(p)
 
     command("build", lambda args: build_tool(), "build the tool")

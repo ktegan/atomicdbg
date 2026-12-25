@@ -441,8 +441,8 @@ def run_binary(source, *args, env=None):
 
 def expected(text, word, processor):
     """{test: what a comment with this word says of it on the processor}, for the tests of a file in tests/binary."""
-    found = re.findall(rf"^// {word} (?:(ARM64) )?(\w+): (.*)$", text, re.M)
-    return {test: what for wanted in ("", processor) for where, test, what in found if where == wanted}
+    found = re.findall(rf"^// {word} ((?:(?:ARM64|RISC-V) )*)(\w+): (.*)$", text, re.M)
+    return {test: what for special in (False, True) for where, test, what in found if (processor in where.split() if special else not where)}
 
 
 def binary_results(processor, *args):
@@ -463,7 +463,7 @@ def binary_results(processor, *args):
     cases = []
     for source in (ROOT / "tests" / "binary" / f"{name}.cpp" for name in ("basic", "races")):
         text = source.read_text()
-        own = {"x86": "x86_64", "ARM64": "aarch64"}[processor]
+        own = {"x86": "x86_64", "ARM64": "aarch64", "RISC-V": "riscv"}[processor]
         text = re.sub(r"^#ifdef __(\w+)__\n.*?^#endif", lambda m: m[0] if m[1] == own else "", text, flags=re.S | re.M)
         comments = [expected(text, word, processor) for word in ("expect", "no verdict", "outcomes", "not finished")]
         cases += [(source, test, *comments) for test in re.findall(r"ADBG_TEST\((\w+)\)", text)]
@@ -491,6 +491,15 @@ def binary_arm64_tests():
     if not found.get("mutexes", {}).get("complete"): bad += out
     ok, detail = binary_results("ARM64", "--target", "aarch64")
     return ok and not bad, bad + detail
+
+
+def binary_riscv64_tests():
+    if why := binary_works(): return True, f"  not checked: {why}"
+    with tempfile.TemporaryDirectory(dir=TMP.name) as tmp:
+        pathlib.Path(tmp, "a.cpp").write_text("#include <atomicdbg.h>\nADBG_TEST(nothing) {}\n")
+        found, out = run_binary(f"{tmp}/a.cpp", "--target", "riscv64")
+    if not found: return True, f"  not checked: no RISC-V compiler, libraries or QEMU: {out[-200:]}"
+    return binary_results("RISC-V", "--target", "riscv64", "--cxxflags=-march=rv64gc_zba_zbb_zbs_zcb_zicond")
 
 
 def binary_checks_the_compiled_order():
@@ -1298,7 +1307,7 @@ ADBG_TEST(second_block) { { int n = 1; std::thread t([&] { n = 2; }); t.join(); 
         return re.findall(r"data race on (\S+):", out) == ["data", "value", "n"], out
 
 
-CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_checks_the_compiled_order, binary_takes_a_program, analysis_hidden_flow, unusual_calls, source_names,
+CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_riscv64_tests, binary_checks_the_compiled_order, binary_takes_a_program, analysis_hidden_flow, unusual_calls, source_names,
          weaken_same_test_name, weaken_keeps_edits, random_has_no_bound, max_execs_with_time, observe_same_name,
          checkpoint_keeps_the_clock, json_is_utf8, wrong_arguments, stress_unusual_ends, stress_ends_with_adbg,
          analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
