@@ -75,16 +75,26 @@ int printsFormat(StringRef N) {
 }
 // The FILE argument of fputs and fprintf, as a bit: the library's own object.
 uint64_t streamArg(StringRef N) { return N == "fputs" ? 2 : N == "fprintf" ? 1 : 0; }
+// The number of a syscall() call: the host's, which the tests are built for.
+// -1: not constant, or another function.
+int64_t syscallNumber(const CallBase &CB, StringRef N) {
+  auto *Nr = N == "syscall" ? dyn_cast<ConstantInt>(CB.getArgOperand(0)) : nullptr;
+  return Nr ? Nr->getSExtValue() : -1;
+}
+// The futex2 calls, the same on all architectures.
+enum : int64_t { FutexWaitv = 449, FutexWake = 454, FutexWait = 455, FutexRequeue = 456 };
 // Futex calls (std::future, std::atomic::wait), which the runtime replaces.
-// Syscall numbers are the host's, which the tests are built for.
 bool futexCall(const CallBase &CB, StringRef N) {
   if (N.starts_with("_ZNSt28__atomic_futex_unsigned_base")) return true;
-  auto *Nr = N == "syscall" ? dyn_cast<ConstantInt>(CB.getArgOperand(0)) : nullptr;
-  return Nr && Nr->getSExtValue() == SYS_futex;
+  int64_t Nr = syscallNumber(CB, N);
+  return Nr == SYS_futex || is_contained({FutexWaitv, FutexWake, FutexWait, FutexRequeue}, Nr);
 }
-// Those that only read the futex word: waits, wakes and requeues.
+// Those that only read the futex words that their arguments point to. Others
+// change one, or find them through an array.
 bool futexReads(const CallBase &CB, StringRef N) {
   if (!futexCall(CB, N)) return false;
+  if (int64_t Nr = syscallNumber(CB, N); Nr == FutexWake || Nr == FutexWait) return true;
+  else if (Nr == FutexWaitv || Nr == FutexRequeue) return false;
   if (N == "syscall") {
     auto *Op = CB.arg_size() >= 3 ? dyn_cast<ConstantInt>(CB.getArgOperand(2)) : nullptr;
     if (!Op) return false;

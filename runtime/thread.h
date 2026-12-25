@@ -31,16 +31,23 @@ enum WaitKind {
 // What a blocked thread waits for.
 struct Wait {
   WaitKind kind = WNone;
-  const void *obj = nullptr;
+  const void *obj = nullptr;   // of WLock and WCond
   const char *what = ""; // WLock: what kind of object it is
   const void *mutex = nullptr; // of a condition variable's waiter
   int tid = -1;
-  uint32_t futexBits = 0;
-  bool futexPrivate = false;
   // The time on `clock` at which it gives up, in ns, if `timed`.
   bool timed = false;
   clockid_t clock = 0;
   int64_t deadline = 0;
+};
+
+// A futex that a thread is queued on.
+struct FutexWait {
+  int *addr;
+  int val; // the value it expects there
+  uint32_t bits;
+  bool priv;
+  bool woken = false;
 };
 
 struct Loc;
@@ -56,6 +63,7 @@ struct Thread {
   TState st = Runnable;
   bool started = false;   // it has reached its first operation
   Wait wait;              // if Blocked
+  std::vector<FutexWait> futexes; // several for futex_waitv
   bool timedOut = false;  // its last wait ended by timing out
   int timeouts = 0;       // timeouts in a row
   Spin spin;

@@ -314,10 +314,6 @@ ADBG_TEST(futex_errors) {
 // expect futex_pi_unsupported: error
 ADBG_TEST(futex_pi_unsupported) { call(&f, FUTEX_LOCK_PI_PRIVATE, 0); }
 
-// futex_wake(2). Its number is the same on all architectures.
-// expect futex2_unsupported: error
-ADBG_TEST(futex2_unsupported) { syscall(454, &f, 1, 1, 0x82); }
-
 // ---- users
 
 // The word can be half of a 64-bit atomic.

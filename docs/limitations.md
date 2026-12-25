@@ -60,6 +60,10 @@ Waits, sleeps and loops that poll a clock do reach theirs.
 ## Memory
 
 ### Racy scopes
+A racy scope is code marked with `ADBG_RACY_SCOPE()`. Its plain accesses are
+deliberate data races, such as a seqlock's copy of its payload. The checker
+treats them as relaxed atomic accesses to units of a few bytes. Below, a racy
+read or write is one made in such a scope.
 - A racy write that covers only part of a unit is placed last in modification
   order, after all other writes to the unit.
 - Units are `--granule` bytes, default 8. Aligned scalar moves of up to 8
@@ -112,10 +116,13 @@ At most 32 threads, created with `std::thread`, `pthread_create` or C11
 
 ### Futexes
 Only futex calls made through `syscall()` are intercepted, as libstdc++ makes
-them. Inline `syscall` instructions are not. Wait, wake, the bitset forms,
-requeue, cmp_requeue and wake_op are modelled, with Linux's results and
-errors. PI futexes and the futex2 calls (`futex_wait`, `futex_wake`,
-`futex_requeue`, `futex_waitv`) stop the test with an error.
+them. Inline `syscall` instructions are not. These are modelled, with Linux's
+results and errors:
+- `futex`: wait, wake, the bitset forms, requeue, cmp_requeue and wake_op;
+- the futex2 calls `futex_wait`, `futex_wake`, `futex_requeue` and
+  `futex_waitv`.
+
+PI (priority inheritance) and NUMA futexes stop the test with an error.
 
 Each operation acts as a seq_cst fence, like the kernel's full barriers. As in
 the kernel:

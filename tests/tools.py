@@ -354,9 +354,9 @@ ADBG_TEST(rw) { pthread_rwlock_t l; pthread_rwlock_init(&l, 0); pthread_rwlock_r
 def other_limits_than_max_steps():
     # the result names the limit that ended an execution: here the room for events
     c = """#include <atomicdbg.h>
-#include <stdatomic.h>
-static atomic_int x;
-ADBG_TEST(many) { for (int i = 0; i < 70000; ++i) atomic_store_explicit(&x, i, memory_order_relaxed); }
+#include <pthread.h>
+static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+ADBG_TEST(many) { for (int i = 0; i < 35000; ++i) pthread_mutex_lock(&m), pthread_mutex_unlock(&m); }
 """
     with sources(t__c=c) as d:
         out = adbg("check", d / "t.c", "--max-steps", 1000000, "--timeout", 100)[1]

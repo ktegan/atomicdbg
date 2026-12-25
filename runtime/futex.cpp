@@ -1,6 +1,6 @@
 // Futexes, used by std::atomic::wait/notify and through them by std::latch,
 // std::barrier and std::counting_semaphore. Results and errors are those of
-// Linux. PI futexes and the futex2 system calls are not supported.
+// Linux. PI and NUMA futexes are not supported.
 //
 // The kernel runs a full barrier (smp_mb) before reading *addr in wait, before
 // looking for waiters in wake, and at the start of requeue. It is modeled as a
@@ -9,6 +9,7 @@
 // A wait after a wake reads the newest write to *addr that the wake saw, or a
 // newer one. This is because wait adds itself to a waiter count before its
 // barrier, and wake checks that count after its own.
+#include "access.h"
 #include "atomics.h"
 #include "choice.h"
 #include "execution.h"
@@ -45,47 +46,73 @@ static int readWord(int *addr, int atLeast = -1) {
   return v;
 }
 
-// abs: absolute deadline on clk, or null.
-// The wait may also return 0 spuriously, up to --spurious times in a row:
+// Waits until one of the futexes is woken, and returns its index in `on`. abs:
+// absolute deadline on clk, or null. The thread queues on one futex after the
+// other, so an early one may be woken before it looks at a later one. Until
+// the thread runs again it stays queued on all of them, so a wake may choose a
+// thread that another wake has woken already.
+// The wait may also return spuriously, up to --spurious times in a row:
 // futex(2) tells callers to expect that.
-static long futexWait(int *addr, int val, const timespec *abs, clockid_t clk, uint32_t bits, bool priv) {
+static long futexWait(const std::vector<FutexWait> &on, const timespec *abs, clockid_t clk) {
   const char *src = self->lastSrc;
-  atomicFence(SeqCst, src);
-  int cur;
-  {
-    NoSwitch locked;
-    auto it = seen.find(addr);
-    cur = readWord(addr, it == seen.end() ? -1 : it->second);
+  std::vector<FutexWait> &queue = self->futexes;
+  // Leaves the queues. Returns the index of a woken futex, the last as in Linux.
+  auto leave = [&](int error) -> long {
+    long r = -1;
+    for (size_t i = 0; i < queue.size(); ++i)
+      if (queue[i].woken) r = i;
+    queue.clear();
+    if (on.size() > 1) self->tell(r);
+    if (r < 0) errno = error;
+    return r;
+  };
+  int ev = -1;
+  for (const FutexWait &f : on) {
+    atomicFence(SeqCst, src);
+    int cur;
+    {
+      NoSwitch locked;
+      auto it = seen.find(f.addr);
+      cur = readWord(f.addr, it == seen.end() ? -1 : it->second);
+    }
+    ev = logEv({.kind = EvWait, .addr = (uintptr_t)f.addr, .size = 4, .value = (uint32_t)f.val, .src = src});
+    if (cur != f.val) return leave(EAGAIN);
+    queue.push_back(f);
   }
-  int ev = logEv({.kind = EvWait, .addr = (uintptr_t)addr, .size = 4, .value = (uint64_t)val, .src = src});
-  if (cur != val) { errno = EAGAIN; return -1; }
-  if (spuriousWake(addr)) return 0;
-  if (blockUntil({.kind = WFutex, .obj = addr, .futexBits = bits, .futexPrivate = priv, .clock = clk}, abs)) {
-    S->events[ev].old = 1;
-    errno = ETIMEDOUT;
-    return -1;
+  if (std::none_of(queue.begin(), queue.end(), [](auto &f) { return f.woken; })) {
+    if (spuriousWake(on[0].addr)) queue[on.size() > 1 ? choose(on.size(), ChWake) : 0].woken = true;
+    else S->events[ev].old = blockUntil({.kind = WFutex, .clock = clk}, abs);
   }
-  return 0;
+  return leave(ETIMEDOUT);
 }
 
-// Notes a wake or requeue of the threads waiting on addr, and returns them.
+// A thread queued on a futex.
+struct Queued { Thread *t; FutexWait *f; };
+
+// Notes a wake or requeue of the threads queued on addr, and returns them.
 // Private and shared waits do not see each other.
-static std::vector<Thread *> notify(int *addr, uint32_t bits, bool priv) {
-  auto ws = waiters(WFutex, addr);
-  std::erase_if(ws, [&](Thread *t) { return t->wait.futexPrivate != priv || !(t->wait.futexBits & bits); });
-  logEv({.kind = EvNotify, .addr = (uintptr_t)addr, .size = 4, .value = ws.size(), .src = self->lastSrc});
-  return ws;
+static std::vector<Queued> notify(int *addr, uint32_t bits, bool priv) {
+  std::vector<Queued> r;
+  for (int i = 0; i < nthreads; ++i)
+    for (FutexWait &f : T[i]->futexes)
+      if (f.addr == addr && f.priv == priv && f.bits & bits && !f.woken) r.push_back({T[i], &f});
+  logEv({.kind = EvNotify, .addr = (uintptr_t)addr, .size = 4, .value = r.size(), .src = self->lastSrc});
+  return r;
 }
 
 // Wakes n of the threads, or all if there are fewer. With `to`, moves them
 // there instead. Returns how many.
-static int wakeSome(std::vector<Thread *> &ws, int n, int *to = nullptr) {
+static int wakeSome(std::vector<Queued> &q, int n, int *to = nullptr) {
   int k = 0;
-  for (; !ws.empty() && k < n; ++k) {
-    size_t i = (size_t)(n - k) >= ws.size() ? 0 : choose(ws.size(), ChWake);
-    if (to) ws[i]->wait.obj = to;
-    else wake(ws[i]);
-    ws.erase(ws.begin() + i);
+  for (; !q.empty() && k < n; ++k) {
+    size_t i = (size_t)(n - k) >= q.size() ? 0 : choose(q.size(), ChWake);
+    auto [t, f] = q[i];
+    if (to) f->addr = to;
+    else {
+      f->woken = true;
+      if (t->st == Blocked) wake(t);
+    }
+    q.erase(q.begin() + i);
   }
   return k;
 }
@@ -150,19 +177,25 @@ static long futexWakeOp(int *a, int *b, int nA, int nB, uint32_t op, bool priv) 
   return n;
 }
 
+static long error(int e) {
+  errno = e;
+  return -1;
+}
+static bool aligned(const int *addr) { return (uintptr_t)addr % 4 == 0; }
+static bool validTime(const timespec *t) { return !t || (t->tv_sec >= 0 && (unsigned long)t->tv_nsec < 1000000000); }
+
 static long futexCall(int *addr, int op, int val, const timespec *ts, int *addr2, uint32_t val3) {
   int cmd = op & FUTEX_CMD_MASK, val2 = (int)(intptr_t)ts;
   bool priv = op & FUTEX_PRIVATE_FLAG, realtime = op & FUTEX_CLOCK_REALTIME;
   bool waits = cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET, moves = cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE;
-  auto err = [](int e) { errno = e; return -1L; };
   if (!waits && !moves && cmd != FUTEX_WAKE && cmd != FUTEX_WAKE_BITSET && cmd != FUTEX_WAKE_OP)
     fail(StError, self->lastSrc, "futex operation %d is not supported", cmd);
-  if (waits && ts && (ts->tv_sec < 0 || (unsigned long)ts->tv_nsec >= 1000000000)) return err(EINVAL);
-  if (realtime && !waits) return err(ENOSYS);
+  if (waits && !validTime(ts)) return error(EINVAL);
+  if (realtime && !waits) return error(ENOSYS);
   uint32_t bits = cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_WAKE_BITSET ? val3 : ~0u;
-  if (!bits || (uintptr_t)addr % 4) return err(EINVAL);
-  if ((moves || cmd == FUTEX_WAKE_OP) && (uintptr_t)addr2 % 4) return err(EINVAL);
-  if (moves && (val < 0 || val2 < 0)) return err(EINVAL);
+  if (!bits || !aligned(addr)) return error(EINVAL);
+  if ((moves || cmd == FUTEX_WAKE_OP) && !aligned(addr2)) return error(EINVAL);
+  if (moves && (val < 0 || val2 < 0)) return error(EINVAL);
   if (moves) return futexRequeue(addr, addr2, val, val2, cmd == FUTEX_CMP_REQUEUE ? (int *)&val3 : nullptr, priv);
   if (cmd == FUTEX_WAKE_OP) return futexWakeOp(addr, addr2, val, val2, val3, priv);
   if (!waits) {
@@ -175,7 +208,60 @@ static long futexCall(int *addr, int op, int val, const timespec *ts, int *addr2
     abs = toTimespec(clockNow(clk) + ns(*ts));
     ts = &abs;
   }
-  return futexWait(addr, val, ts, clk, bits, priv);
+  return futexWait({{addr, val, bits, priv}}, ts, clk);
+}
+
+// ---------------------------------------------------------------- futex2
+// The same on all architectures.
+enum { SysWaitv = 449, SysWake = 454, SysWait = 455, SysRequeue = 456 };
+
+// Whether Linux accepts these flags of a futex, and v as a value or mask for it.
+static bool validFutex2(uint32_t flags, uint64_t v) {
+  enum { Size = 3, Size32 = 2, Numa = 4, Policy = 8 }; // FUTEX2_*
+  if (flags & ~(Size | Numa | Policy | FUTEX_PRIVATE_FLAG) || (flags & Size) != Size32 || v >> 32) return false;
+  if (flags & (Numa | Policy)) fail(StError, self->lastSrc, "NUMA futexes are not supported");
+  return true;
+}
+
+// The n futexes at w. None: an error.
+static std::vector<FutexWait> readFutexes(const futex_waitv *w, uint32_t n) {
+  if (!w) return {};
+  access((uintptr_t)w, n * sizeof *w, PlainRead, self->lastSrc);
+  std::vector<FutexWait> r;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!validFutex2(w[i].flags, w[i].val) || w[i].__reserved || w[i].uaddr % 4) return {};
+    r.push_back({(int *)w[i].uaddr, (int)w[i].val, ~0u, (w[i].flags & FUTEX_PRIVATE_FLAG) != 0});
+  }
+  return r;
+}
+
+static bool validDeadline(const timespec *abs, clockid_t clk) {
+  return !abs || (validTime(abs) && (clk == CLOCK_MONOTONIC || clk == CLOCK_REALTIME));
+}
+
+static long waitvCall(const futex_waitv *w, uint32_t n, uint32_t flags, const timespec *abs, clockid_t clk) {
+  if (flags || !n || n > FUTEX_WAITV_MAX || !validDeadline(abs, clk)) return error(EINVAL);
+  auto on = readFutexes(w, n);
+  return on.empty() ? error(EINVAL) : futexWait(on, abs, clk);
+}
+
+static long wakeCall(int *addr, uint64_t mask, int n, uint32_t flags) {
+  if (!validFutex2(flags, mask) || !mask || !aligned(addr)) return error(EINVAL);
+  if (!n) return 0; // unlike FUTEX_WAKE
+  atomicFence(SeqCst, self->lastSrc);
+  return futexWake(addr, n, mask, flags & FUTEX_PRIVATE_FLAG);
+}
+
+static long waitCall(int *addr, uint64_t val, uint64_t mask, uint32_t flags, const timespec *abs, clockid_t clk) {
+  if (!validFutex2(flags, val | mask) || !mask || !aligned(addr) || !validDeadline(abs, clk)) return error(EINVAL);
+  return futexWait({{addr, (int)val, (uint32_t)mask, (flags & FUTEX_PRIVATE_FLAG) != 0}}, abs, clk);
+}
+
+static long requeueCall(const futex_waitv *w, uint32_t flags, int nWake, int nMove) {
+  if (flags || nWake < 0 || nMove < 0) return error(EINVAL);
+  auto f = readFutexes(w, 2);
+  if (f.empty() || f[0].priv != f[1].priv) return error(EINVAL);
+  return futexRequeue(f[0].addr, f[1].addr, nWake, nMove, &f[0].val, f[0].priv);
 }
 
 } // namespace adbg
@@ -188,10 +274,12 @@ extern "C" long syscall(long nr, ...) {
   long a[6];
   for (long &x : a) x = va_arg(ap, long);
   va_end(ap);
-  if (interposed()) {
-    if (nr == SYS_futex) return futexCall((int *)a[0], (int)a[1], (int)a[2], (const timespec *)a[3], (int *)a[4], (uint32_t)a[5]);
-    // futex_waitv, futex_wake, futex_wait, futex_requeue: the same on all architectures
-    if (nr == 449 || (nr >= 454 && nr <= 456)) fail(StError, self->lastSrc, "futex2 system call %ld is not supported", nr);
-  }
+  if (interposed()) switch (nr) {
+    case SYS_futex: return futexCall((int *)a[0], (int)a[1], (int)a[2], (const timespec *)a[3], (int *)a[4], (uint32_t)a[5]);
+    case SysWaitv: return waitvCall((const futex_waitv *)a[0], (uint32_t)a[1], (uint32_t)a[2], (const timespec *)a[3], (clockid_t)a[4]);
+    case SysWake: return wakeCall((int *)a[0], a[1], (int)a[2], (uint32_t)a[3]);
+    case SysWait: return waitCall((int *)a[0], a[1], a[2], (uint32_t)a[3], (const timespec *)a[4], (clockid_t)a[5]);
+    case SysRequeue: return requeueCall((const futex_waitv *)a[0], (uint32_t)a[1], (int)a[2], (int)a[3]);
+    }
   return REAL(syscall)(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
 }

@@ -97,7 +97,7 @@ static uint64_t stateHash() {
     if (t.lastClock.nevents != ~0u) // decides what its next look at a clock shows
       th += mix(t.lastClock.step, t.spin.spinning | (t.lastClock.nevents == S->nevents) << 1);
     if (t.wait.timed) th += mix(t.wait.deadline, 6);
-    if (t.wait.kind == WFutex) th += mix((uintptr_t)t.wait.obj, 5); // a requeue may have moved it
+    for (const FutexWait &f : t.futexes) th = mix(th, mix((uintptr_t)f.addr, f.woken + 5)); // a requeue may have moved it
     h += mix(th + t.spin.hash());
   }
   h = deferredHash(h + promisesHash());

@@ -80,7 +80,7 @@ Include `atomicdbg.h`. It is harmless in a production build.
   that a weak outcome can happen.
 - `ADBG_OBSERVE(name, value)` records part of the outcome. A passing run lists
   every distinct outcome.
-- `ADBG_RACY_SCOPE()` marks deliberate races, such as the payload copy of a
+- `ADBG_RACY_SCOPE()` marks deliberate data races, such as the payload copy of a
   seqlock. Plain accesses inside it act as relaxed atomics of `--granule`
   bytes. Torn and stale copies are then explored, not reported as data races.
 

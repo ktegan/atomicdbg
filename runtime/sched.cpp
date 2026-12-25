@@ -22,7 +22,8 @@ constinit thread_local Thread *self;
 int preemptions;
 int idleRounds;
 
-static std::string describe(const Wait &w) {
+static std::string describeWait(const Thread &t) {
+  const Wait &w = t.wait;
   auto obj = [&] { return symbolize((uintptr_t)w.obj); };
   switch (w.kind) {
   case WNone: break;
@@ -30,7 +31,11 @@ static std::string describe(const Wait &w) {
   case WAll: return "waiting for all threads to finish";
   case WLock: return std::string("waiting for ") + w.what + " " + obj();
   case WCond: return "waiting on condition variable " + obj();
-  case WFutex: return "waiting for a notify on " + obj();
+  case WFutex: {
+    std::string s;
+    for (const FutexWait &f : t.futexes) s += (s.empty() ? "waiting for a notify on " : " or ") + symbolize((uintptr_t)f.addr);
+    return s;
+  }
   case WSleep: return "sleeping";
   case WParked: return "stopped at a failure";
   }
@@ -46,7 +51,7 @@ static std::string describe(const Wait &w) {
     const Thread &t = *T[i];
     if (t.st == Finished) continue;
     spin |= t.st == Runnable;
-    m += "T" + std::to_string(i) + " " + (t.st == Runnable ? "spinning" : describe(t.wait)) + "; ";
+    m += "T" + std::to_string(i) + " " + (t.st == Runnable ? "spinning" : describeWait(t)) + "; ";
   }
   if (spin)
     fail(StLivelock, self->lastSrc, "no thread can make progress: %s(spinning threads keep reading values no other thread will change)", m.c_str());
