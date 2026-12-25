@@ -5,6 +5,7 @@
 #include "graph.h"
 
 #include "execution.h"
+#include "heap.h"
 #include "promise.h"
 #include "sched.h"
 
@@ -43,7 +44,8 @@ std::array<Bytes, 3> savedGraphs() {
   return {{{&roundGen, sizeof roundGen}, {&searchGen, sizeof searchGen}, {found, sizeof(Found) * kFound}}};
 }
 
-// Not on the heap: it is filled when a state is hashed, which a replay does
+// Each event's thread, and its index among that thread's events. Not on the
+// heap: it is filled when a state is hashed, which a replay does
 // not do, and the test's heap addresses must not depend on that.
 static struct { int tid; uint32_t index; } evId[kMaxEvents];
 static uint32_t named; // events in evId
@@ -111,13 +113,11 @@ static bool inGraph(const Event &e) { return e.kind != EvFree && ((e.kind != EvR
 static std::vector<uint64_t> graphIds;
 static uint64_t graphId(int ev) { return ev < 0 ? (uint64_t)(ev + 3) : graphIds[ev]; }
 
-// True if the search found this execution graph before, e.g. in an earlier round.
-bool foundBefore() {
-  // Hashed afresh: heapKey names the locations, and the values that point
-  // into heap blocks.
-  // Plain accesses (logged for --graphs) and frees are left out. Race-free
-  // plain reads follow from the rest. Frees, and the threads' own heap
-  // bookkeeping, depend on the order threads allocated in.
+// Hash of the execution graph. heapKey names the locations, and the values
+// that point into heap blocks. Plain accesses (logged for --graphs) and frees
+// are left out. Race-free plain reads follow from the rest. Frees, and the
+// threads' own heap bookkeeping, depend on the order threads allocated in.
+static uint64_t graphHash() {
   std::vector<uint64_t> th(nthreads);
   std::vector<uint32_t> n(nthreads);
   graphIds.resize(S->nevents);
@@ -140,8 +140,13 @@ bool foundBefore() {
   // sizes leave one behind in some interleavings only (dropUnwritten).
   for (Loc *L : AllLocs)
     if (L->mo.size() > 1) h += moHash(*L, L->key, false, graphId);
-  // --jobs: other workers' executions use the table at the same time. A slot is
-  // claimed by setting gen to searchGen | kBusy, then filled.
+  return h;
+}
+
+// Adds h to the graphs that the search found; true if it is there already.
+// --jobs: other workers' executions use the table at the same time. A slot is
+// claimed by setting gen to searchGen | kBusy, then filled.
+static bool recordFound(uint64_t h) {
   constexpr uint32_t kBusy = 1u << 31;
   for (size_t i = h % kFound, probe = 0, spins = 0; probe < 64;) {
     Found &f = found[i];
@@ -160,6 +165,8 @@ bool foundBefore() {
   }
   return false;
 }
+
+bool foundBefore() { return recordFound(graphHash()); }
 
 // Records the current state; true if it was explored before with at most
 // as many preemptions used.

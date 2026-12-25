@@ -34,7 +34,7 @@ static Obj onceObj(const void *o) { return {o, 1, "one-time initialization"}; }
 
 // The current thread uses the object at p. That races with its creation and
 // destruction, but not with other uses.
-static void touch(const void *p) { access((uintptr_t)p, 1, true, true, self->lastSrc); }
+static void touch(const void *p) { access((uintptr_t)p, 1, AtomicWrite, self->lastSrc); }
 
 [[noreturn, gnu::format(printf, 2, 3)]] static void undefined(const void *p, const char *fmt, ...) {
   char what[256];
@@ -105,7 +105,7 @@ static int waitFor(Obj o, const Patience &p) {
 }
 
 // The object at p is created or destroyed: a plain write.
-static void renew(const void *p) { access((uintptr_t)p, 1, true, false, self->lastSrc); }
+static void renew(const void *p) { access((uintptr_t)p, 1, PlainWrite, self->lastSrc); }
 static void destroy(const void *p) {
   for (WaitKind k : {WLock, WCond})
     for (Thread *t : waiters(k, p)) undefined(p, "destroys an object that T%d waits for", t->id);

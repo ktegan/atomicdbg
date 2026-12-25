@@ -79,7 +79,7 @@ static int alternatives(Alt (&alts)[kMaxThreads]) {
   // The next two cost a preemption. Without a bound each thread has its own
   // limit: how often in a row it did the same.
   auto affordable = [](int inARow) {
-    if (S->bound < 0 ? inARow < kSpinCap : preemptions < S->bound) return true;
+    if (S->bound < 0 ? inARow < kMaxContinued : preemptions < S->bound) return true;
     if (S->bound < 0) S->capped |= CapSpin;
     else S->boundHit = true;
     return false;
@@ -98,7 +98,7 @@ static int alternatives(Alt (&alts)[kMaxThreads]) {
 // Only spinning threads remain: lets each go round again. It is a livelock once
 // pure spinners have reread all their locations and nothing changed. With a
 // thread stopped at a failure, the others run only to keep the promises.
-// Spinners that change something then get kSpinCap rounds.
+// Spinners that change something then get kMaxContinued rounds.
 static void idleRound() {
   bool any = false, pure = true, fresh = false;
   for (int i = 0; i < nthreads; ++i)
@@ -107,11 +107,11 @@ static void idleRound() {
       pure &= sp.kind == Spin::Pure;
       fresh |= sp.idleRound();
     }
-  if (any && !pure && threadStopped() && ++idleRounds > kSpinCap) {
+  if (any && !pure && threadStopped() && ++idleRounds > kMaxContinued) {
     S->capped |= CapSpin;
     stuck();
   }
-  if (!any || (pure && !fresh && ++idleRounds > kSpinLimit)) stuck();
+  if (!any || (pure && !fresh && ++idleRounds > kIdleRounds)) stuck();
 }
 
 // Discards the execution if its state was explored before. Looks once per new

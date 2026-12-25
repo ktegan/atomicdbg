@@ -4,10 +4,12 @@
 
 namespace adbg {
 
+// Accesses in an adbg::RacyScope count as atomic: they race only with plain
+// ones.
+enum AccessKind : uint8_t { PlainRead, AtomicWrite, AtomicRead, PlainWrite, Free };
 // Checks [a, a+n) for conflicting accesses not ordered by happens-before, and
-// records this one. atomicKind: an atomic or racy-scope access. These race
-// only with plain ones. Returns whether another thread has touched the bytes.
-bool access(uintptr_t a, uint64_t n, bool write, bool atomicKind, const char *src);
+// records this one. Returns whether another thread has touched the bytes.
+bool access(uintptr_t a, uint64_t n, AccessKind kind, const char *src);
 // [a, a+n) was allocated: forgets all accesses to it.
 void newMemory(uintptr_t a, uint64_t n);
 // Forgets the locks, semaphores and once flags there (sync.cpp).

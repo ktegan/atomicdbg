@@ -84,10 +84,12 @@ void reportDeferred();
 void dropDeferred(); // for a certification
 bool threadStopped(); // some thread stopped at a deferred failure
 uint64_t deferredHash(uint64_t h);
-// Deferred races, when thread tid learns the clock `known` as of event `after`:
-// whether a later access of tid raced with one that is known now, and removal
-// of the races of tid's later accesses with known ones.
-bool racedWith(int tid, int after, const VC &known);
-void dropRaces(int tid, int after, const VC &known);
+// The next two: since event `after`, thread tid also knows the clock `known`.
+// Whether an access of tid since then has a deferred race with a later access
+// that `known` covers.
+bool racedWithKnown(int tid, int after, const VC &known);
+// Drops the deferred races of tid's accesses since then with earlier accesses
+// that `known` covers. Those now happen before them.
+void dropKnownRaces(int tid, int after, const VC &known);
 
 } // namespace adbg

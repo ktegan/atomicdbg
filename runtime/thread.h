@@ -98,8 +98,8 @@ struct Thread {
   uint32_t nallocs = 0;     // heap blocks allocated so far (see heapKey)
 
   // --model c++.
-  // The next event may depend on thread j's first dep.c[j] events, through sb
-  // and rf from writes already made. Locks and waits depend on all events.
+  // The next event may depend on thread j's events with an index below
+  // dep.c[j], through sb and rf from writes already made.
   VC dep;
   int lastInput = -1; // last event that may have brought in other threads' values (a read, lock, join...)
   int clearedEv = -1; // first read the promise analysis cleared, or join of a thread with one: no other

@@ -5,6 +5,7 @@
 #include "certify.h"
 #include "choice.h"
 #include "execution.h"
+#include "heap.h"
 #include "offers.h"
 #include "order.h"
 #include "sched.h"
@@ -35,7 +36,7 @@ int logEv(Event e) {
   ++t.nev;
   if (e.src) t.lastSrc = e.src;
   if (isInput(e.kind)) t.lastInput = id;
-  if (e.kind == EvLock || e.kind == EvPoll || e.kind == EvWait)
+  if (e.kind == EvLock || e.kind == EvPoll || e.kind == EvWait) // counts as depending on everything before it
     for (uint32_t &c : t.dep.c) c = id;
   if (e.kind == EvWrite || e.kind == EvUnlock || e.kind == EvNotify) markSpread();
   if (isAtomic(e.kind)) {
@@ -57,13 +58,13 @@ int logAtomic(EvKind kind, int order, const Loc &L, uint64_t value, const char *
 uint64_t mask(uint64_t v, int n) { return n >= 8 ? v : v & ((1ull << (8 * n)) - 1); }
 
 constexpr uint64_t kMaxAtomic = 256;
-static std::unordered_map<uint64_t, std::string> Blobs; // the bytes of larger values, by hash (the same in every execution)
+static std::unordered_map<uint64_t, std::string> Blobs; // the bytes of values larger than 8, by their hash
 
 uint64_t toVal(const void *p, uint64_t n) {
   uint64_t v = 0;
   if (n <= 8) { memcpy(&v, p, n); return v; }
   std::string b((const char *)p, n);
-  v = std::hash<std::string>()(b) | 1;
+  v = std::hash<std::string>()(b) | 1; // the same in every execution; 0 marks an empty slot in the shared table
   auto [it, fresh] = Blobs.try_emplace(v, b);
   WideVal *w = n <= kMaxPromised ? wideSlot(v) : nullptr;
   if ((!fresh && it->second != b) || (w && w->key && memcmp(w->bytes, p, n)))
@@ -102,17 +103,7 @@ const Loc *findLoc(uintptr_t a) {
   return it == Locs.end() ? nullptr : it->second;
 }
 
-struct Block {
-  uintptr_t end;
-  int tid;
-  uint32_t n;       // how many the thread had allocated before
-  int freedBy = -1; // thread
-};
-static std::map<uintptr_t, Block> Blocks; // by start
-
-// Whether an atomic location has held a pointer into [a, end), perhaps with a
-// tag in its upper bits or beside it.
-static bool pointerHeld(uintptr_t a, uintptr_t end) {
+bool pointerHeld(uintptr_t a, uintptr_t end) {
   auto into = [=](uint64_t v) { return (v & 0xffffffffffff) - a < end - a; };
   return std::any_of(W.begin(), W.end(), [&](const WriteRec &w) {
     if (into(w.val)) return true;
@@ -127,39 +118,12 @@ static bool pointerHeld(uintptr_t a, uintptr_t end) {
   });
 }
 
-void heapAllocated(uintptr_t a, uint64_t n) {
-  // The order in which threads free blocks decides which one an allocation
-  // gets, and the state hash does not have that order. It matters if an
-  // atomic has held a pointer to one of them.
-  bool byOther = false, held = false;
-  for (auto &[b, x] : Blocks)
-    if (x.freedBy >= 0 && x.end - b >= n) byOther |= x.freedBy != self->id, held = held || pointerHeld(b, x.end);
-  if (byOther && held) S->capped |= CapReuse;
-  auto old = Blocks.lower_bound(a), end = Blocks.lower_bound(a + n);
-  if (old != end) self->tell(heapKey(a));
-  Blocks.erase(old, end);
-  Blocks[a] = {a + n, self->id, self->nallocs++};
-}
-
-void heapFreed(uintptr_t a) {
-  if (auto it = Blocks.find(a); it != Blocks.end()) it->second.freedBy = self->id;
-}
-
-std::pair<uintptr_t, uintptr_t> heapBlock(uintptr_t a) {
-  auto it = Blocks.upper_bound(a);
-  if (it == Blocks.begin() || (--it)->second.end <= a) return {a, a};
-  return {it->first, it->second.end};
-}
-
-uint64_t heapBlockSize(uintptr_t a) {
-  auto it = Blocks.find(a);
-  return it == Blocks.end() ? 0 : it->second.end - a;
-}
-
-uint64_t heapKey(uintptr_t a) {
-  auto it = Blocks.upper_bound(a);
-  if (it == Blocks.begin() || (--it)->second.end <= a) return a;
-  return mix(mix(it->second.tid + 1, it->second.n), a - it->first);
+// Adds the value in memory as L's newest write, a non-atomic one. w: by whom.
+static void appendPlain(Loc &L, WriteRec w = {}) {
+  w.val = toVal((void *)L.addr, L.size);
+  w.plain = true;
+  L.mo.push_back(W.size());
+  W.push_back(w);
 }
 
 static Loc &newLoc(uintptr_t a, int n, bool racy) {
@@ -170,11 +134,7 @@ static Loc &newLoc(uintptr_t a, int n, bool racy) {
   L.key = heapKey(a);
   L.size = n;
   L.racy = racy;
-  WriteRec w;
-  w.val = toVal((void *)a, n);
-  w.plain = true;
-  L.mo.push_back(W.size());
-  W.push_back(w);
+  appendPlain(L);
   return L;
 }
 
@@ -182,24 +142,19 @@ static Loc &newLoc(uintptr_t a, int n, bool racy) {
 // nothing has synchronized through them, and memory holds their value.
 static void dropUnwritten(uintptr_t a, uint64_t n) {
   auto plain = [](int w) { return W[w].plain; };
-  for (Loc *o; (o = findOverlap(a, n)) && !o->racy && std::all_of(o->mo.begin(), o->mo.end(), plain);) {
+  while (Loc *o = findOverlap(a, n)) {
+    if (o->racy || !std::all_of(o->mo.begin(), o->mo.end(), plain)) return;
     noteUnpromised(*o, true);
     eraseLocs(o->addr, o->size);
   }
 }
 
-// Memory holds each location's newest value. If it does not, code that is not
-// instrumented has written there, such as strcpy or a system call. That value
-// is then the newest for every thread: an access in no order with the call is
-// reported where the call is.
-static Loc &refreshed(Loc &L) {
-  uint64_t v = toVal((void *)L.addr, L.size);
-  if (v == W[L.mo.back()].val) return L;
-  WriteRec w;
-  w.val = v;
-  w.plain = true;
-  L.mo.push_back(W.size());
-  W.push_back(w);
+// Memory holds each location's newest value, unless code that is not
+// instrumented wrote there (strcpy, a system call). Its value then becomes the
+// newest for every thread. Races with that code are reported at its call.
+static Loc &takeOutsideWrite(Loc &L) {
+  if (toVal((void *)L.addr, L.size) == W[L.mo.back()].val) return L;
+  appendPlain(L);
   progress();
   return L;
 }
@@ -207,7 +162,7 @@ static Loc &refreshed(Loc &L) {
 Loc &atomicLoc(uintptr_t a, uint64_t n, const char *src) {
   if (n > kMaxAtomic) fail(StError, src, "%lu-byte atomics are not supported", (unsigned long)n);
   auto it = Locs.find(a);
-  if (it != Locs.end() && it->second->size == (int)n && !it->second->racy) return refreshed(*it->second);
+  if (it != Locs.end() && it->second->size == (int)n && !it->second->racy) return takeOutsideWrite(*it->second);
   dropUnwritten(a, n);
   if (Loc *o = findOverlap(a, n))
     fail(StError, src, "atomic access to %s (%lu bytes) overlaps %s location %s (%d bytes); mixed-size access is not supported",
@@ -223,11 +178,11 @@ Loc &racyUnit(uintptr_t b, const char *src) {
   auto it = Locs.lower_bound(overlapFrom(lo));
   for (; it != Locs.end() && it->first < hi; ++it) {
     Loc &L = *it->second;
-    uintptr_t s = L.addr, e = L.addr + L.size;
-    if (e <= lo) continue;
-    if (L.racy && b >= s && b < e) return refreshed(L);
-    if (L.racy) { if (e <= b) lo = std::max(lo, e); else hi = std::min(hi, s); continue; }
-    if (b >= s && b < e) fail(StError, src, "racy-scope access to %s overlaps atomic %s", symbolize(b).c_str(), symbolize(s).c_str());
+    uintptr_t s = L.addr, e = s + L.size;
+    if (b >= s && b < e) {
+      if (L.racy) return takeOutsideWrite(L);
+      fail(StError, src, "racy-scope access to %s overlaps atomic %s", symbolize(b).c_str(), symbolize(s).c_str());
+    }
     if (e <= b) lo = std::max(lo, e); else hi = std::min(hi, s);
   }
   return newLoc(lo, hi - lo, true);
@@ -240,12 +195,13 @@ int pos(const Loc &L, int w) {
   return 0;
 }
 
-static bool hbW(const WriteRec &w, const Thread &t) { return w.tid < 0 || t.vc.c[w.tid] >= w.clk; }
+// Whether write w happens before what t does next.
+static bool happensBefore(const WriteRec &w, const Thread &t) { return w.tid < 0 || t.vc.c[w.tid] >= w.clk; }
 
-int lowBound(const Loc &L, const Thread &t) {
+int oldestReadable(const Loc &L, const Thread &t) {
   int lo = 0;
   for (int i = L.mo.size() - 1; i > 0; --i)
-    if (hbW(W[L.mo[i]], t)) { lo = i; break; }
+    if (happensBefore(W[L.mo[i]], t)) { lo = i; break; }
   for (const ReadRec &r : L.reads)
     if (t.vc.c[r.tid] >= r.clk)
       for (int i = L.mo.size() - 1; i > lo; --i)
@@ -256,7 +212,7 @@ int lowBound(const Loc &L, const Thread &t) {
 std::vector<int> candidates(const Loc &L, const ReadUse &use, const char *src) {
   Thread &t = *self;
   t.observe();
-  int newest = L.mo.size() - 1, lo = lowBound(L, t);
+  int newest = L.mo.size() - 1, lo = oldestReadable(L, t);
   if (use.atLeast >= 0) lo = std::max(lo, pos(L, use.atLeast));
   std::vector<int> c;
   for (int i = newest; i >= lo; --i)
@@ -288,6 +244,7 @@ void applyRead(int ev, int w) {
     t.pendAcq.join(wr.msg);
     if (wr.relEv >= 0) t.pendRelEv = wr.relEv;
   }
+  // A later read at the same clock replaces the earlier one.
   if (!L.reads.empty() && L.reads.back().tid == t.id && L.reads.back().clk == t.clock()) L.reads.back().w = w;
   else L.reads.push_back({t.id, t.clock(), w});
   t.spin.read(L.addr, wr.val, e.src, w, e.stale);
@@ -296,7 +253,7 @@ void applyRead(int ev, int w) {
 // Chooses the index in L.mo for a new write. rmw: the open promise that the
 // write's RMW read, or null.
 static int choosePlace(Loc &L, const EarlierPromises &earlier, const Promise *rmw) {
-  int n = L.mo.size(), lo = lowBound(L, *self), hi = rmw && rmw->high >= 0 ? pos(L, rmw->high) : n;
+  int n = L.mo.size(), lo = oldestReadable(L, *self), hi = rmw && rmw->high >= 0 ? pos(L, rmw->high) : n;
   std::vector<int> places;
   for (int q = hi; q > lo; --q)
     if ((q == n || !W[L.mo[q - 1]].rmwTaken) && earlier.mayWriteAt(q)) places.push_back(q);
@@ -360,7 +317,6 @@ void opDone() {
   if (kept) promisesKept();
 }
 
-// Plain writes to bytes of a modelled location become non-atomic writes in its history.
 void plainWriteLocs(uintptr_t a, uint64_t n, int ev) {
   if (Locs.empty()) return;
   auto it = Locs.lower_bound(overlapFrom(a));
@@ -370,11 +326,8 @@ void plainWriteLocs(uintptr_t a, uint64_t n, int ev) {
     WriteRec w;
     w.tid = self->id;
     w.clk = self->clock();
-    w.val = toVal((void *)L.addr, L.size); // real memory already holds the new bytes
     w.ev = ev;
-    w.plain = true;
-    W.push_back(w);
-    L.mo.push_back(W.size() - 1);
+    appendPlain(L, w);
     progress();
   }
 }
@@ -384,23 +337,19 @@ void eraseLocs(uintptr_t a, uint64_t n) {
   while (it != Locs.end() && it->first < a + n) it = Locs.erase(it);
 }
 
-// A load that overlaps atomic locations of other sizes reads the newest value
-// of each. For example, std::shared_ptr reads both counts at once. All bytes
-// are then from one instant. Bytes in no atomic location come from memory.
-// False if there is no such overlap.
 bool mixedLoad(uintptr_t a, uint64_t n, int order, void *out, const char *src) {
   auto it = Locs.find(a);
   if (n > 8 || (it != Locs.end() && it->second->size == (int)n && !it->second->racy)) return false;
   dropUnwritten(a, n);
   Loc *o = findOverlap(a, n);
   if (!o || o->racy) return false;
-  access(a, n, false, true, src);
+  access(a, n, AtomicRead, src);
   self->observe();
   for (it = Locs.lower_bound(overlapFrom(a)); it != Locs.end() && it->first < a + n; ++it) {
     Loc &L = *it->second;
     if (L.addr + L.size <= a || L.racy) continue;
     int w = L.mo.back();
-    if (lowBound(L, *self) < (int)L.mo.size() - 1) S->capped |= CapMixed;
+    if (oldestReadable(L, *self) < (int)L.mo.size() - 1) S->capped |= CapMixed;
     applyRead(logAtomic(EvLoad, order, L, W[w].val, src), w);
     L.reads.back().mixed = true;
     opDone();

@@ -88,7 +88,8 @@ bool raceIgnored(const char *src, const char *earlier) {
 }
 
 // ---------------------------------------------------------------- the end
-static void finalize() {
+// Sets Event::moNext from the modification orders.
+static void linkWrites() {
   for (Loc *L : AllLocs) {
     int prev = -1;
     for (int w : L->mo) {
@@ -98,28 +99,29 @@ static void finalize() {
       prev = ev;
     }
   }
-  S->nlocs = std::min<uint32_t>(AllLocs.size(), kMaxLocs);
-  for (uint32_t i = 0; i < S->nlocs; ++i) {
-    LocInfo &li = S->locs[i];
-    li.addr = AllLocs[i]->addr;
-    li.size = AllLocs[i]->size;
-    li.racy = AllLocs[i]->racy;
-    snprintf(li.name, sizeof li.name, "%s", symbolize(AllLocs[i]->addr).c_str());
-  }
-  // Plain accesses, mutexes and condition variables get entries too, so the
-  // parent can name them.
-  std::unordered_map<uintptr_t, int> plain;
+}
+
+// Fills S->locs, so that the explorer can name what the events access: the
+// atomic locations, then the memory, mutexes and condition variables of the
+// other events.
+static void nameLocations() {
+  S->nlocs = 0;
+  auto add = [](uintptr_t addr, uint64_t size, bool racy) {
+    LocInfo &li = S->locs[S->nlocs++];
+    li = {};
+    li.addr = addr;
+    li.size = size;
+    li.racy = racy;
+    snprintf(li.name, sizeof li.name, "%s", symbolize(addr).c_str());
+  };
+  for (const Loc *L : AllLocs)
+    if (S->nlocs < kMaxLocs) add(L->addr, L->size, L->racy);
+  std::unordered_map<uintptr_t, int> others;
   for (uint32_t i = 0; i < S->nevents; ++i) {
     Event &e = S->events[i];
     if (e.loc >= 0 || !e.addr || S->nlocs >= kMaxLocs) continue;
-    auto [it, fresh] = plain.try_emplace(e.addr, S->nlocs);
-    if (fresh) {
-      LocInfo &li = S->locs[S->nlocs++];
-      li = {};
-      li.addr = e.addr;
-      li.size = e.size;
-      snprintf(li.name, sizeof li.name, "%s", symbolize(e.addr).c_str());
-    }
+    auto [it, fresh] = others.try_emplace(e.addr, S->nlocs);
+    if (fresh) add(e.addr, e.size, false);
     e.loc = it->second;
   }
 }
@@ -147,7 +149,8 @@ void end(Status st, const char *msg, const char *src) {
   S->status = st;
   S->failSrc = src;
   snprintf(S->msg, sizeof S->msg, "%s", msg);
-  finalize();
+  linkWrites();
+  nameLocations();
   // The report code below must not reach the runtime's interposed functions
   // (its function-local statics would run the scheduler).
   g_active = false;
@@ -242,13 +245,13 @@ uint64_t deferredHash(uint64_t h) {
   return h;
 }
 
-bool racedWith(int tid, int after, const VC &known) {
+bool racedWithKnown(int tid, int after, const VC &known) {
   return std::any_of(deferred.begin(), deferred.end(), [&](const Failure &f) {
     return f.st == StRace && f.with.tid == tid && f.with.ev > after && known.c[f.tid] >= f.clk;
   });
 }
 
-void dropRaces(int tid, int after, const VC &known) {
+void dropKnownRaces(int tid, int after, const VC &known) {
   std::erase_if(deferred, [&](const Failure &f) {
     return f.st == StRace && f.tid == tid && f.ev > after && known.c[f.with.tid] >= f.with.clk;
   });

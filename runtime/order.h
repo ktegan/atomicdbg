@@ -10,8 +10,8 @@ namespace adbg {
 void checkOrders(const AOp &last, bool kept);
 
 // Earlier operations changed: a read got a later write, or happens-before
-// grew. The next checkOrders looks at the whole execution again. sc: also at
-// the seq_cst order.
+// grew. The next checkOrders looks at the whole execution again. sc: the change
+// may affect the seq_cst order too.
 void ordersChanged(bool sc);
 
 } // namespace adbg

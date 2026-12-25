@@ -8,6 +8,33 @@
 
 namespace adbg {
 
+using Edges = std::vector<std::vector<int>>; // by node: the nodes that come after it
+
+static bool cyclic(const Edges &adj) {
+  std::vector<uint8_t> color(adj.size());
+  std::vector<std::pair<int, size_t>> stack;
+  for (size_t r = 0; r < adj.size(); ++r) {
+    if (color[r]) continue;
+    stack.push_back({r, 0});
+    color[r] = 1;
+    while (!stack.empty()) {
+      auto &[v, k] = stack.back();
+      if (k == adj[v].size()) { color[v] = 2; stack.pop_back(); continue; }
+      int w = adj[v][k++];
+      if (color[w] == 1) return true;
+      if (!color[w]) { color[w] = 1; stack.push_back({w, 0}); }
+    }
+  }
+  return false;
+}
+
+// Each write's position in L.mo.
+static std::unordered_map<int, int> positions(const Loc &L) {
+  std::unordered_map<int, int> r;
+  for (size_t i = 0; i < L.mo.size(); ++i) r[L.mo[i]] = i;
+  return r;
+}
+
 // ---------------------------------------------------------------- seq_cst
 //
 // C++20 [atomics.order] requires a single total order S over seq_cst
@@ -29,22 +56,27 @@ static bool hbOp(const AOp &a, const AOp &b) {
   return a.tid == b.tid ? a.ev < b.ev : b.post.c[a.tid] >= a.pre.c[a.tid];
 }
 
-static bool cyclic(const std::vector<std::vector<int>> &adj);
+struct ScGraph {
+  const int n = Ops.size();
+  Edges adj = Edges(3 * n);
+  std::vector<int> sc[kMaxThreads], fences[kMaxThreads]; // seq_cst operations, and the fences among them
+  int src(int i) const { return n + i; }
+  int dst(int i) const { return 2 * n + i; }
 
-static bool scCyclic() {
-  int n = Ops.size();
-  std::vector<std::vector<int>> adj(3 * n);
-  auto src = [&](int i) { return n + i; };
-  auto dst = [&](int i) { return 2 * n + i; };
-  std::vector<int> sc[kMaxThreads], fences[kMaxThreads];
-  for (int i = 0; i < n; ++i)
-    if (Ops[i].sc) (Ops[i].fence ? fences : sc)[Ops[i].tid].push_back(i);
-  for (int t = 0; t < nthreads; ++t) { // fences take part in sb and shb too
-    sc[t].insert(sc[t].end(), fences[t].begin(), fences[t].end());
-    std::sort(sc[t].begin(), sc[t].end());
+  ScGraph() {
+    for (int i = 0; i < n; ++i) {
+      if (Ops[i].sc) sc[Ops[i].tid].push_back(i);
+      if (Ops[i].sc && Ops[i].fence) fences[Ops[i].tid].push_back(i);
+    }
   }
-  // Strongly happens before: A sb D, or A sb B hb C sb D. The latest A of
-  // each other thread suffices.
+  void addHappensBefore();
+  void addCoherence();
+  void addAccessesAndFences();
+};
+
+// Strongly happens before: A sb D, or A sb B hb C sb D. The latest A of each
+// other thread suffices.
+void ScGraph::addHappensBefore() {
   for (int t = 0; t < nthreads; ++t)
     for (size_t k = 0; k < sc[t].size(); ++k) {
       const AOp &d = Ops[sc[t][k]];
@@ -55,15 +87,17 @@ static bool scCyclic() {
         if (it != sc[u].begin()) adj[*(it - 1)].push_back(sc[t][k]);
       }
     }
-  // Coherence order: a write (or RMW) at mo position p has key 2p, and a read
-  // of it has key 2p+1. A is coherence-ordered before B iff key(A) < key(B).
+}
+
+// Coherence order: a write (or RMW) at mo position p has key 2p, and a read of
+// it has key 2p+1. A is coherence-ordered before B iff key(A) < key(B).
+void ScGraph::addCoherence() {
   for (Loc *L : AllLocs) {
     std::vector<int> ops; // without loads of open promises
     for (int i : L->ops)
       if (Ops[i].rw >= 0 || Ops[i].ww >= 0) ops.push_back(i);
     if (ops.empty()) continue;
-    std::unordered_map<int, int> mpos;
-    for (size_t i = 0; i < L->mo.size(); ++i) mpos[L->mo[i]] = i;
+    auto mpos = positions(*L);
     std::vector<int> key, levels;
     for (int i : ops) {
       const AOp &o = Ops[i];
@@ -81,6 +115,11 @@ static bool scCyclic() {
       if (g + 1 < levels.size()) adj[src(ops[k])].push_back(v0 + g + 1);
     }
   }
+}
+
+// Links each access's helper nodes to the access itself if it is seq_cst, and
+// to the fences around it.
+void ScGraph::addAccessesAndFences() {
   for (int i = 0; i < n; ++i) {
     const AOp &o = Ops[i];
     if (o.fence) continue;
@@ -93,25 +132,14 @@ static bool scCyclic() {
       if (y != f.end()) adj[dst(i)].push_back(*y);
     }
   }
-  return cyclic(adj);
 }
 
-static bool cyclic(const std::vector<std::vector<int>> &adj) {
-  std::vector<uint8_t> color(adj.size());
-  std::vector<std::pair<int, size_t>> stack;
-  for (size_t r = 0; r < adj.size(); ++r) {
-    if (color[r]) continue;
-    stack.push_back({r, 0});
-    color[r] = 1;
-    while (!stack.empty()) {
-      auto &[v, k] = stack.back();
-      if (k == adj[v].size()) { color[v] = 2; stack.pop_back(); continue; }
-      int w = adj[v][k++];
-      if (color[w] == 1) return true;
-      if (!color[w]) { color[w] = 1; stack.push_back({w, 0}); }
-    }
-  }
-  return false;
+static bool scCyclic() {
+  ScGraph g;
+  g.addHappensBefore();
+  g.addCoherence();
+  g.addAccessesAndFences();
+  return cyclic(g.adj);
 }
 
 // ---------------------------------------------------------------- --model mca
@@ -140,25 +168,42 @@ static bool cyclic(const std::vector<std::vector<int>> &adj) {
 // follows the read, and release what precedes the write. Nothing orders later
 // operations after the write. Single-instruction RMWs (x86 locked
 // instructions, RISC-V AMOs) are one point.
-static bool mcaCyclic() {
-  int n = Ops.size();
-  std::vector<std::vector<int>> adj(n);
-  auto node = [&] { adj.emplace_back(); return (int)adj.size() - 1; };
-  // Chains carry order forward linearly: feed adds a source, take a target.
-  auto feed = [&](int &chain, int src) {
+struct McaGraph {
+  const int n = Ops.size();
+  Edges adj = Edges(n);
+  std::vector<int> byThread[kMaxThreads]; // operations
+  std::vector<int> writeNode = std::vector<int>(n); // by operation: the node of its write
+
+  McaGraph() {
+    for (int i = 0; i < n; ++i) {
+      byThread[Ops[i].tid].push_back(i);
+      bool pair = S->events[Ops[i].ev].pair;
+      writeNode[i] = pair ? node() : i;
+      if (pair) adj[i].push_back(writeNode[i]);
+    }
+  }
+  int node() {
+    adj.emplace_back();
+    return (int)adj.size() - 1;
+  }
+  // A chain of nodes carries order forward linearly. It is named by its last
+  // node, or -1. feed: what takes from it later comes after src.
+  void feed(int &chain, int src) {
     int c = node();
     if (chain >= 0) adj[chain].push_back(c);
     adj[src].push_back(c);
     chain = c;
-  };
-  auto take = [&](int chain, int dst) { if (chain >= 0) adj[chain].push_back(dst); };
-  std::vector<int> byThread[kMaxThreads], wn(n); // wn: the node of an operation's write
-  for (int i = 0; i < n; ++i) {
-    byThread[Ops[i].tid].push_back(i);
-    bool pair = S->events[Ops[i].ev].pair;
-    wn[i] = pair ? node() : i;
-    if (pair) adj[i].push_back(wn[i]);
   }
+  void take(int chain, int dst) {
+    if (chain >= 0) adj[chain].push_back(dst);
+  }
+  void addProgramOrder();
+  void addHappensBefore();
+  void addCommunication();
+};
+
+// What the compiler must keep.
+void McaGraph::addProgramOrder() {
   for (int t = 0; t < nthreads; ++t) {
     int afterAcq = -1, reads = -1, beforeRel = -1, afterRelFence = -1, sc = -1;
     std::unordered_map<Loc *, int> last;
@@ -167,7 +212,7 @@ static bool mcaCyclic() {
       bool acq = isAcq(o.order), rel = isRel(o.order);
       if (o.sc) {
         if (sc >= 0) adj[sc].push_back(i);
-        sc = wn[i];
+        sc = writeNode[i];
       }
       if (o.fence) {
         if (o.sc) { take(beforeRel, i); feed(afterAcq, i); continue; }
@@ -181,19 +226,22 @@ static bool mcaCyclic() {
       }
       bool r = o.kind != EvStore, w = o.kind == EvStore || o.kind == EvRmw;
       take(afterAcq, i);
-      if (w && rel) take(beforeRel, wn[i]);
-      if (w) take(afterRelFence, wn[i]);
+      if (w && rel) take(beforeRel, writeNode[i]);
+      if (w) take(afterRelFence, writeNode[i]);
       if (r && acq) feed(afterAcq, i);
       if (r) feed(reads, i);
-      feed(beforeRel, wn[i]);
-      auto [it, fresh] = last.emplace(o.L, wn[i]);
-      if (!fresh) { adj[it->second].push_back(i); it->second = wn[i]; }
+      feed(beforeRel, writeNode[i]);
+      auto [it, fresh] = last.emplace(o.L, writeNode[i]);
+      if (!fresh) { adj[it->second].push_back(i); it->second = writeNode[i]; }
     }
   }
-  // Happens-before from thread u goes through a chain of nodes H(u, k).
-  // Operations of u with clock k feed H(u, k), which reaches H(u, k+1) and so
-  // on. An operation of another thread that knows clock k of u takes from H(u,
-  // k).
+}
+
+// Happens-before from thread u goes through a chain of nodes H(u, k).
+// Operations of u with clock k feed H(u, k), which reaches H(u, k+1) and so
+// on. An operation of another thread that knows clock k of u takes from
+// H(u, k).
+void McaGraph::addHappensBefore() {
   for (int u = 0; u < nthreads; ++u) {
     std::map<uint32_t, int> h;
     for (int i : byThread[u])
@@ -205,7 +253,7 @@ static bool mcaCyclic() {
       prev = x;
     }
     for (int i : byThread[u])
-      if (!Ops[i].fence) adj[wn[i]].push_back(h[Ops[i].pre.c[u]]);
+      if (!Ops[i].fence) adj[writeNode[i]].push_back(h[Ops[i].pre.c[u]]);
     if (h.empty()) continue;
     for (int i = 0; i < n; ++i) {
       if (Ops[i].tid == u || Ops[i].fence) continue;
@@ -213,7 +261,10 @@ static bool mcaCyclic() {
       if (it != h.begin()) adj[std::prev(it)->second].push_back(i);
     }
   }
-  // Reads-from between threads, modification order and from-reads.
+}
+
+// Reads-from between threads, modification order and from-reads.
+void McaGraph::addCommunication() {
   std::vector<int> opOf(W.size(), -1), frTo(W.size(), -1);
   for (int i = 0; i < n; ++i)
     if (Ops[i].ww >= 0) opOf[Ops[i].ww] = i;
@@ -223,7 +274,7 @@ static bool mcaCyclic() {
       int w = L->mo[p];
       frTo[w] = next;
       if (opOf[w] >= 0) {
-        if (next >= 0) adj[wn[opOf[w]]].push_back(wn[next]);
+        if (next >= 0) adj[writeNode[opOf[w]]].push_back(writeNode[next]);
         next = opOf[w];
       }
     }
@@ -232,10 +283,17 @@ static bool mcaCyclic() {
     const AOp &o = Ops[i];
     if (o.rw < 0) continue; // a promise not kept yet
     int w = opOf[o.rw], f = frTo[o.ww >= 0 ? o.ww : o.rw];
-    if (w >= 0 && Ops[w].tid != o.tid) adj[wn[w]].push_back(i);
-    if (f >= 0) adj[i].push_back(wn[f]);
+    if (w >= 0 && Ops[w].tid != o.tid) adj[writeNode[w]].push_back(i);
+    if (f >= 0) adj[i].push_back(writeNode[f]);
   }
-  return cyclic(adj);
+}
+
+static bool mcaCyclic() {
+  McaGraph g;
+  g.addProgramOrder();
+  g.addHappensBefore();
+  g.addCommunication();
+  return cyclic(g.adj);
 }
 
 // C++20 [intro.races] coherence (write-write, write-read, read-write and
@@ -245,8 +303,7 @@ static bool mcaCyclic() {
 // Reads of one write share a key.
 static bool incoherent() {
   for (Loc *L : AllLocs) {
-    std::unordered_map<int, int> mpos;
-    for (size_t i = 0; i < L->mo.size(); ++i) mpos[L->mo[i]] = i;
+    auto mpos = positions(*L);
     std::vector<int> ops[kMaxThreads], last[kMaxThreads]; // per thread: ops, prefix max of last keys
     for (int i : L->ops) {
       const AOp &o = Ops[i];

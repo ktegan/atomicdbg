@@ -1,0 +1,21 @@
+// The heap blocks that the test allocated.
+#pragma once
+#include <cstdint>
+#include <utility>
+
+namespace adbg {
+
+// The current thread allocated [a, a+n). Freed blocks are remembered until a
+// new one overlaps them.
+void heapAllocated(uintptr_t a, uint64_t n);
+void heapFreed(uintptr_t a); // by the current thread
+// The bounds of the block that contains a, or {a, a} if there is none.
+std::pair<uintptr_t, uintptr_t> heapBlock(uintptr_t a);
+// The size of the block that starts at a, or 0 if the test did not allocate it.
+uint64_t heapBlockSize(uintptr_t a);
+// Identity of address a in execution graphs. An address in a heap block is
+// named by the allocating thread, its count of allocations and the offset. The
+// address itself depends on the order in which threads allocated.
+uint64_t heapKey(uintptr_t a);
+
+} // namespace adbg

@@ -64,9 +64,8 @@ extern std::map<uintptr_t, Loc *> Locs; // live locations by address
 extern std::vector<Loc *> AllLocs;      // including freed ones
 
 // ---------------------------------------------------------------- events
-// Appends an event of the current thread and returns its index. e: what is
-// particular to it. The thread, and the location of an atomic operation, are
-// filled in.
+// Appends event e of the current thread and returns its index. Fills in e.tid.
+// An atomic operation or fence also gets an entry in Ops.
 int logEv(Event e);
 // The same for an atomic operation on L.
 int logAtomic(EvKind kind, int order, const Loc &L, uint64_t value, const char *src);
@@ -80,20 +79,6 @@ void fromVal(void *out, uint64_t v, uint64_t n);
 // Whether a promise may give value v of n bytes: its bytes are known.
 bool promisable(uint64_t v, uint64_t n);
 
-// ---------------------------------------------------------------- heap blocks
-// The current thread allocated [a, a+n). Freed blocks are remembered until a
-// new one overlaps them.
-void heapAllocated(uintptr_t a, uint64_t n);
-void heapFreed(uintptr_t a); // by the current thread
-// The bounds of the block that contains a, or {a, a} if there is none.
-std::pair<uintptr_t, uintptr_t> heapBlock(uintptr_t a);
-// The size of the block that starts at a, or 0 if the test did not allocate it.
-uint64_t heapBlockSize(uintptr_t a);
-// Identity of address a in execution graphs. An address in a heap block is
-// named by the allocating thread, its count of allocations and the offset. The
-// address itself depends on the order in which threads allocated.
-uint64_t heapKey(uintptr_t a);
-
 // ---------------------------------------------------------------- locations
 // The location of an atomic access, made on first use. An access that
 // overlaps a location of another size is an error.
@@ -105,10 +90,15 @@ const Loc *findLoc(uintptr_t a);
 // Forgets the locations in [a, a+n): the memory is freed or new.
 void eraseLocs(uintptr_t a, uint64_t n);
 
+// Whether an atomic location has held a pointer into [a, end), perhaps with a
+// tag in its upper bits or beside it.
+bool pointerHeld(uintptr_t a, uintptr_t end);
+
 // The position of write w in L.mo.
 int pos(const Loc &L, int w);
-// The oldest mo position thread t may still read. It must write after it.
-int lowBound(const Loc &L, const Thread &t);
+// The oldest position in L.mo that thread t may still read. Its next write
+// goes after that one.
+int oldestReadable(const Loc &L, const Thread &t);
 
 // ---------------------------------------------------------------- reads and writes
 // What an atomic access does with the value it reads.
@@ -142,10 +132,12 @@ int insertWrite(int ev, Place at = {});
 // discards it if it is not allowed.
 void opDone();
 
-// A load that overlaps atomic locations of other sizes; false if there is no
-// such overlap.
+// A load that overlaps atomic locations of other sizes, as std::shared_ptr
+// reads both counts at once. It reads the newest value of each. Bytes in no
+// atomic location come from memory. False if there is no such overlap.
 bool mixedLoad(uintptr_t a, uint64_t n, int order, void *out, const char *src);
-// A plain write to bytes of atomic locations, already in memory, as event ev.
+// A plain write to bytes of atomic locations, already in memory, as event ev:
+// a non-atomic write in their histories.
 void plainWriteLocs(uintptr_t a, uint64_t n, int ev);
 
 } // namespace adbg

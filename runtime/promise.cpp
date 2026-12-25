@@ -71,29 +71,29 @@ void checkKeepable() {
     // A thread that has seen p's upper bound, or a later write, writes after it (coherence).
     for (int u = 0; u < nthreads && live && !can; ++u)
       can = mayWrite(u, p.rd[0].tid, p.rd[0].clk) && (!(p.cannot >> u & 1) || maySpawn(u)) &&
-            !(p.high >= 0 && lowBound(*p.L, *T[u]) >= pos(*p.L, p.high));
+            !(p.high >= 0 && oldestReadable(*p.L, *T[u]) >= pos(*p.L, p.high));
     if (!can) discard("a promised value can no longer be written");
   }
 }
 
 EarlierPromises::EarlierPromises(Loc &L) : L(L) {
   for (size_t i = 0; i < Promises.size(); ++i)
-    if (Promises[i].L == &L && self->vc.c[Promises[i].rd[0].tid] >= Promises[i].rd[0].clk) H.push_back(i);
+    if (Promises[i].L == &L && self->vc.c[Promises[i].rd[0].tid] >= Promises[i].rd[0].clk) earlier.push_back(i);
 }
 
 bool EarlierPromises::mayRead(int w) const {
-  return std::none_of(H.begin(), H.end(), [&](int i) {
+  return std::none_of(earlier.begin(), earlier.end(), [&](int i) {
     const Promise &p = Promises[i];
     return pos(L, w) <= pos(L, p.low) || (p.adj && pos(L, w) < pos(L, p.high));
   });
 }
 
 bool EarlierPromises::mayWriteAt(int q) const {
-  return std::none_of(H.begin(), H.end(), [&](int i) { return q <= pos(L, Promises[i].adj ? Promises[i].high : Promises[i].low); });
+  return std::none_of(earlier.begin(), earlier.end(), [&](int i) { return q <= pos(L, Promises[i].adj ? Promises[i].high : Promises[i].low); });
 }
 
 void EarlierPromises::precede(int w) const {
-  for (int i : H)
+  for (int i : earlier)
     if (Promises[i].high < 0 || pos(L, w) < pos(L, Promises[i].high)) Promises[i].high = w;
 }
 
@@ -107,43 +107,43 @@ static bool precedes(int b, const Promise &a) {
   return false;
 }
 
-// The promises in H that the access may read too: ones whose write can still
-// follow what the access must see and every other promise in H. An access that
-// writes also needs it unread by RMWs.
+// The earlier promises that the access may read too. The promised write must
+// still be able to follow all that the access must see, and every other
+// earlier promise. If the access writes, no RMW may have read it.
 std::vector<int> EarlierPromises::joinable(const ReadUse &use) const {
-  std::vector<int> J;
-  if (!use.mayTakePromise) return J;
-  for (int k : H) {
+  std::vector<int> r;
+  if (!use.mayTakePromise) return r;
+  for (int k : earlier) {
     const Promise &p = Promises[k];
-    if ((use.writes(p.val) && p.adj) || (p.high >= 0 && lowBound(L, *self) >= pos(L, p.high))) continue;
-    if (std::any_of(H.begin(), H.end(), [&](int j) { return j != k && precedes(p.id, Promises[j]); })) continue;
-    J.push_back(k);
+    if ((use.writes(p.val) && p.adj) || (p.high >= 0 && oldestReadable(L, *self) >= pos(L, p.high))) continue;
+    if (std::any_of(earlier.begin(), earlier.end(), [&](int j) { return j != k && precedes(p.id, Promises[j]); })) continue;
+    r.push_back(k);
   }
   // Promised values count as stale ones: a thread reads at most
   // --stale-repeat of either in a row.
-  if (!J.empty() && !self->spin.mayReadStale(L.addr)) S->capped |= CapStale, J.clear();
-  return J;
+  if (!r.empty() && !self->spin.mayReadStale(L.addr)) S->capped |= CapStale, r.clear();
+  return r;
 }
 
 std::vector<PromisedValue> EarlierPromises::values(const std::vector<int> &c, const ReadUse &use) const {
-  auto J = joinable(use);
+  auto joined = joinable(use);
   std::vector<uint64_t> known;
   // A write taken by an RMW can only be read without writing: a promise may still give its value.
   for (int w : c)
     if (!use.writes(W[w].val) || !W[w].rmwTaken) known.push_back(W[w].val);
-  for (int j : J) known.push_back(Promises[j].val);
+  for (int j : joined) known.push_back(Promises[j].val);
   std::vector<PromisedValue> r;
   if (use.mayTakePromise)
-    for (uint64_t v : offeredVals(L, self->spin.mayReadStale(L.addr) && (int)H.size() < O.staleRepeat, known)) r.push_back({v, -1});
-  for (int j : J) r.push_back({Promises[j].val, j});
+    for (uint64_t v : offeredVals(L, self->spin.mayReadStale(L.addr) && (int)earlier.size() < O.staleRepeat, known)) r.push_back({v, -1});
+  for (int j : joined) r.push_back({Promises[j].val, j});
   return r;
 }
 
 int EarlierPromises::read(const PromisedValue &v, int ev) const {
   Thread &t = *self;
-  int low = L.mo[lowBound(L, t)], k = v.promise;
+  int low = L.mo[oldestReadable(L, t)], k = v.promise;
   Reader r{t.id, t.clock(), ev, (int)Ops.size() - 1, t.op};
-  bool fresh = k < 0; // a new promise's write is newer than those of H; a joined one's may equal them
+  bool fresh = k < 0; // a new promise's write is newer than the earlier ones'; a joined one's may equal them
   if (fresh) {
     k = Promises.size();
     Promises.push_back({nextPromise++, &L, v.val, {r}, low});
@@ -151,7 +151,7 @@ int EarlierPromises::read(const PromisedValue &v, int ev) const {
     Promises[k].rd.push_back(r);
     if (pos(L, low) > pos(L, Promises[k].low)) Promises[k].low = low;
   }
-  for (int j : H)
+  for (int j : earlier)
     if (j != k) Promises[k].before.push_back({Promises[j].id, fresh});
   t.spin.readPromised(L.addr, v.val, S->events[ev].src);
   if (fresh) certifyNew(Promises[k]);
@@ -212,35 +212,38 @@ static bool ownRelease(const WriteRec &w, const Promise &p) {
   return w.relEv > p.rd[0].ev && S->events[w.relEv].tid == w.tid;
 }
 
-// A write executed only now releases msg (from event relEv). Thread tid
-// acquired it earlier, at event `at` (a read or acquire fence). This patches
-// the clocks of what tid did since. That is exact only if tid passed nothing
-// on since. Its plain accesses since must not race with what now happens
-// before them, because they would have seen it. Coherence is checked once all
-// promises are kept (see incoherent).
-static bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
-  // A release after `at` would happen before what the thread ran since. The
-  // runtime does not see all of that, for example the end of a stack frame.
-  // The search reaches the execution by running the release first instead. A
-  // release is never promised, as in the promising semantics, so the cycle
-  // then needs a promise at another read.
+// Thread tid read a promised value and acquired it at event `at` (the read or
+// a later fence). The write that keeps the promise releases msg, from event
+// relEv. Whether tid's clocks can still be corrected for that. They cannot if
+//  * the release came after `at`. It would happen before what tid ran since,
+//    and the runtime does not see all of that, for example the end of a stack
+//    frame. The search reaches that execution by running the release first;
+//  * tid has passed its old clock on since;
+//  * tid's plain access since `at` raced with a later one that now happens
+//    before it: tid would have seen that one.
+// Coherence is checked once all promises are kept (see incoherent).
+static bool canSyncLate(int tid, int at, const VC &msg, int relEv) {
   if (relEv > at) return false;
-  Thread &t = *T[tid];
   for (uint32_t e = at + 1; e < S->nevents; ++e) {
     const Event &E = S->events[e];
     if (E.tid != tid) continue;
     bool rel = (E.kind == EvStore || E.kind == EvRmw || E.kind == EvFence) && isRel(E.order);
-    if (rel || E.kind == EvUnlock || E.kind == EvSpawn || E.kind == EvNotify || E.kind == EvWait || (E.kind == EvEnd && t.joined))
+    if (rel || E.kind == EvUnlock || E.kind == EvSpawn || E.kind == EvNotify || E.kind == EvWait || (E.kind == EvEnd && T[tid]->joined))
       return false;
   }
-  if (racedWith(tid, at, msg)) return false;
+  if (racedWithKnown(tid, at, msg)) return false;
   // An acq_rel fence or RMW at `at` also releases msg, through the writes
   // that carry its release: none may have been read by another thread yet.
   for (const WriteRec &x : W)
     if (x.tid == tid && x.relEv == at)
       for (uint32_t e = x.ev + 1; e < S->nevents; ++e)
         if (S->events[e].rf == x.ev && S->events[e].tid != tid) return false;
-  if (!apply) return true;
+  return true;
+}
+
+// Corrects them.
+static void syncLate(int tid, int at, const VC &msg, int relEv) {
+  Thread &t = *T[tid];
   for (WriteRec &x : W)
     if (x.tid == tid && x.relEv == at) x.msg.join(msg);
   if (t.fenceRelEv == at) t.fenceRel.join(msg);
@@ -251,89 +254,97 @@ static bool lateSync(int tid, int at, const VC &msg, int relEv, bool apply) {
       if (Ops[i].ev != at) Ops[i].pre.join(msg);
       Ops[i].post.join(msg);
     }
-  // Races of the thread's later accesses with what now happens before them are gone.
-  dropRaces(tid, at, msg);
+  dropKnownRaces(tid, at, msg);
   S->events[at].sync = relEv;
   ordersChanged(true);
-  return true;
+}
+
+// Who gets what the write that keeps a promise releases. An RMW that read the
+// promise passes it on to its own readers, and so on along the release
+// sequence.
+struct Acquirers {
+  struct At { int tid, ev; };
+  std::vector<At> acquired; // one per thread: its first event that acquires it, the read or a later fence
+  std::vector<At> relaxed;  // reads whose thread gets it at a later acquire fence
+  std::vector<int> chain;   // the RMWs' writes, which pass it on
+};
+
+static Acquirers acquirers(const Loc &L, const Promise &p) {
+  Acquirers r;
+  auto reader = [&](int tid, int ev) {
+    for (uint32_t e = ev; e < S->nevents; ++e) {
+      const Event &E = S->events[e];
+      if (E.tid == tid && isAcq(E.order) && (e == (uint32_t)ev || E.kind == EvFence)) { r.acquired.push_back({tid, (int)e}); return; }
+    }
+    r.relaxed.push_back({tid, ev});
+  };
+  for (const Reader &x : p.rd) reader(x.tid, x.ev);
+  if (p.adj) r.chain.push_back(p.high);
+  for (size_t k = 0; k < r.chain.size(); ++k)
+    for (const AOp &o : Ops)
+      if (o.L == &L && o.rw == r.chain[k]) {
+        reader(o.tid, o.ev);
+        if (o.ww >= 0) r.chain.push_back(o.ww);
+      }
+  auto &a = r.acquired;
+  std::sort(a.begin(), a.end(), [](const auto &x, const auto &y) { return std::pair(x.tid, x.ev) < std::pair(y.tid, y.ev); });
+  a.erase(std::unique(a.begin(), a.end(), [](const auto &x, const auto &y) { return x.tid == y.tid; }), a.end());
+  return r;
+}
+
+// Whether write id on p.L is within p's bounds in modification order.
+static bool withinBounds(const Promise &p, int id) {
+  const Loc &L = *p.L;
+  int q = pos(L, id);
+  if (q <= pos(L, p.low) && !(p.lowEq && id == p.low)) return false;
+  if (p.high < 0) return true;
+  int high = pos(L, p.high);
+  return p.adj ? q + 1 == high : q < high || (p.highEq && id == p.high);
+}
+
+// Write id keeps promise i. a: who gets what it releases, if it does.
+static void keep(size_t i, int id, const Acquirers &a) {
+  const WriteRec &w = W[id];
+  const Promise p = std::move(Promises[i]);
+  Promises.erase(Promises.begin() + i);
+  if (p.adj) W[id].rmwTaken = true;
+  for (auto [tid, ev] : a.acquired) syncLate(tid, ev, w.msg, w.relEv);
+  for (int c : a.chain) {
+    W[c].msg.join(w.msg);
+    if (W[c].relEv < 0) W[c].relEv = w.relEv;
+  }
+  for (auto [tid, ev] : a.relaxed) {
+    T[tid]->pendAcq.join(w.msg);
+    T[tid]->pendRelEv = w.relEv;
+  }
+  for (const Reader &r : p.rd) {
+    T[r.tid]->lastInput = S->nevents; // the value arrives now
+    S->events[r.ev].rf = w.ev;
+    Ops[r.op].rw = id;
+    Kept.push_back({r.tid, r.ev, id});
+    if (r.tid != w.tid) checkAnalysis(w.tid, w.ev, S->events[r.ev].src, "a promised read reads a later write of it");
+    ordersChanged(Ops[r.op].sc);
+    p.L->reads.push_back({r.tid, r.clk, id});
+  }
+  orderKept(*p.L, p, id);
+  allKept = Promises.empty();
+  eventsChanged();
 }
 
 // The write id on L, just placed, may keep open promises. Each one that it
 // fits is a choice.
 static void keepPromises(Loc &L, int id) {
   const WriteRec &w = W[id];
-  int q = pos(L, id);
-  // Used if w releases. acq: the readers of p that acquire it now, as (thread,
-  // event of the read or of a later acquire fence). rlx: the relaxed readers,
-  // which get it at a later fence. An RMW that reads p passes it on to its own
-  // readers, and so on along the release sequence.
-  std::vector<std::pair<int, int>> acq, rlx;
-  std::vector<int> chain;
-  auto readers = [&](const Promise &p) {
-    acq.clear(), rlx.clear(), chain.clear();
-    auto reader = [&](int tid, int ev) {
-      for (uint32_t e = ev; e < S->nevents; ++e) {
-        const Event &E = S->events[e];
-        if (E.tid == tid && isAcq(E.order) && (e == (uint32_t)ev || E.kind == EvFence)) { acq.push_back({tid, (int)e}); return; }
-      }
-      rlx.push_back({tid, ev});
-    };
-    for (const Reader &r : p.rd) reader(r.tid, r.ev);
-    if (p.adj) chain.push_back(p.high);
-    for (size_t k = 0; k < chain.size(); ++k)
-      for (const AOp &o : Ops)
-        if (o.L == &L && o.rw == chain[k]) {
-          reader(o.tid, o.ev);
-          if (o.ww >= 0) chain.push_back(o.ww);
-        }
-    std::sort(acq.begin(), acq.end()); // the first event per thread covers the rest
-    acq.erase(std::unique(acq.begin(), acq.end(), [](auto &a, auto &b) { return a.first == b.first; }), acq.end());
-  };
-  auto syncs = [&](bool apply) {
-    for (auto [tid, ev] : acq)
-      if (!lateSync(tid, ev, w.msg, w.relEv, apply)) return false;
-    return true;
-  };
-  for (Promise &p : Promises) p.tried = false;
   for (size_t i = 0; i < Promises.size();) {
-    Promise &p = Promises[i];
-    if (p.tried) { ++i; continue; }
-    p.tried = true;
-    bool fits = p.L == &L && p.val == w.val && (q > pos(L, p.low) || (p.lowEq && id == p.low)) &&
-                (p.high < 0 || (p.adj ? q + 1 == pos(L, p.high) : q < pos(L, p.high) || (p.highEq && id == p.high))) &&
-                mayDepend(w.tid, p) && !ownRelease(w, p);
+    const Promise &p = Promises[i];
+    bool fits = p.L == &L && p.val == w.val && withinBounds(p, id) && mayDepend(w.tid, p) && !ownRelease(w, p);
+    Acquirers a;
     if (fits && w.relEv >= 0) {
-      readers(p);
-      fits = syncs(false);
+      a = acquirers(L, p);
+      fits = std::all_of(a.acquired.begin(), a.acquired.end(), [&](auto &x) { return canSyncLate(x.tid, x.ev, w.msg, w.relEv); });
     }
-    if (!fits || !mayKeep(p, w.tid) || choose(2, ChMo)) { ++i; continue; }
-    if (p.adj) W[id].rmwTaken = true;
-    if (w.relEv >= 0) {
-      syncs(true);
-      for (int c : chain) {
-        W[c].msg.join(w.msg);
-        if (W[c].relEv < 0) W[c].relEv = w.relEv;
-      }
-      for (auto [tid, ev] : rlx) { // for a later acquire fence
-        T[tid]->pendAcq.join(w.msg);
-        T[tid]->pendRelEv = w.relEv;
-      }
-    }
-    for (const Reader &r : p.rd) {
-      T[r.tid]->lastInput = S->nevents; // the value arrives now
-      S->events[r.ev].rf = w.ev;
-      Ops[r.op].rw = id;
-      Kept.push_back({r.tid, r.ev, id});
-      if (r.tid != w.tid) checkAnalysis(w.tid, w.ev, S->events[r.ev].src, "a promised read reads a later write of it");
-      ordersChanged(Ops[r.op].sc);
-      L.reads.push_back({r.tid, r.clk, id});
-    }
-    Promise kept = std::move(p);
-    Promises.erase(Promises.begin() + i);
-    orderKept(L, kept, id);
-    i = 0; // promises tried before may now fit
-    allKept = Promises.empty();
-    eventsChanged();
+    if (fits && mayKeep(Promises[i], w.tid) && !choose(2, ChMo)) keep(i, id, a);
+    else ++i;
   }
   for (Promise &p : Promises) p.lowEq = p.highEq = false;
 }

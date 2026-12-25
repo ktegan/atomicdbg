@@ -39,7 +39,7 @@ public:
 private:
   std::vector<int> joinable(const ReadUse &use) const;
   Loc &L;
-  std::vector<int> H; // indices of the open promises
+  std::vector<int> earlier; // indices in Promises of those on L that happen before the access
 };
 
 bool promisesOpen();
@@ -57,7 +57,7 @@ void markSpread();
 void checkKeepable();
 uint64_t promisesHash();
 
-// ---------------------------------------------------------------- shared with certify.cpp and offers.cpp
+// ---------------------------------------------------------------- the open promises
 struct Reader {
   int tid;
   uint32_t clk; // reading thread's clock at the read
@@ -78,7 +78,6 @@ struct Promise {
   struct Before { int id; bool strict; };
   std::vector<Before> before = {};
   bool lowEq = false, highEq = false; // while a write is kept: it may be low or high itself
-  bool tried = false;     // considered for the write being kept
   uint32_t cannot = 0;    // threads whose certification failed (see certify.h)
   uint64_t base = 0;      // if a thread not yet spawned may keep it: hash of what ran before its first read
   // Thread k may keep it only after making the early stores of one of the sets.
@@ -87,8 +86,9 @@ struct Promise {
 };
 extern std::vector<Promise> Promises; // open ones
 
-// Whether thread u, or a thread it spawns, may still write without happening
-// after thread tid's step at clock clk.
+// Whether thread u may still write without happening after thread tid's step
+// at clock clk. If u does not exist yet: whether a thread that spawned it in
+// some execution may.
 bool mayWrite(int u, int tid, uint32_t clk);
 
 } // namespace adbg

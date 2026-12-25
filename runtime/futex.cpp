@@ -33,7 +33,7 @@ static std::unordered_map<const int *, int> seen;
 static void noteSeen(const int *addr) {
   const Loc *L = findLoc((uintptr_t)addr);
   if (!L) return;
-  int w = L->mo[lowBound(*L, *self)];
+  int w = L->mo[oldestReadable(*L, *self)];
   auto [it, fresh] = seen.emplace(addr, w);
   if (!fresh && pos(*L, w) > pos(*L, it->second)) it->second = w;
 }

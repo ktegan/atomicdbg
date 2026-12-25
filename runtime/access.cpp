@@ -2,10 +2,10 @@
 
 #include "analysis.h"
 #include "atomics.h"
-
 #include "certify.h"
 #include "choice.h"
 #include "execution.h"
+#include "heap.h"
 #include "hb.h"
 #include "offers.h"
 #include "sched.h"
@@ -19,16 +19,14 @@
 namespace adbg {
 
 // ---------------------------------------------------------------- race detection
-enum AccessKind : uint8_t { PlainRead, AtomicWrite, AtomicRead, PlainWrite, Free };
-
 static bool conflict(AccessKind a, AccessKind b) {
   auto atomic = [](AccessKind k) { return k == AtomicWrite || k == AtomicRead; };
   auto write = [](AccessKind k) { return k == AtomicWrite || k == PlainWrite || k == Free; };
   return (write(a) || write(b)) && !(atomic(a) && atomic(b));
 }
 
-// The accesses to one byte: the last plain write, and since the program's
-// start the last access of each other kind by each thread.
+// The accesses to one byte since it was allocated: the last plain write or
+// free, and each thread's last access of each other kind.
 struct Shadow {
   struct Access {
     int8_t tid = -1;
@@ -38,7 +36,8 @@ struct Shadow {
     const char *src = nullptr;
   };
   uint32_t threads = 0; // mask of those that accessed it
-  // Its part of T[writer]->written, which is that of the last plain write.
+  // The thread whose Thread::written includes this byte (-1: none), and the
+  // hash it added there.
   int8_t writer = -1;
   uint64_t part = 0;
   Access write;
@@ -112,8 +111,7 @@ void unseenRacy(uintptr_t a, uint64_t n, bool writes, const char *what, const ch
   addUnseen({a, a + n, a, true, self->id, self->clock(), writes, what, src});
 }
 
-// See access in access.h.
-static bool addAccess(uintptr_t a, uint64_t n, AccessKind kind, const char *src) {
+bool access(uintptr_t a, uint64_t n, AccessKind kind, const char *src) {
   Thread &t = *self;
   bool write = kind != PlainRead && kind != AtomicRead;
   const Shadow::Access now{(int8_t)t.id, kind, t.clock(), (int32_t)S->nevents, src};
@@ -144,10 +142,6 @@ static bool addAccess(uintptr_t a, uint64_t n, AccessKind kind, const char *src)
   return shared;
 }
 
-bool access(uintptr_t a, uint64_t n, bool write, bool atomicKind, const char *src) {
-  return addAccess(a, n, atomicKind ? write ? AtomicWrite : AtomicRead : write ? PlainWrite : PlainRead, src);
-}
-
 void newMemory(uintptr_t a, uint64_t n) {
   std::erase_if(unseenCalls, [&](const Unseen &u) { return u.at - a < n; });
   auto drop = [](Shadow &s) { s.setWriter(-1, 0); return true; };
@@ -160,7 +154,7 @@ void newMemory(uintptr_t a, uint64_t n) {
 }
 
 void freeMemory(uintptr_t a, uint64_t n, const char *src) {
-  addAccess(a, n, Free, src);
+  access(a, n, Free, src);
   for (uintptr_t b = a; b < a + n; ++b) {
     Shadow &s = shadows[b];
     s.setWriter(-1, 0);
@@ -175,7 +169,7 @@ void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
   for (uintptr_t b = a; b < a + n;) {
     sched(NtStores::Stay);
     Loc &L = racyUnit(b, src);
-    access(b, std::min<uint64_t>(L.addr + L.size, a + n) - b, false, true, src);
+    access(b, std::min<uint64_t>(L.addr + L.size, a + n) - b, AtomicRead, src);
     // The analysis has no verdict on plain reads. But after a read that it
     // cleared, nothing that the thread does reaches another thread.
     int verdict = self->clearedEv >= 0 ? NoPromises : 0;
@@ -188,7 +182,7 @@ void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
 // Writes bytes [b, e) of racy unit L; returns the write. `last`: the write
 // goes last in modification order.
 static int racyStore(Loc &L, uintptr_t b, uintptr_t e, const uint8_t *in, const char *src, bool last) {
-  access(b, e - b, true, true, src);
+  access(b, e - b, AtomicWrite, src);
   // The other bytes of a partly written unit keep their newest values,
   // so the write goes last in modification order.
   bool partial = b != L.addr || e != L.addr + L.size;
@@ -294,7 +288,7 @@ static int logPlain(EvKind kind, uintptr_t a, uint64_t n, const void *bytes, boo
 
 void plainRead(uintptr_t a, uint64_t n, void *out, const char *src) {
   hbPre(src);
-  bool shared = access(a, n, false, false, src);
+  bool shared = access(a, n, PlainRead, src);
   memmove(out, (void *)a, n);
   logPlain(EvRead, a, n, out, shared, src);
   hbPost(src);
@@ -305,7 +299,7 @@ static bool onOwnStack(uintptr_t a) { return a >= (uintptr_t)__builtin_frame_add
 
 void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src) {
   hbPre(src);
-  bool shared = access(a, n, true, false, src);
+  bool shared = access(a, n, PlainWrite, src);
   memmove((void *)a, in, n);
   if (!onOwnStack(a))
     for (uintptr_t b = a; b < a + n; ++b) shadows[b].setWriter(self->id, mix(b, *(uint8_t *)b));
@@ -314,7 +308,7 @@ void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src) {
 }
 
 void unseenWrite(uintptr_t a, uint64_t n, const char *src) {
-  access(a, n, true, false, src);
+  access(a, n, PlainWrite, src);
   if (!onOwnStack(a)) shadows[a].setWriter(self->id, mix(self->written, a));
 }
 

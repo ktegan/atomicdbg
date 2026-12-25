@@ -59,7 +59,7 @@ static std::vector<Limit> limitsHit(const Search &s) {
   add(S->capped & CapChoices, "choices", n(kMaxChoices) + " choices per execution");
   add(S->capped & CapStale, "stale-repeat", n(O.staleRepeat) + " stale reads in a row (--stale-repeat)");
   add(S->capped & CapSpurious, "spurious", n(O.spurious) + " spurious CAS failures or wakeups in a row (--spurious)");
-  add(S->capped & CapSpin, "spin", n(kSpinCap) + " continued spin loop iterations");
+  add(S->capped & CapSpin, "spin", n(kMaxContinued) + " continued spin loop iterations");
   add(S->capped & CapOffers, "offers", n(kMaxOfferVals) + " values per location and " + n(kMaxRounds) + " rounds for later writes (--model " + O.model + ")");
   add(S->capped & CapPromise, "promise-events", n(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
   add(S->capped & CapCert, "certification", n(kCertRuns) + " executions per certification (--model " + O.model + ")");
