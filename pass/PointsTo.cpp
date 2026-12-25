@@ -103,7 +103,9 @@ Pts PointsTo::constPts(const Constant *C) {
   if (auto *CE = dyn_cast<ConstantExpr>(C)) {
     if (auto *G = dyn_cast<GEPOperator>(CE)) {
       APInt Off(DL.getIndexTypeSizeInBits(G->getType()), 0);
-      return shift(constPts(cast<Constant>(G->getPointerOperand())), G->accumulateConstantOffset(DL, Off) ? Off.getSExtValue() : AnyOffset);
+      Pts r = shift(constPts(cast<Constant>(G->getPointerOperand())), G->accumulateConstantOffset(DL, Off) ? Off.getSExtValue() : AnyOffset);
+      for (const Use &Idx : G->indices()) merge(r, shift(constPts(cast<Constant>(Idx.get())), AnyOffset));
+      return r;
     }
     if (CE->getOpcode() == Instruction::IntToPtr && isa<ConstantInt>(CE->getOperand(0)))
       return cast<ConstantInt>(CE->getOperand(0))->isZero() ? Pts{} : unknownPts("a constant integer used as a pointer");
@@ -290,10 +292,17 @@ void PointsTo::externalCall(const CallBase &CB, const Function &F) {
   const External &X = external(CB, F);
   auto arg = [&](unsigned i) { return pts(CB.getArgOperand(i)); };
   switch (X.kind) {
-  case External::Unknown: return unknownCall(CB, X.what);
+  case External::Unknown:
+    // The handler runs in any later allocation.
+    if (F.getName() == "_ZSt15set_new_handlerPFvvE") giveUp("std::set_new_handler at " + SourceNames::place(CB));
+    return unknownCall(CB, X.what);
   case External::None:
-    if (F.isIntrinsic() && !CB.getType()->isVoidTy()) // arithmetic on integers that hold pointers
-      for (const Use &A : CB.args()) add(&CB, shift(pts(A.get()), AnyOffset));
+    if (F.isIntrinsic() && !CB.getType()->isVoidTy()) // arithmetic on integers that hold pointers, or a load
+      for (unsigned i = 0; i < CB.arg_size(); ++i) {
+        add(&CB, shift(arg(i), AnyOffset));
+        if (i < 64 && X.reads >> i & 1)
+          for (Cell c : arg(i)) add(&CB, load({c.obj, AnyOffset}, 1));
+      }
     return;
   case External::ReturnsArg: return add(&CB, arg(0));
   case External::ReturnsInto: return add(&CB, shift(arg(0), AnyOffset));
@@ -361,8 +370,10 @@ void PointsTo::call(const CallBase &CB) {
   const Value *Callee = CB.getCalledOperand()->stripPointerCasts();
   if (isa<InlineAsm>(Callee)) {
     if (External X = Externals::inlineAsm(CB); !X.effectsKnown) giveUp(X.what + " at " + SourceNames::place(CB));
-    if (!CB.getType()->isVoidTy()) // it may return its inputs
-      for (const Use &A : CB.args()) add(&CB, pts(A.get()));
+    if (CB.getType()->isVoidTy()) return;
+    for (const Use &A : CB.args()) add(&CB, pts(A.get())); // it may return its inputs
+    if (settled && holdsPointer(CB.getType()) && pts(&CB).empty())
+      add(&CB, unknownPts("a pointer from inline assembly at " + SourceNames::place(CB)));
     return;
   }
   int unknownTarget = -1;
@@ -407,7 +418,14 @@ void PointsTo::step(const Instruction &I) {
     return add(&I, pts(S->getFalseValue()));
   }
   if (auto *L = dyn_cast<LoadInst>(&I)) {
-    for (Cell c : pts(L->getPointerOperand())) add(&I, load(c, DL.getTypeStoreSize(L->getType())));
+    for (Cell c : pts(L->getPointerOperand())) {
+      Pts p = load(c, DL.getTypeStoreSize(L->getType()));
+      // Uninstrumented code may set it.
+      if (auto *G = dyn_cast_or_null<GlobalVariable>(Objs[c.obj].v); settled && p.empty() && G && !G->isConstant() &&
+                                                                     !G->hasLocalLinkage() && holdsPointer(L->getType()))
+        p = unknownPts("external variable " + G->getName().str());
+      add(&I, p);
+    }
     return;
   }
   if (auto *S = dyn_cast<StoreInst>(&I)) {

@@ -1,5 +1,8 @@
 #include "SourceNames.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/InstIterator.h"
 
 using namespace llvm;
@@ -18,6 +21,9 @@ bool inSystemHeader(const DIScope &S) {
 }
 
 std::string variableName(const AllocaInst &A) {
+  // LLVM numbers the names of allocas; debug information has the source's.
+  for (DbgVariableRecord *D : findDVRDeclares(const_cast<AllocaInst *>(&A)))
+    if (!D->getDebugLoc()->getInlinedAt() && !D->getVariable()->isArtificial()) return D->getVariable()->getName().str();
   StringRef N = A.getName();
   if (N.contains(".tmp")) return "temporary";
   if (N.empty() || N.contains('.') || N == "retval" || isdigit(N[0])) return "";
@@ -46,7 +52,8 @@ static const StoreInst *onlyStore(const AllocaInst &A) {
 }
 
 // LLVM makes value names unique per function ("mWritePos3"). The shortest
-// name given to any GEP of the same field is the source name.
+// name given to any GEP of the same field is the source name, once digits that
+// make it no member of any class are dropped.
 SourceNames::SourceNames(Module &M) : DL(M.getDataLayout()) {
   for (Function &F : M)
     for (Instruction &I : instructions(F))
@@ -55,6 +62,16 @@ SourceNames::SourceNames(Module &M) : DL(M.getDataLayout()) {
           StringRef &N = FieldNames[{F->type, F->index}];
           if (N.empty() || G->getName().size() < N.size()) N = G->getName();
         }
+  DebugInfoFinder Finder;
+  Finder.processModule(M);
+  StringSet<> Members;
+  for (const DIType *T : Finder.types())
+    if (T->getTag() == dwarf::DW_TAG_member) Members.insert(T->getName());
+  for (auto &[Field, N] : FieldNames)
+    for (StringRef S = N; !S.empty(); S = S.drop_back()) {
+      if (Members.contains(S)) { N = S; break; }
+      if (!isdigit(S.back())) break;
+    }
 }
 
 bool SourceNames::inSystemHeader(const Instruction &I) {

@@ -7,7 +7,7 @@ import contextlib, json, os, pathlib, platform, re, shutil, signal, subprocess, 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "validate"), str(ROOT / "driver")]
 import adbg_run, litmus
-from toolchain import CXX
+from toolchain import CC, CXX
 
 ADBG = ROOT / "adbg"
 FIX = ROOT / "tests" / "tools"
@@ -1084,7 +1084,102 @@ def stress_ends_with_adbg():
         return bool(pids) and not left and not os.listdir(tmp), f"{pids} {left} {os.listdir(tmp)}"
 
 
-CASES = [weaken_same_test_name, weaken_keeps_edits, random_has_no_bound, max_execs_with_time, observe_same_name,
+def analysis_hidden_flow():
+    # callbacks that start or join threads, and pointers from assembly, uninstrumented code, vector loads,
+    # constant arithmetic and the new handler: each test needs the load buffering outcome a=1, b=1
+    head = """#include <atomicdbg.h>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <new>
+#include <pthread.h>
+using A = std::atomic<int>;
+constexpr auto rlx = std::memory_order_relaxed;
+static A x;
+extern "C" { A gy, *shared; void set_shared(); }
+static pthread_t t, u;
+static void start(pthread_t &t, void *(*f)(void *)) { pthread_create(&t, nullptr, f, nullptr); }
+template <A &Y> void *other(void *) { ADBG_OBSERVE("b", Y.load(rlx)); x.store(1, rlx); return nullptr; }
+static A y;
+"""
+    tests = {
+        "callback_starts": """static int cmp(const void *, const void *) { if (!u) start(u, other<y>); return 0; }
+ADBG_TEST(t1) { int a[2] = {1, 2}; qsort(a, 2, sizeof *a, cmp); ADBG_OBSERVE("a", x.load(rlx)); y.store(1, rlx); pthread_join(u, nullptr); }""",
+        "callback_joins": """static int cmp(const void *, const void *) { pthread_join(t, nullptr); y.store(1, rlx); return 0; }
+ADBG_TEST(t1) {
+  start(t, [](void *) -> void * { ADBG_OBSERVE("a", x.load(rlx)); return nullptr; });
+  start(u, other<y>);
+  int k = 1; (void)!bsearch(&k, &k, 1, sizeof k, cmp); pthread_join(u, nullptr);
+}""",
+        "outside_variable": """ADBG_TEST(t1) { set_shared(); start(u, other<gy>); ADBG_OBSERVE("a", x.load(rlx)); shared->store(1, rlx); pthread_join(u, nullptr); }""",
+        "vector_load": """#include <immintrin.h>
+static uint64_t ptrs[2];
+__attribute__((target("avx2"))) static A *pick() { return (A *)_mm_cvtsi128_si64(_mm_maskload_epi64((const long long *)ptrs, _mm_set1_epi64x(-1))); }
+ADBG_TEST(t1) { ptrs[0] = (uint64_t)&y; A *p = pick(); start(u, other<y>); ADBG_OBSERVE("a", x.load(rlx)); p->store(1, rlx); pthread_join(u, nullptr); }""",
+        "assembly": """static A *addr() { A *p; asm("lea gy(%%rip), %0" : "=r"(p)); return p; }
+ADBG_TEST(t1) { start(u, other<gy>); ADBG_OBSERVE("a", x.load(rlx)); addr()->store(1, rlx); pthread_join(u, nullptr); }""",
+        "new_handler": """static void handler() { y.store(1, rlx); std::set_new_handler(nullptr); }
+ADBG_TEST(t1) {
+  std::set_new_handler(handler); start(u, other<y>); ADBG_OBSERVE("a", x.load(rlx));
+  volatile size_t n = 1ull << 62;
+  try { operator delete(operator new(n)); } catch (std::bad_alloc &) {}
+  pthread_join(u, nullptr);
+}""",
+    }
+    if platform.machine() != "x86_64":
+        for k in ("vector_load", "assembly"): del tests[k]
+    files = {f"{k}__cpp": head + v for k, v in tests.items()}
+    lib = 'typedef struct A A; extern A gy, *shared; void set_shared(void) { shared = &gy; }\n'
+    with sources(lib__c=lib, **files) as d:
+        subprocess.run([CC, "-c", str(d / "lib.c"), "-o", str(d / "lib.o")], check=True)
+        outs = {k: adbg("check", d / f"{k}.cpp", d / "lib.o", "--model", "c++", "--bound", -1)[1] for k in tests}
+        return all("PASS  t1" in o and observed(o, 1) for o in outs.values()), "\n".join(f"{k}: {o}" for k, o in outs.items())
+
+
+def unusual_calls():
+    # naked functions, tail calls that must stay, and calls to unknown builtins that may throw
+    cpp = """#include <atomicdbg.h>
+#include <cstdlib>
+#include <thread>
+extern "C" char *strchr(const char *, int);
+extern "C" void *memchr(const void *, int, unsigned long);
+struct G { ~G() {} };
+static char buf[8] = "abc";
+ADBG_TEST(may_throw) {
+  std::thread t([] { G g; ADBG_ASSERT(strchr(buf, 'b') == buf + 1); G h; ADBG_ASSERT(memchr(buf, 'c', 4) == buf + 2); });
+  t.join();
+}
+[[gnu::noinline]] static void *get(size_t n) { [[clang::musttail]] return malloc(n); }
+ADBG_TEST(tail_call) { int *p = (int *)get(4); std::thread t([&] { *p = 1; }); t.join(); ADBG_ASSERT(*p == 1); free(p); }
+#ifdef __x86_64__
+extern "C" [[gnu::naked, gnu::noinline]] int plus(int a, int b) { asm("leal (%rdi,%rsi), %eax; ret"); }
+ADBG_TEST(naked) { int r = 0; std::thread t([&] { r = plus(2, 3); }); t.join(); ADBG_ASSERT(r == 5); }
+#endif
+"""
+    with sources(t__cpp=cpp) as d:
+        runs = [adbg("check", d / "t.cpp", *o) for o in ((), ("--opt=-fno-builtin",), ("--opt=-O2",))]
+        return all(rc == 0 for rc, _ in runs), "\n".join(o for _, o in runs)
+
+
+def source_names():
+    # of variables and fields that share a name within a function, and of parameters
+    cpp = """#include <atomicdbg.h>
+#include <thread>
+struct P { int pad, data; };
+static P g;
+static void put(P *p, int k) { int data = k + 1; p->data = data; }
+ADBG_TEST(field) { std::thread t([] { put(&g, 1); }); put(&g, 2); t.join(); }
+static void run(int value) { std::thread t([&] { value = 1; }); value = 2; t.join(); }
+ADBG_TEST(parameter) { run(1); }
+ADBG_TEST(second_block) { { int n = 1; std::thread t([&] { n = 2; }); t.join(); } int n = 0; std::thread t([&] { n = 1; }); n = 2; t.join(); }
+"""
+    with sources(t__cpp=cpp) as d:
+        out = adbg("check", d / "t.cpp")[1]
+        return re.findall(r"data race on (\S+):", out) == ["data", "value", "n"], out
+
+
+CASES = [analysis_hidden_flow, unusual_calls, source_names,
+         weaken_same_test_name, weaken_keeps_edits, random_has_no_bound, max_execs_with_time, observe_same_name,
          checkpoint_keeps_the_clock, json_is_utf8, wrong_arguments, stress_unusual_ends, stress_ends_with_adbg,
          analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_cost, weaken_crlf_utf8, weaken_leaves_only_sources, uninstrumented_warning, opt_flag, axioms_selftest, checks_selftest, json_output, racy_scopes_as_atomics, explain_data_race, seqlock_cases,

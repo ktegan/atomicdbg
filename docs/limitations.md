@@ -179,6 +179,13 @@ the same time, the result is not exhaustive and names the call. A call through
 a function pointer, or a pointer that the code finds elsewhere, is not
 noticed.
 
+### Copies of whole classes
+The compiler copies an object with its padding. A derived class may keep a
+member in the padding at the end of its base (`struct B { int a; char b; };`
+as a non-aggregate, `struct D : B { char c; };`). Copying the base part of such
+an object then counts as an access to that member, and may be reported as a
+race on it.
+
 ## `adbg reorder`
 - **Locations** are identified by declaration: the variable and member path,
   with `p->f` and `(*p).f` the same. Different pointers are assumed not to

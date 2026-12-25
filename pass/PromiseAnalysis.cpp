@@ -21,7 +21,8 @@
 //  * The module is the whole instrumented program. The runtime checks that
 //    only one module registered.
 //  * Uninstrumented code calls back into the module only through function
-//    pointers it was given.
+//    pointers it was given. Of the module's variables, it uses those it was
+//    given, and sets external pointers that the module leaves null.
 
 #include "PromiseAnalysis.h"
 #include "Mutant.h"
@@ -67,6 +68,7 @@ class PromiseAnalysis {
   DenseMap<const Function *, Effects> Summary;     // of the function and all it calls
   DenseMap<const Function *, Effects> AfterReturn; // of what runs after it returns: the rest of every caller
   std::map<const Function *, Effects> AfterJoin;   // of what runs after a join in it
+  std::vector<const Function *> Callbacks;         // that code the analysis cannot see may call
   std::vector<const Function *> Roots;             // main and the test functions
   std::vector<Functions> Threads;                  // per started thread, the entries it runs in turn
   std::map<const Function *, Functions> Spawns;    // the entries that its calls start
@@ -75,6 +77,8 @@ class PromiseAnalysis {
 public:
   explicit PromiseAnalysis(Module &M) : M(M), PT(M) {
     if (!PT.gaveUp().empty()) return;
+    for (const Function &F : M)
+      if (!PT.calledBack(F).empty()) Callbacks.push_back(&F);
     summarise();
     threads();
     continuations();
@@ -200,15 +204,13 @@ private:
     return r;
   }
 
-  // Functions that code the analysis cannot see may call back.
   void addCallbacks() {
-    for (const Function &F : M)
-      if (std::string why = PT.calledBack(F); !why.empty()) {
-        Effects &a = AfterReturn[&F];
-        a.unknown = PT.unknown("called back by " + why);
-        a.rd.insert(a.unknown);
-        a.wr.insert(a.unknown);
-      }
+    for (const Function *F : Callbacks) {
+      Effects &a = AfterReturn[F];
+      a.unknown = PT.unknown("called back by " + PT.calledBack(*F));
+      a.rd.insert(a.unknown);
+      a.wr.insert(a.unknown);
+    }
   }
 
   // What a thread runs besides its first entry.
@@ -293,8 +295,10 @@ private:
         const Function *F = work.back();
         work.pop_back();
         if (F->isDeclaration() || !it->second.insert(F).second) continue;
-        for (const Instruction &I : instructions(*F))
+        for (const Instruction &I : instructions(*F)) {
           for (const Function *C : callees(I)) work.push_back(C);
+          if (Local[&I].unknown >= 0) work.insert(work.end(), Callbacks.begin(), Callbacks.end());
+        }
       }
     }
     return it->second;

@@ -17,6 +17,8 @@
 
 namespace adbg {
 
+// Whether T is or contains a pointer.
+bool holdsPointer(const llvm::Type *T);
 // Whether N is in L.
 bool isOneOf(llvm::StringRef N, std::initializer_list<const char *> L);
 

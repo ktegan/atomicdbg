@@ -16,6 +16,10 @@ bool isOneOf(StringRef N, std::initializer_list<const char *> L) {
   return is_contained(L, N);
 }
 
+bool holdsPointer(const Type *T) {
+  return T->isPointerTy() || any_of(T->subtypes(), [](const Type *S) { return holdsPointer(S); });
+}
+
 static bool isFree(StringRef N) { return N == "free" || N.starts_with("_ZdlPv") || N.starts_with("_ZdaPv"); }
 
 // Functions with a kind of their own in Externals::library are not listed.
@@ -194,10 +198,6 @@ std::vector<External::Access> stringAccesses(StringRef N) {
   if (N == "memcpy" || N == "memmove" || N == "mempcpy") return {{1, false, A::Bytes, 2}, {0, true, A::Bytes, 2}};
   if (N == "memset") return {{0, true, A::Bytes, 2}};
   return {};
-}
-
-bool holdsPointer(const Type *T) {
-  return T->isPointerTy() || any_of(T->subtypes(), [](const Type *S) { return holdsPointer(S); });
 }
 
 // The pointer arguments of CB, as bits.
@@ -381,9 +381,9 @@ External Externals::inlineAsm(const CallBase &CB) {
   X.what = "inline assembly";
   X.kind = External::None;
   auto *IA = cast<InlineAsm>(CB.getCalledOperand());
-  // Assembly must declare that it accesses memory.
+  // Assembly must declare that it accesses memory, except in a naked function.
   const uint64_t pointers = pointerArgs(CB);
-  const bool memory = pointers || StringRef(IA->getConstraintString()).contains("~{memory}");
+  const bool memory = pointers || CB.getFunction()->hasFnAttribute(Attribute::Naked) || StringRef(IA->getConstraintString()).contains("~{memory}");
   bool lock = false; // the statement before was a lock prefix
   for (const std::string &St : statements(IA->getAsmString())) {
     StringRef S = St;

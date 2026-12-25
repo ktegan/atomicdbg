@@ -46,7 +46,7 @@ public:
 
   void run() {
     for (Function &F : M)
-      if (!F.isDeclaration() && !F.getName().starts_with("__adbg")) instrumentFunction(F);
+      if (!F.isDeclaration() && !F.hasFnAttribute(Attribute::Naked) && !F.getName().starts_with("__adbg")) instrumentFunction(F);
     registerModule();
   }
 
@@ -220,6 +220,11 @@ private:
     if (CB.isInlineAsm()) return Externals::inlineAsm(CB);
     const Function *F = CB.getCalledFunction();
     if (!F) return {};
+    if (F->hasFnAttribute(Attribute::Naked)) {
+      External X;
+      X.effectsKnown = false, X.what = "naked function " + F->getName().str();
+      return X;
+    }
     External X = Ext.classify(CB, *F);
     if (!F->isDeclaration()) X.accesses.clear(), X.visible = true;
     return X;
@@ -272,6 +277,7 @@ private:
     const auto Known = external(*CB);
     if (!Known) return;
     const External &X = *Known;
+    if (auto *CI = dyn_cast<CallInst>(CB); CI && CI->isMustTailCall()) CI->setTailCallKind(CallInst::TCK_None);
     if (X.frees) B.CreateCall(Runtime.Free, {CB->getArgOperand(0), src(CB)});
     if (reportsPlace(*CB, X)) B.CreateCall(Runtime.At, {src(CB)});
     if (!X.sizeArgs.empty()) {
@@ -306,11 +312,17 @@ private:
     CB->setArgOperand(i, Tmp);
   }
 
+  // Where the result of CB is first available.
+  static Instruction *behind(CallBase *CB) {
+    if (auto *II = dyn_cast<InvokeInst>(CB)) return &*SplitEdge(II->getParent(), II->getNormalDest())->getFirstInsertionPt();
+    return CB->getNextNode();
+  }
+
   // Reports the access A of a call to a C string or memory function.
   void noteAccess(CallBase *CB, const External::Access &A, const std::string &What) {
     using Access = External::Access;
     // Up to the result: known only after the call, which only reads.
-    IRBuilder<> B(A.extent == Access::UpToResult ? CB->getNextNode() : CB);
+    IRBuilder<> B(A.extent == Access::UpToResult ? behind(CB) : CB);
     Value *P = CB->getArgOperand(A.arg), *One = B.getInt64(1);
     Value *Max = A.lengthArg < 0 ? nullptr : B.CreateZExtOrTrunc(CB->getArgOperand(A.lengthArg), Runtime.I64);
     auto string = [&](Value *S) { // its length with the end, but at most Max
@@ -370,10 +382,7 @@ private:
 
   // Tells the runtime about the block an allocation call returned.
   void noteAlloc(CallBase *CB, Value *Size) {
-    Instruction *At = CB->getNextNode();
-    if (auto *II = dyn_cast<InvokeInst>(CB))
-      At = &*SplitEdge(II->getParent(), II->getNormalDest())->getFirstInsertionPt();
-    IRBuilder<> A(At);
+    IRBuilder<> A(behind(CB));
     A.CreateCall(Runtime.Alloc, {CB, A.CreateZExtOrTrunc(Size, Runtime.I64)});
   }
 
