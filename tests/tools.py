@@ -2,7 +2,7 @@
 
 Each case returns (ok, detail). Run through tests/run.py.
 """
-import contextlib, json, os, pathlib, platform, re, shutil, signal, subprocess, sys, tempfile, time
+import concurrent.futures, contextlib, json, os, pathlib, platform, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "validate"), str(ROOT / "driver")]
@@ -439,24 +439,49 @@ def run_binary(source, *args, env=None):
         return {r["test"]: r for r in map(json.loads, found.read_text().splitlines())} if found.exists() else {}, out
 
 
-def binary_tests():
-    # Each test in tests/binary/basic.cpp passes, over every execution, unless a comment expects otherwise.
-    if why := binary_works(): return True, f"  not checked: {why}"
-    source = ROOT / "tests" / "binary" / "basic.cpp"
-    text = source.read_text()
-    expected = lambda word: dict(re.findall(rf"^// {word} (\w+): (.*)$", text, re.M))
-    fails, no_verdict, outcomes = expected("expect"), expected("no verdict"), expected("outcomes")
-    found, out = run_binary(source)
-    bad = [] if found else [out]
-    for test in re.findall(r"ADBG_TEST\((\w+)\)", text):
+def expected(text, word, processor):
+    """{test: what a comment with this word says of it on the processor}, for the tests of a file in tests/binary."""
+    found = re.findall(rf"^// {word} (?:(ARM64) )?(\w+): (.*)$", text, re.M)
+    return {test: what for wanted in ("", processor) for where, test, what in found if where == wanted}
+
+
+def binary_results(processor, *args):
+    """Each test in basic.cpp and races.cpp passes, over every execution, unless a comment expects otherwise."""
+    def problem(case):
+        source, test, fails, no_verdict, outcomes, unfinished = case
+        found, out = run_binary(source, "--test", test, *args, *(["--time", "5"] if test in unfinished else []))
         r = found.get(test, {"result": "missing", "message": "", "complete": False, "outcomes": []})
+        if test in unfinished: return "" if r["result"] != "fail" and not r["complete"] else f"{test}: {r}"
         want = "fail" if test in fails else "incomplete" if test in no_verdict else "pass"
         ok = r["result"] == want and {**fails, **no_verdict}.get(test, "") in r["message"] and r["complete"] == (want == "pass")
         if test in outcomes: ok &= sorted(o["r"] for o in r["outcomes"]) == sorted(map(int, outcomes[test].split()))
-        if not ok: bad.append(f"{test}: {r}")
-    if "never on x86" in out: bad.append(out)  # ADBG_REACHABLE
-    if "wakes up spuriously" not in out: bad.append(out)  # in the trace of wakes_without_a_reason
+        if test == "wakes_without_a_reason": ok &= "wakes up spuriously" in out  # in the trace
+        if want == "fail": ok &= test == "freed_twice" or "is here" in out
+        ok &= "never on" not in out  # ADBG_REACHABLE
+        return "" if ok else f"{test}: {r}\n{out}"
+
+    cases = []
+    for source in (ROOT / "tests" / "binary" / f"{name}.cpp" for name in ("basic", "races")):
+        text = source.read_text()
+        if processor != "x86": text = re.sub(r"^#ifdef __x86_64__.*?^#endif", "", text, flags=re.S | re.M)
+        comments = [expected(text, word, processor) for word in ("expect", "no verdict", "outcomes", "not finished")]
+        cases += [(source, test, *comments) for test in re.findall(r"ADBG_TEST\((\w+)\)", text)]
+    with concurrent.futures.ThreadPoolExecutor(4) as pool: bad = [p for p in pool.map(problem, cases) if p]
     return not bad, "\n".join(bad)
+
+
+def binary_tests():
+    if why := binary_works(): return True, f"  not checked: {why}"
+    return binary_results("x86")
+
+
+def binary_arm64_tests():
+    if why := binary_works(): return True, f"  not checked: {why}"
+    with tempfile.TemporaryDirectory(dir=TMP.name) as tmp:
+        pathlib.Path(tmp, "a.cpp").write_text("#include <atomicdbg.h>\nADBG_TEST(nothing) {}\n")
+        found, out = run_binary(f"{tmp}/a.cpp", "--target", "aarch64")
+    if not found: return True, f"  not checked: no ARM64 compiler, libraries or QEMU: {out[-200:]}"
+    return binary_results("ARM64", "--target", "aarch64")
 
 
 def binary_checks_the_compiled_order():
@@ -1264,7 +1289,7 @@ ADBG_TEST(second_block) { { int n = 1; std::thread t([&] { n = 2; }); t.join(); 
         return re.findall(r"data race on (\S+):", out) == ["data", "value", "n"], out
 
 
-CASES = [strengthen_cases, binary_tests, binary_checks_the_compiled_order, binary_takes_a_program, analysis_hidden_flow, unusual_calls, source_names,
+CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_checks_the_compiled_order, binary_takes_a_program, analysis_hidden_flow, unusual_calls, source_names,
          weaken_same_test_name, weaken_keeps_edits, random_has_no_bound, max_execs_with_time, observe_same_name,
          checkpoint_keeps_the_clock, json_is_utf8, wrong_arguments, stress_unusual_ends, stress_ends_with_adbg,
          analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
