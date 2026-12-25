@@ -24,26 +24,29 @@ struct Names {
   Sharing selfSharing = Sharing::Member;             // of its members
   const clang::CXXRecordDecl *closure = nullptr;     // its lambda
   std::map<const clang::Decl *, std::string> alias;  // references and parameters -> key
-  std::set<const clang::Decl *> varying;             // parameters whose argument varies (see varies)
+  std::set<const clang::Decl *> varying;             // variables that vary between evaluations (see varies)
   std::map<const clang::Decl *, Sharing> sharing;    // parameters: of the object referred or pointed to
+  // The functions whose variables have a value here -> the number of the call.
+  std::map<const clang::DeclContext *, int> calls;
+  // Lambdas created so far -> *this there, and the sharing of its members.
+  std::map<const clang::CXXRecordDecl *, std::pair<std::string, Sharing>> closures;
 };
 
 // Identifies objects by keys. Equal keys mean the same object. A key is built
 // from these parts:
-//   D<decl>   a variable        <key>.<decl>  its member    <key>[<value>]  its element
+//   D<decl>#<call>  a variable, in that call of its function
+//   <key>.<decl>  its member    <key>[<value>]  its element
 //   this      the object of the function analysed
 //   &<key>    a pointer to it   *<key>        what the pointer <key> points to
 //   ?<n>      not known: matches nothing
 class Locations {
   clang::ASTContext &Ctx;
   const BodyFacts &Facts;
-  int UnknownCount = 0;
+  int UnknownCount = 0, CallCount = 0;
+  const clang::CXXRecordDecl *RootClosure; // the lambda analysed, null if it is not one
   std::map<std::string, int> Objects; // key -> number
 
   std::optional<int64_t> constant(const clang::Expr *E);
-  // Whether a pointer or index value may differ between two evaluations. Only
-  // constants, `this`, addresses and locals that are never reassigned are stable.
-  bool varies(const clang::Expr *E);
   // Identity of the value of an integer expression: its digits if it is known.
   std::string valueKey(const clang::Expr *E);
 
@@ -55,7 +58,10 @@ public:
   Names namesIn(const clang::FunctionDecl *Def, llvm::ArrayRef<clang::Expr *> args, const std::string &self, Sharing selfSharing);
 
   std::string unknown() { return "?" + std::to_string(UnknownCount++); }
-  static std::string declKey(const clang::Decl *D);
+  // Whether a pointer or index value may differ between two evaluations. Only
+  // constants, `this`, addresses and locals that are never reassigned are stable.
+  bool varies(const clang::Expr *E);
+  std::string variableKey(const clang::ValueDecl *V);
   static std::string memberKey(const std::string &object, const clang::Decl *member);
   // The object that an lvalue denotes. For a pointer, the pointer's value.
   std::string key(const clang::Expr *E);

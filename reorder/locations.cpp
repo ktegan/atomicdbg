@@ -16,14 +16,38 @@ static const CXXRecordDecl *closureOf(const FunctionDecl *FD) {
   return MD && MD->getParent()->isLambda() ? MD->getParent() : nullptr;
 }
 
+static const DeclContext *functionOf(const Decl *D) {
+  auto *F = dyn_cast_or_null<FunctionDecl>(D->getParentFunctionOrMethod());
+  return F ? F->getCanonicalDecl() : nullptr;
+}
+
 static std::string addressText(const void *p) { char b[32]; snprintf(b, sizeof b, "%p", p); return b; }
 static std::string deref(const std::string &k) { return !k.empty() && k[0] == '&' ? k.substr(1) : "*" + k; }
 
-std::string Locations::declKey(const Decl *D) { return "D" + addressText(D); }
+// The element `index` places after the object `k`, which may be an element.
+static std::string elementAfter(const std::string &k, const std::string &index) {
+  size_t open = k.rfind('[');
+  long long at, by;
+  if (index == "0") return k;
+  const bool element = open != std::string::npos && k.back() == ']' && !StringRef(k).slice(open + 1, k.size() - 1).getAsInteger(10, at);
+  if (element && at == 0) return k.substr(0, open) + "[" + index + "]";
+  if (element && !StringRef(index).getAsInteger(10, by)) return k.substr(0, open) + "[" + std::to_string(at + by) + "]";
+  return k + "[" + index + "]";
+}
+
+std::string Locations::variableKey(const ValueDecl *V) {
+  auto *Var = dyn_cast<VarDecl>(V);
+  const DeclContext *F = Var && Var->hasGlobalStorage() ? nullptr : functionOf(V);
+  auto call = names.calls.find(F);
+  if (F && call == names.calls.end()) return unknown(); // the function has returned
+  return "D" + addressText(V->getCanonicalDecl()) + "#" + std::to_string(F ? call->second : 0);
+}
 std::string Locations::memberKey(const std::string &object, const Decl *member) { return object + "." + addressText(member); }
 
 Locations::Locations(ASTContext &Ctx, const BodyFacts &Facts, const FunctionDecl *FD) : Ctx(Ctx), Facts(Facts) {
-  names.closure = closureOf(FD);
+  names.closure = RootClosure = closureOf(FD);
+  names.calls[FD->getCanonicalDecl()] = 0;
+  for (const DeclContext *F = functionOf(FD); F; F = functionOf(cast<Decl>(F))) names.calls[F] = 0;
 }
 
 Names Locations::namesIn(const FunctionDecl *Def, ArrayRef<Expr *> args, const std::string &self, Sharing selfSharing) {
@@ -31,6 +55,7 @@ Names Locations::namesIn(const FunctionDecl *Def, ArrayRef<Expr *> args, const s
   callee.self = self;
   callee.selfSharing = selfSharing;
   callee.closure = closureOf(Def);
+  callee.calls[Def->getCanonicalDecl()] = ++CallCount;
   for (unsigned i = 0; i < Def->getNumParams() && i < args.size(); ++i) {
     const ParmVarDecl *P = Def->getParamDecl(i);
     const Decl *D = P->getCanonicalDecl();
@@ -45,13 +70,28 @@ Names Locations::namesIn(const FunctionDecl *Def, ArrayRef<Expr *> args, const s
   return callee;
 }
 
+// Whether the lambda has its own copy of a variable.
+static bool copies(const CXXRecordDecl *Closure, const Decl *V) {
+  for (const LambdaCapture &C : Closure->captures())
+    if (C.capturesVariable() && C.getCapturedVar()->getCanonicalDecl() == V) return C.getCaptureKind() == LCK_ByCopy;
+  return false;
+}
+
 bool Locations::varies(const Expr *E) {
   E = E->IgnoreParenImpCasts();
   if (auto *D = dyn_cast<DeclRefExpr>(E)) {
-    auto *V = dyn_cast<VarDecl>(D->getDecl());
-    if (!V) return false;
-    const Decl *C = V->getCanonicalDecl();
-    if (Facts.mutated.count(C) || names.varying.count(C)) return true;
+    const Decl *C = D->getDecl()->getCanonicalDecl();
+    if (names.varying.count(C)) return true;
+    if (RootClosure && names.closure == RootClosure && RootClosure->getLambdaCallOperator()->isConst() && copies(RootClosure, C))
+      return false;
+    if (Facts.mutated.count(C)) return true;
+    if (auto *B = dyn_cast<BindingDecl>(C)) {
+      auto *Whole = cast<VarDecl>(B->getDecomposedDecl());
+      return names.varying.count(Whole->getCanonicalDecl()) || Whole->getType()->isReferenceType() || Whole->hasGlobalStorage();
+    }
+    auto *V = dyn_cast<VarDecl>(C);
+    if (!V || V->getType()->isArrayType()) return false;
+    if (!V->hasGlobalStorage() && !names.calls.count(functionOf(V))) return true;
     return !names.alias.count(C) && !constant(E) && (V->hasGlobalStorage() || V->getType()->isReferenceType());
   }
   if (isa<CXXThisExpr>(E)) return false;
@@ -91,11 +131,14 @@ std::string Locations::valueKey(const Expr *E) {
 }
 
 std::string Locations::key(const Expr *E) {
+  if (auto *C = dyn_cast<ImplicitCastExpr>(E->IgnoreParens()); C && C->getCastKind() == CK_ArrayToPointerDecay)
+    return "&" + key(C->getSubExpr()) + "[0]";
   E = E->IgnoreParenImpCasts();
   if (auto *D = dyn_cast<DeclRefExpr>(E)) {
-    const Decl *d = D->getDecl()->getCanonicalDecl();
-    auto it = names.alias.find(d);
-    return it != names.alias.end() ? it->second : declKey(d);
+    auto it = names.alias.find(D->getDecl()->getCanonicalDecl());
+    if (it != names.alias.end()) return it->second;
+    if (auto *B = dyn_cast<BindingDecl>(D->getDecl()); B && B->getBinding() && !B->getHoldingVar()) return key(B->getBinding());
+    return variableKey(D->getDecl());
   }
   if (isa<CXXThisExpr>(E)) return "&" + names.self;
   if (auto *M = dyn_cast<MemberExpr>(E)) {
@@ -107,8 +150,8 @@ std::string Locations::key(const Expr *E) {
     if (U->getOpcode() == UO_AddrOf) return "&" + key(U->getSubExpr());
   }
   if (auto *A = dyn_cast<ArraySubscriptExpr>(E)) {
-    std::string b = A->getBase()->IgnoreParenImpCasts()->getType()->isPointerType() ? derefKey(A->getBase()) : key(A->getBase());
-    return b + "[" + valueKey(A->getIdx()) + "]";
+    if (A->getBase()->IgnoreParenImpCasts()->getType()->isPointerType()) return elementAfter(derefKey(A->getBase()), valueKey(A->getIdx()));
+    return key(A->getBase()->IgnoreParenImpCasts()) + "[" + valueKey(A->getIdx()) + "]";
   }
   return unknown();
 }

@@ -91,11 +91,12 @@ every plain access, so races can be checked without the runtime.
 |---|---|
 | `name`, `file`, `line_start`, `line_end` | the function (template instantiations are listed separately) |
 | `ops[]` | memory operations, including those of inlined callees, in control-flow order (fields below) |
-| `must_precede[]` | `{from, to, reason}`: when op `to` runs after op `from`, it cannot be reordered before it. An edge is left out if other edges on every path imply it |
+| `must_precede[]` | `{from, to, reason}`: when op `to` runs after op `from`, it cannot be reordered before it. It is left out if some op on every path between them is ordered with both, and then the pair is in none of the lists |
 | `may_swap[]` | `[a, b]` pairs of ops (not fences) where `b` can run after `a` but may be reordered before it |
+| `may_swap_part[]` | the same, but only for the load or the store of a read-modify-write; the rest of the pair keeps its order |
 | `notes[]` | explanations of common pitfalls |
 
-Ops in different branches appear in neither list. If `from`/`a` comes after
+Ops in different branches are in none of the lists either. If `from`/`a` comes after
 `to`/`b` in `ops[]`, the pair is in a loop and spans two iterations.
 
 Fields of each entry in `ops[]`:

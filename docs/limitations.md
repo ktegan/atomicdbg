@@ -194,7 +194,8 @@ race on it.
 - **Locations** are identified by declaration: the variable and member path,
   with `p->f` and `(*p).f` the same. Different pointers are assumed not to
   alias. A reassigned pointer or a changed index gives a new location each
-  time, so only barriers order those operations.
+  time, so only barriers order those operations. Two `atomic_ref` objects count
+  as two locations, even if they refer to the same variable.
 - **Dependencies** do not order operations: C++ only keeps them for
   `memory_order_consume`.
 - **Memory orders** are found by evaluating constant expressions, template

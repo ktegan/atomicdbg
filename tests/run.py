@@ -142,7 +142,7 @@ def run_tool(case):
         return False, repr(e)
 
 
-RESULTS = {"CAN be reordered": "swap", "always in program order": "fixed", "never both executed": "exclusive",
+RESULTS = {"CAN be reordered": "swap", "partly in program order": "part", "always in program order": "fixed", "never both executed": "exclusive",
            "no memory operation": "none"}
 
 

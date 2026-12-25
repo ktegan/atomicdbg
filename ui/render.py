@@ -113,6 +113,7 @@ def render_reorder(d):
         span = lambda a, b: abs(pos[b] - pos[a])
         musts = [(e["from"], e["to"], e["reason"]) for e in f["must_precede"]]
         swaps = [(a, b, f"may swap: {pos[a] + 1} and {pos[b] + 1}") for a, b in f["may_swap"]]
+        swaps += [(a, b, f"one part of a read-modify-write may swap: {pos[a] + 1} and {pos[b] + 1}") for a, b in f["may_swap_part"]]
         # Arcs bulge by span, scaled to fit a gutter: must-precede arcs on the
         # left of the operations, may-swap arcs on the right.
         gutter = lambda es: min(30 + 10 * max((span(a, b) for a, b, _ in es), default=0), 320)

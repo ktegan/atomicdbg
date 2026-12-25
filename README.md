@@ -193,7 +193,7 @@ FastQueue<Msg, 2>::write  (fastqueue.h:24-39)
     3    37  store release  mReadCounter                                  -
   ...
   query: line 30 (store release  mWriteCounter) vs line 35 (store relaxed (memcpy, racy scope)  *dst)
-    CAN be reordered: no rule orders them, directly or through other operations.
+    CAN be reordered: no rule orders them.
 ```
 
 A release store only keeps *earlier* operations before it, and an acquire load

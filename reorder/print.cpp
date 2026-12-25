@@ -16,11 +16,14 @@ std::string opLabel(const Op &o) {
 
 std::string baseName(const std::string &f) { auto p = f.rfind('/'); return p == std::string::npos ? f : f.substr(p + 1); }
 
-// Prints the rules that keep y after x, one line per step.
-void chain(const Func &F, const Analysis &A, int x, int y, int depth, llvm::raw_ostream &os) {
-  const Rel &r = A[x][y];
-  if (r.via != x && depth < (int)A.size() && A[x][r.via].fixed) chain(F, A, x, r.via, depth + 1, os);
-  os << "      line " << F.ops[r.via].line << " -> line " << F.ops[y].line << ": " << r.why << "\n";
+// Prints which rule orders each part of x and y, one line per part.
+void rules(const Op &x, const Op &y, const Rel &r, llvm::raw_ostream &os) {
+  auto line = [](Rel::Part part, const Op &o) {
+    return std::string(part == Rel::Load ? "load of " : part == Rel::Store ? "store of " : "") + "line " + std::to_string(o.line);
+  };
+  for (const Rel::Pair &p : r.parts)
+    os << "      " << line(p.x, x) << (p.why.empty() ? " <-> " : " -> ") << line(p.y, y) << ": "
+       << (p.why.empty() ? "no rule orders them" : p.why) << "\n";
 }
 
 void explain(const Func &F, const Analysis &A, int la, int lb, llvm::raw_ostream &os) {
@@ -40,16 +43,19 @@ void explain(const Func &F, const Analysis &A, int la, int lb, llvm::raw_ostream
   os << "  query: line " << x.line << " (" << opLabel(x) << ") vs line " << y.line << " (" << opLabel(y) << ")\n";
   if (!A[a][b].reach && a == b) os << "    a single operation, not in a loop: there is nothing to reorder it with.\n";
   else if (!A[a][b].reach) os << "    never both executed in one pass (different branches).\n";
-  else if (!A[a][b].fixed) os << "    CAN be reordered: no rule orders them, directly or through other operations.\n";
-  else {
+  else if (A[a][b].fixed()) {
     os << "    always in program order, because:\n";
-    chain(F, A, a, b, 0, os);
-  }
+    rules(x, y, A[a][b], os);
+  } else if (A[a][b].partly()) {
+    os << "    partly in program order (an rmw is a load, then a store):\n";
+    rules(x, y, A[a][b], os);
+  } else os << "    CAN be reordered: no rule orders them.\n";
 }
 
 } // namespace
 
 void printText(const std::vector<Func> &funcs, const std::vector<Query> &queries, llvm::raw_ostream &os) {
+  bool anyPart = false;
   for (const Func &F : funcs) {
     Analysis A = analyze(F);
     os << F.name << "  (" << baseName(F.file) << ":" << F.line0 << "-" << F.line1 << ")\n";
@@ -63,8 +69,13 @@ void printText(const std::vector<Func> &funcs, const std::vector<Query> &queries
       else {
         for (size_t j = 0; j < F.ops.size(); ++j) {
           if (j == i || F.ops[j].fence()) continue;
-          if (A[j][i].reach && !A[j][i].fixed) moves += " ^" + std::to_string(j + 1);
-          if (A[i][j].reach && !A[i][j].fixed) moves += " v" + std::to_string(j + 1);
+          auto list = [&](const Rel &r, const char *arrow) {
+            if (!r.reach || r.fixed()) return;
+            moves += arrow + std::to_string(j + 1) + (r.partly() ? "*" : "");
+            anyPart |= r.partly();
+          };
+          list(A[j][i], " ^");
+          list(A[i][j], " v");
         }
         moves = moves.empty() ? "-" : moves.substr(1);
       }
@@ -77,13 +88,14 @@ void printText(const std::vector<Func> &funcs, const std::vector<Query> &queries
   if (!funcs.empty())
     os << "^N / vN: the operation can be reordered above / below operation N (in a loop, also N of the\n"
           "previous / next iteration). Operations in different branches are not compared.\n";
+  if (anyPart) os << "*: only for one part of an rmw, its load or its store. --query shows which.\n";
 }
 
 llvm::json::Value toJson(const std::vector<Func> &funcs) {
   llvm::json::Array out;
   for (const Func &F : funcs) {
     Analysis A = analyze(F);
-    llvm::json::Array ops, edges, swaps, ns;
+    llvm::json::Array ops, edges, swaps, partSwaps, ns;
     for (size_t k = 0; k < F.ops.size(); ++k) {
       const Op &o = F.ops[k];
       llvm::json::Object j{{"id", (int)k}, {"line", o.line}, {"col", o.col}, {"kind", name(o.kind)},
@@ -96,13 +108,15 @@ llvm::json::Value toJson(const std::vector<Func> &funcs) {
       for (size_t b = 0; b < F.ops.size(); ++b) {
         const Rel &r = A[a][b];
         if (!r.reach || a == b) continue;
-        if (!r.fixed) swaps.push_back(llvm::json::Array{(int)a, (int)b});
-        else if (!implied(A, a, b)) edges.push_back(llvm::json::Object{{"from", (int)a}, {"to", (int)b}, {"reason", r.via == (int)a ? r.why : "through line " + std::to_string(F.ops[r.via].line) + ": " + r.why}});
+        if (r.partly()) partSwaps.push_back(llvm::json::Array{(int)a, (int)b});
+        else if (!r.fixed()) swaps.push_back(llvm::json::Array{(int)a, (int)b});
+        else if (!implied(A, a, b)) edges.push_back(llvm::json::Object{{"from", (int)a}, {"to", (int)b}, {"reason", r.parts[0].why}});
       }
     for (auto &n : notes(F, A)) ns.push_back(n);
     out.push_back(llvm::json::Object{{"name", F.name}, {"file", F.file}, {"line_start", F.line0},
                                        {"line_end", F.line1}, {"ops", std::move(ops)},
                                        {"must_precede", std::move(edges)}, {"may_swap", std::move(swaps)},
+                                       {"may_swap_part", std::move(partSwaps)},
                                        {"notes", std::move(ns)}});
   }
   return llvm::json::Object{{"tool", "atomicdbg"}, {"kind", "reorder"}, {"version", 1}, {"functions", std::move(out)}};

@@ -299,8 +299,12 @@ A clang tool builds a flow graph of the memory operations in each function,
 from clang's CFG. The bodies of called functions are inlined.
 - It applies the one-directional barrier rules of acquire, release, seq_cst
   and fences.
-- It keeps operations on the same location in order. The exception is a store
-  followed by a load, which store forwarding can satisfy early.
+- It keeps operations on the same location in order.
+- It treats a read-modify-write as a load, then a store. Acquire orders only
+  the load, and release only the store.
+- It does not chain the rules. If x stays before c, and c before y, y may
+  still become visible before x.
+- Operands that C++ may run in either order are not ordered.
 - A pair is ordered only if it is ordered on every path.
 - In a loop, it also compares operations across iterations, including an
   operation with itself.

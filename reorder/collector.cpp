@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <tuple>
 #include <utility>
 
 using namespace clang;
@@ -49,6 +50,23 @@ std::vector<const CFGBlock *> reversePostOrder(const CFG &G) {
   return order;
 }
 
+// The blocks that can run again after themselves.
+std::set<const CFGBlock *> loopBlocks(const CFG &G) {
+  std::set<const CFGBlock *> loops;
+  for (const CFGBlock *B : G) {
+    std::set<const CFGBlock *> seen;
+    std::vector<const CFGBlock *> work{B};
+    while (!work.empty() && !seen.count(B)) {
+      const CFGBlock *C = work.back();
+      work.pop_back();
+      for (const CFGBlock *S : C->succs())
+        if (S && seen.insert(S).second) work.push_back(S);
+    }
+    if (seen.count(B)) loops.insert(B);
+  }
+  return loops;
+}
+
 // Collects one function's operations and flow graph, inlining calls.
 class Collector {
   ASTContext &Ctx;
@@ -66,18 +84,35 @@ class Collector {
     bool racy = false;                         // called inside a racy scope
     std::set<const Stmt *> elems;              // statements its CFG lists itself
     std::map<const Decl *, std::string> order; // memory_order parameters -> constant order
+    bool loop = false;                         // called in a loop
+    bool catches = false;                      // an exception that leaves it reaches a handler
+    std::vector<std::pair<int, int>> operands; // around the call: see Op::operands
+    std::map<const Stmt *, int> expressions;   // the numbers in Op::operands
   } Cur;                                       // the function being built
+  bool inLoop = false;                         // the block being built can run again
+  Context At;                                  // of the statement being walked
+  int Expressions = 0;                         // numbers in Op::operands
+  int Inlined = 0;                             // calls inlined so far
   std::map<const FunctionDecl *, std::unique_ptr<CFG>> Cfgs;
-  std::vector<std::pair<int, const CXXTryStmt *>> Throws; // nodes after which the try's handlers may run
+  // Where an exception may leave the function being built, and what it finds
+  // there. Each is resolved when its function has been built.
+  struct Throw { int node; Context at; };
+  std::vector<Throw> Throws;
+  std::map<const VarDecl *, std::pair<int, int>> Destroyed; // variable -> first and last node of its destructor
 
 public:
   Collector(ASTContext &C, const FunctionDecl *FD, const CollectOptions &Opt, Func &F, std::vector<Site> &Sites)
-      : Ctx(C), SM(C.getSourceManager()), Opt(Opt), F(F), Sites(Sites), Where(C, Facts, FD), Stack{FD} {}
+      : Ctx(C), SM(C.getSourceManager()), Opt(Opt), F(F), Sites(Sites), Where(C, Facts, FD), Stack{FD} {
+    // What else changes the variables that a lambda captures by reference.
+    const Decl *Outer = FD;
+    while (auto *C = Outer->getParentFunctionOrMethod()) Outer = cast<Decl>(C);
+    if (auto *F = dyn_cast<FunctionDecl>(Outer); F && F != FD && F->getBody()) scanMutations(F->getBody(), Facts);
+  }
 
   // Builds the graph of the body of the function on top of Stack: returns
   // (entry node, exit node).
   std::pair<int, int> build(const FunctionDecl *FD, Stmt *Body) {
-    if (Scanned.insert(Body).second) scanBody(Body, SM, Facts);
+    if (Scanned.insert(Body).second) scanBody(Body, Ctx, Facts);
     Cur.elems.clear();
     CFG::BuildOptions BO;
     BO.AddInitializers = BO.AddImplicitDtors = BO.AddTemporaryDtors = true;
@@ -85,6 +120,8 @@ public:
     if (!G) G = CFG::buildCFG(FD, Body, &Ctx, BO);
     int in = node(-1);
     cur = in;
+    const size_t firstThrow = Throws.size();
+    Destroyed.clear();
     if (!G) { // no CFG: straight-line code
       walk(Body, true);
       return {in, cur};
@@ -96,10 +133,12 @@ public:
     for (const CFGBlock *B : *G)
       if (auto *T = dyn_cast_or_null<CXXTryStmt>(B->getTerminatorStmt())) handlers[T] = B;
     const std::vector<const CFGBlock *> order = reversePostOrder(*G);
+    const std::set<const CFGBlock *> loops = loopBlocks(*G);
     std::map<const CFGBlock *, std::pair<int, int>> bn;
     for (const CFGBlock *B : order) {
       int b = B == &G->getEntry() ? in : node(-1);
       cur = b;
+      inLoop = Cur.loop || loops.count(B);
       for (const CFGElement &E : *B)
         element(E);
       bn[B] = {b, cur};
@@ -107,10 +146,9 @@ public:
     for (const CFGBlock *B : order)
       for (const CFGBlock::AdjacentBlock &S : B->succs())
         if (S.getReachableBlock() && bn.count(S.getReachableBlock())) edge(bn[B].second, bn[S.getReachableBlock()].first);
-    std::erase_if(Throws, [&](auto &t) {
-      auto it = handlers.find(t.second);
-      if (it != handlers.end()) edge(t.first, bn[it->second].first);
-      return it != handlers.end();
+    unwind(firstThrow, [&](const CXXTryStmt *T) {
+      auto it = handlers.find(T);
+      return it == handlers.end() ? -1 : bn[it->second].first;
     });
     int out = bn.count(&G->getExit()) ? bn[&G->getExit()].second : node(-1);
     return {in, out};
@@ -123,13 +161,30 @@ private:
     return F.nodeOp.size() - 1;
   }
   void edge(int a, int b) { F.succ[a].push_back(b); }
+  // Continues the chain with node `n`.
+  int then(int n) {
+    edge(cur, n);
+    return cur = n;
+  }
 
   void addOp(Op o) {
     o.inlinedFrom = Cur.inlined;
+    o.operands = operands();
     F.ops.push_back(std::move(o));
-    int n = node(F.ops.size() - 1);
-    edge(cur, n);
-    cur = n;
+    then(node(F.ops.size() - 1));
+  }
+
+  // The operands around the statement being walked, in all its callers too.
+  std::vector<std::pair<int, int>> operands() {
+    std::vector<std::pair<int, int>> own, all = Cur.operands;
+    for (int o = At.operand; o >= 0; o = Facts.operands[o].outer) {
+      const BodyFacts::Operand &O = Facts.operands[o];
+      auto [it, isNew] = Cur.expressions.try_emplace(O.expr, Expressions);
+      Expressions += isNew;
+      own.push_back({it->second, O.index});
+    }
+    all.insert(all.end(), own.rbegin(), own.rend());
+    return all;
   }
 
   void element(const CFGElement &E) {
@@ -142,7 +197,11 @@ private:
     Callee c{Dtor, Where.unknown(), Sharing::Local};
     if (auto A = E.getAs<CFGAutomaticObjDtor>()) {
       const VarDecl *V = A->getVarDecl()->getCanonicalDecl();
-      c = {Dtor, Locations::declKey(V), Where.sharing(V)};
+      c = {Dtor, Where.variableKey(V), Where.sharing(V)};
+      int begin = cur = then(node(-1));
+      inlineBody(c, {}, Cur.racy);
+      Destroyed[V] = {begin, cur};
+      return;
     } else if (E.getAs<CFGBaseDtor>()) c = {Dtor, Where.names.self, Where.names.selfSharing};
     else if (auto M = E.getAs<CFGMemberDtor>())
       c = {Dtor, Locations::memberKey(Where.names.self, M->getFieldDecl()->getCanonicalDecl()), Where.names.selfSharing};
@@ -150,26 +209,71 @@ private:
     inlineBody(c, {}, Cur.racy);
   }
 
+  // Leads each exception from Throws[first] on through the destructors of the
+  // variables in scope to its handler. One that leaves the function stays in
+  // Throws, for its caller.
+  template <class HandlerOf> void unwind(size_t first, HandlerOf handlerOf) {
+    std::vector<Throw> open(Throws.begin() + first, Throws.end());
+    Throws.resize(first);
+    std::map<std::pair<const CXXTryStmt *, int>, int> entries; // exceptions that take the same way share it
+    for (const Throw &t : open) {
+      auto [it, isNew] = entries.try_emplace({t.at.tryBlock, t.at.scope}, 0);
+      if (isNew) {
+        int from = it->second = node(-1), until = t.at.tryBlock ? Facts.contexts[t.at.tryBlock].scope : -1;
+        for (int s = t.at.scope; s >= 0 && s != until; s = Facts.scopes[s].outer)
+          if (auto d = Destroyed.find(Facts.scopes[s].var); d != Destroyed.end()) from = copyAfter(from, d->second.first, d->second.second);
+        if (t.at.tryBlock) edge(from, handlerOf(t.at.tryBlock));
+        else Throws.push_back({from, {}});
+      }
+      edge(t.node, it->second);
+    }
+  }
+
+  // Copies the nodes from `begin` to `end`, to run after `from`. Returns the last one.
+  int copyAfter(int from, int begin, int end) {
+    int shift = (int)F.nodeOp.size() - begin;
+    for (int v = begin; v <= end; ++v) {
+      int copy = node(F.nodeOp[v]);
+      for (int w : std::vector<int>(F.succ[v]))
+        if (w >= begin && w <= end) edge(copy, w + shift);
+    }
+    edge(from, begin + shift);
+    return end + shift;
+  }
+
   // Post-order walk of a statement; sub-statements the CFG lists separately
   // are visited at their own place.
   void walk(Stmt *S, bool top) {
     if (!S || (!top && Cur.elems.count(S))) return;
-    if (isa<LambdaExpr>(S)) return; // analysed separately
-    for (Stmt *C : S->children()) walk(C, false);
-    int before = cur;
-    visit(S);
-    // The callee may throw anywhere: before or after its operations.
-    if (auto it = Facts.tries.find(S); it != Facts.tries.end() && mayThrow(S)) {
-      Throws.push_back({before, it->second});
-      if (cur != before) Throws.push_back({cur, it->second});
+    if (auto *L = dyn_cast<LambdaExpr>(S)) { // its body is analysed separately
+      Where.names.closures[L->getLambdaClass()] = {Where.names.self, Where.names.selfSharing};
+      return;
     }
+    const Context outer = At;
+    // A default argument or initializer belongs to the statement that uses it.
+    if (auto it = Facts.contexts.find(S); it != Facts.contexts.end()) At = it->second;
+    if (auto *D = dyn_cast<CXXDefaultArgExpr>(S)) walk(D->getExpr(), false);
+    if (auto *D = dyn_cast<CXXDefaultInitExpr>(S)) walk(D->getExpr(), false);
+    for (Stmt *C : S->children()) walk(C, false);
+    const int before = cur, inlined = Inlined;
+    visit(S);
+    // A callee that is not inlined may throw before or after its operations.
+    if ((At.tryBlock || Cur.catches) && Inlined == inlined && mayThrow(S)) {
+      Throws.push_back({before, At});
+      if (cur != before) Throws.push_back({cur, At});
+    }
+    At = outer;
   }
 
   static bool mayThrow(const Stmt *S) {
     const FunctionDecl *D = nullptr;
     if (auto *C = dyn_cast<CallExpr>(S)) D = C->getDirectCallee();
     else if (auto *C = dyn_cast<CXXConstructExpr>(S)) D = C->getConstructor();
-    else return isa<CXXNewExpr>(S);
+    else if (auto *C = dyn_cast<CXXDynamicCastExpr>(S)) return C->getType()->isRecordType(); // to a reference
+    else return isa<CXXNewExpr, CXXThrowExpr>(S);
+    return mayThrow(D);
+  }
+  static bool mayThrow(const FunctionDecl *D) {
     auto *T = D ? D->getType()->getAs<FunctionProtoType>() : nullptr;
     return !T || !T->isNothrow();
   }
@@ -188,9 +292,16 @@ private:
       if (U->isIncrementDecrementOp()) plainAccess(U, U->getSubExpr(), Kind::Write, U->getOpcodeStr(U->getOpcode()));
     } else if (auto *D = dyn_cast<DeclStmt>(S)) {
       for (Decl *X : D->decls())
-        if (auto *V = dyn_cast<VarDecl>(X); V && V->getInit() && V->getType()->isReferenceType())
-          Where.names.alias[V->getCanonicalDecl()] = Where.key(V->getInit());
+        if (auto *V = dyn_cast<VarDecl>(X)) declare(V);
     }
+  }
+
+  void declare(const VarDecl *V) {
+    const Decl *D = V->getCanonicalDecl();
+    bool isRef = V->getType()->isReferenceType();
+    if (isRef && V->getInit()) Where.names.alias[D] = Where.key(V->getInit());
+    // Initialized again each time, or a reference to what varies.
+    if (inLoop || (isRef && V->getInit() && Where.varies(V->getInit()))) Where.names.varying.insert(D);
   }
 
   // ---------------------------------------------------------------- operations
@@ -306,8 +417,8 @@ private:
   // The order a non-literal argument evaluates to; "" if unknown.
   std::string constOrder(Expr *E) {
     if (auto *D = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts())) {
-      auto it = Cur.order.find(D->getDecl()->getCanonicalDecl());
-      if (it != Cur.order.end()) return it->second;
+      const Decl *P = D->getDecl()->getCanonicalDecl();
+      if (auto it = Cur.order.find(P); it != Cur.order.end()) return Facts.mutated.count(P) ? "" : it->second;
     }
     Expr::EvalResult R;
     if (!E->isValueDependent() && E->EvaluateAsRValue(R, Ctx) && R.Val.isInt()) {
@@ -344,9 +455,9 @@ private:
     if (isOperator) implicitSite(Call, kind);
     setOrder(o, order);
     if (name.starts_with("compare_exchange")) {
-      // A failed compare_exchange stores nothing. It is a load with the
-      // failure order, which defaults to the success order without release. So
-      // a rule holds only if it holds for both outcomes.
+      // The load has the failure order if the compare_exchange fails. That
+      // defaults to the success order without release. So a rule about the load
+      // holds only if it holds for both outcomes.
       if (fail.empty() || isa<CXXDefaultArgExpr>(orders[1]->IgnoreImplicit()))
         fail = order == "acq_rel" ? "acquire" : order == "release" ? "relaxed" : order;
       Op f;
@@ -354,8 +465,6 @@ private:
       setOrder(f, fail);
       o.acq = o.acq && f.acq;
       o.sc = o.sc && f.sc;
-      o.rel = false;
-      o.mayFail = true;
       if (fail != order) o.order = order + "/" + fail;
     }
     addAccess(o, Call);
@@ -445,7 +554,6 @@ private:
     o.loc = pointeeText(P, true);
     o.object = Where.object(Where.derefKey(P));
     setOrder(o, release ? "release" : N.starts_with("__sync_lock_test_and_set") ? "acquire" : "seq_cst");
-    if (N.contains("compare_and_swap")) o.mayFail = true, o.rel = false;
     addAccess(o, C);
   }
 
@@ -462,8 +570,10 @@ private:
     if (!D) return;
     Callee c{D, Where.names.self, Where.names.selfSharing};
     auto *M = dyn_cast<CXXMethodDecl>(D);
-    // In a lambda, `this` is the enclosing function's.
-    if (M && !M->isStatic() && !M->getParent()->isLambda() && Obj && !isa<CXXThisExpr>(Obj->IgnoreParenImpCasts())) {
+    if (M && M->getParent()->isLambda()) { // `this` is the one where it was created
+      auto it = Where.names.closures.find(M->getParent());
+      std::tie(c.self, c.selfSharing) = it != Where.names.closures.end() ? it->second : std::pair(Where.unknown(), Sharing::Shared);
+    } else if (M && !M->isStatic() && Obj && !isa<CXXThisExpr>(Obj->IgnoreParenImpCasts())) {
       Expr *O = Obj->IgnoreParenImpCasts();
       c.self = O->getType()->isPointerType() ? Where.derefKey(O) : Where.key(O);
       c.selfSharing = Sharing::Shared;
@@ -480,13 +590,19 @@ private:
         std::find(Stack.begin(), Stack.end(), Def) != Stack.end())
       return;
     // What it is called with, in the caller's names.
-    Frame callee{.inlined = Def->getQualifiedNameAsString(), .racy = racy, .elems = {}, .order = Cur.order};
+    Frame callee{.inlined = Def->getQualifiedNameAsString(), .racy = racy, .elems = {}, .order = Cur.order, .loop = inLoop,
+                 .catches = (At.tryBlock || Cur.catches) && mayThrow(Def), .operands = operands(), .expressions = {}};
     for (unsigned i = 0; i < Def->getNumParams() && i < args.size(); ++i)
       if (const ParmVarDecl *P = Def->getParamDecl(i); isMemoryOrder(P->getType()))
         if (std::string o = constOrder(args[i]); !o.empty()) callee.order[P->getCanonicalDecl()] = o;
     Names callerNames = std::exchange(Where.names, Where.namesIn(Def, args, c.self, c.selfSharing));
     Frame caller = std::exchange(Cur, std::move(callee));
+    auto callerDestroyed = std::exchange(Destroyed, {});
+    const Context call = std::exchange(At, {});
+    const bool callerLoop = inLoop;
+    const size_t firstThrow = Throws.size();
     Stack.push_back(Def);
+    ++Inlined;
     int from = cur;
     auto [in, out] = build(Def, Body);
     edge(from, in);
@@ -494,13 +610,17 @@ private:
     Stack.pop_back();
     Cur = std::move(caller);
     Where.names = std::move(callerNames);
+    Destroyed = std::move(callerDestroyed);
+    inLoop = callerLoop;
+    At = call;
+    for (size_t i = firstThrow; i < Throws.size(); ++i) Throws[i].at = call;
   }
 
   void visitConstruct(CXXConstructExpr *C) {
     if (isAtomicType(C->getType())) return;
     Callee c{C->getConstructor(), Where.unknown(), Sharing::Local};
     if (auto it = Facts.variables.find(C); it != Facts.variables.end())
-      c = {C->getConstructor(), Locations::declKey(it->second), Where.sharing(it->second)};
+      c = {C->getConstructor(), Where.variableKey(it->second), Where.sharing(it->second)};
     inlineBody(c, {C->getArgs(), C->getNumArgs()}, inRacy(C));
   }
 

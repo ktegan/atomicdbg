@@ -105,6 +105,12 @@ checks only the bounds. It can take atomicdbg's results from a report:
     validate/bounds.py
     validate/bounds.py --adbg-from build/litmus/c++.json build/litmus/gen
 
+`reorder_rules.py` checks the rules of `adbg reorder`. It asks the checker
+whether another thread can see two operations out of order, for every pair of
+operations with a fence, an operation or nothing between them:
+
+    validate/reorder_rules.py build/reorder-rules
+
 ## The reference models
 
 - `cat/cpp20.cat` is the C++20 axioms. It starts from herd7's RC11. It makes
