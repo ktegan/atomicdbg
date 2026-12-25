@@ -400,4 +400,5 @@ The two processors differ in a few rules:
 | `binary/arm64.py`, `binary/riscv64.py` | which registers an instruction uses, and how it orders memory |
 | `binary/weak_models.py` | ARM64 and RISC-V: threads and system calls |
 | `binary/promising.py` | ARM64 and RISC-V: the memory model and the search |
+| `binary/clocks.py` | vector clocks, and views as sets of writes |
 | `driver/binary.py` | builds the tests, and prints the results |

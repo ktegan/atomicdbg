@@ -48,14 +48,16 @@ def cross(target):
 def build(files, compiler, opt, tmp, target=None):
     """Builds the tests with the user's compiler and flags. Only -g is added, which does not change the code."""
     commands, inputs, (compiling, linking) = {}, [], cross(target)
+    names = {"aarch64": "arm64", "riscv64": "riscv64"}
+    hint = f". Building for {target} needs its C++ library, such as libstdc++-14-dev-{names[target]}-cross, or ADBG_SYSROOT" if target else ""
     for i, f in enumerate(pathlib.Path(f).resolve() for f in files):
         inputs.append(f"{tmp}/{i}.o" if is_source(f) else str(f))
         if is_source(f): commands[inputs[-1]] = compiler.command(f, *compiling, opt, "-g", "-pthread", "-DADBG_STRESS")
     start, program = f"{tmp}/start.o", f"{tmp}/test"
     commands[start] = [CC, *compiling, "-O1", str(ROOT / "runtime/binary.c")]
     for out, command in commands.items():
-        if subprocess.run([*command, "-c", "-o", out]).returncode: sys.exit("adbg: compilation failed")
-    if subprocess.run([CXX, *linking, opt, "-g", "-pthread", *inputs, start, *compiler.cxxflags, "-o", program]).returncode: sys.exit("adbg: link failed")
+        if subprocess.run([*command, "-c", "-o", out]).returncode: sys.exit(f"adbg: compilation failed{hint}")
+    if subprocess.run([CXX, *linking, opt, "-g", "-pthread", *inputs, start, *compiler.cxxflags, "-o", program]).returncode: sys.exit(f"adbg: link failed{hint}")
     print("built with: " + " ".join([CC if all(map(is_c, files)) else CXX, *([f"--target={target}"] if target else []), opt, *(f"-D{d}" for d in compiler.define), *compiler.cxxflags]))
     return program
 
