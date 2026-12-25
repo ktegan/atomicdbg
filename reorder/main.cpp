@@ -37,6 +37,10 @@ int main(int argc, const char **argv) {
   if (file.empty()) return usage("no input file");
   Collected found;
   if (!collect(file, {argv + i, argv + argc}, opt, found)) return 1;
+  if (!opt.func.empty() && found.funcs.empty()) {
+    llvm::errs() << "adbg-reorder: no function with atomic operations has " << opt.func << " in its name\n";
+    return 2;
+  }
   if (sites) llvm::outs() << sitesJson(found.sites) << "\n";
   else if (json) llvm::outs() << toJson(found.funcs) << "\n";
   else printText(found.funcs, queries, llvm::outs());

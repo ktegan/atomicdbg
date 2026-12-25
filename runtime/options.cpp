@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -38,11 +39,12 @@ struct Args {
     if (next == end) usage("missing value for %s", opt.c_str());
     return *next++;
   }
-  long num(long lo = 0) {
+  long num(long lo = 0, long hi = INT_MAX) {
     const char *s = str();
     char *e;
+    errno = 0;
     long v = strtol(s, &e, 10);
-    if (*e || e == s || v < lo) usage("%s %s: expected a number, at least %ld", opt.c_str(), s, lo);
+    if (*e || e == s || errno || v < lo || v > hi) usage("%s %s: expected a number from %ld to %ld", opt.c_str(), s, lo, hi);
     return v;
   }
 };
@@ -74,6 +76,8 @@ void readIgnore(Args &a) {
   O.ignore.push_back(s);
 }
 
+bool boundGiven = false;
+
 struct Option {
   void (*read)(Args &);
   bool mayChange = false; // it may differ when a checkpoint is resumed
@@ -81,7 +85,7 @@ struct Option {
 
 const std::map<std::string, Option> kOptions = {
     // What to check.
-    {"--test", {[](Args &a) { O.test = a.str(); }}},
+    {"--test", {[](Args &a) { if (O.test = a.str(); O.test.empty()) usage("--test: missing name"); }}},
     {"--model", {readModel}},
     {"--ignore", {readIgnore}},
     {"--hb", {[](Args &a) { O.hbA = a.str(), O.hbB = a.str(); }}},
@@ -89,10 +93,10 @@ const std::map<std::string, Option> kOptions = {
     {"--no-promise-analysis", {[](Args &) { O.promiseAnalysis = false; }}},
     {"--fail-if-not-safe", {[](Args &) { O.failIfNotSafe = true; }}},
     // How far to search.
-    {"--bound", {[](Args &a) { O.bound = a.num(-1); }}},
-    {"--random", {[](Args &a) { O.randomRuns = a.num(); }}},
-    {"--seed", {[](Args &a) { O.seed = a.num(); }}},
-    {"--max-execs", {[](Args &a) { O.maxExecs = a.num(); }, true}},
+    {"--bound", {[](Args &a) { O.bound = a.num(-1), boundGiven = true; }}},
+    {"--random", {[](Args &a) { O.randomRuns = a.num(0, LONG_MAX); }}},
+    {"--seed", {[](Args &a) { O.seed = a.num(0, LONG_MAX); }}},
+    {"--max-execs", {[](Args &a) { O.maxExecs = a.num(0, LONG_MAX); }, true}},
     {"--max-steps", {[](Args &a) { O.maxSteps = a.num(); }}},
     {"--stale-repeat", {[](Args &a) { O.staleRepeat = a.num(); }}},
     {"--promise-events", {[](Args &a) { O.promiseEvents = a.num(); }}},
@@ -124,6 +128,8 @@ void parseOptions(int argc, char **argv) {
     if (!it->second.mayChange)
       for (char **p = first; p != a.next; ++p) O.fixedArgs += *p + std::string("\n");
   }
+  if (O.randomRuns && !boundGiven) O.bound = -1;
+  if (O.randomRuns && O.jobs > 1) usage("--jobs does not work with --random");
   if (!O.checkpoint.empty() && (O.test.empty() || O.randomRuns)) usage("--checkpoint needs --test and no --random");
   for (const std::string &f : {O.json, O.results, O.graphs, O.coverage, O.checkpoint.empty() ? "" : O.checkpoint + ".tmp"}) {
     if (f.empty()) continue;

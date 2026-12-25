@@ -8,21 +8,45 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
-#define MAX_TESTS 256
 #define MAX_OBS 32
 #define MAX_OUTCOMES 4096
 
-static struct { const char *name; void (*fn)(void); } tests[MAX_TESTS];
+static struct test { const char *name; void (*fn)(void); } *tests;
 static int ntests;
 
 void __adbg_register_test(const char *name, void (*fn)(void)) {
-  if (ntests < MAX_TESTS) { tests[ntests].name = name; tests[ntests].fn = fn; ntests++; }
+  tests = realloc(tests, (ntests + 1) * sizeof *tests);
+  tests[ntests++] = (struct test){name, fn};
+}
+
+static void too_many(const char *what, int max) {
+  printf("adbg: more than %d %s\n", max, what);
+  fflush(stdout);
+  _exit(2);
+}
+
+// The test that runs, for one that exits or crashes.
+static const char *running;
+static long run;
+static void at_exit(void) {
+  if (!running) return;
+  printf("FAIL  %s  exit called in run %ld\n", running, run);
+  fflush(stdout);
+  _exit(1);
+}
+static void on_crash(int sig) {
+  char b[256];
+  int n = snprintf(b, sizeof b, "FAIL  %.150s  %s in run %ld\n", running ? running : "(no test)", strsignal(sig), run);
+  if (write(1, b, n) < 0) {}
+  raise(sig); // the default action: SA_RESETHAND
 }
 
 static const char *names[MAX_OBS];
@@ -34,7 +58,7 @@ static int nouts, outs_full;
 void __adbg_observe(const char *name, long long v) {
   int i = 0;
   while (i < nobs && strcmp(names[i], name)) ++i;
-  if (i == MAX_OBS) return;
+  if (i == MAX_OBS) too_many("ADBG_OBSERVE names", MAX_OBS);
   if (i == nobs) names[nobs++] = name;
   vals[i] = v;
   seen[i] = 1;
@@ -48,14 +72,15 @@ void __adbg_assert_fail(const char *msg, const char *src) {
   if (atomic_fetch_add(&fails, 1) == 0) { atomic_store(&fail_src, src); atomic_compare_exchange_strong(&fail_msg, &none, msg); }
 }
 
-static struct { const char *name; long hits; } reach[64];
+#define MAX_REACH 64
+static struct { const char *name; long hits; } reach[MAX_REACH];
 static int nreach;
 
 void __adbg_reachable(const char *name, int hit, const char *src) {
   (void)src;
   int i = 0;
   while (i < nreach && strcmp(reach[i].name, name)) ++i;
-  if (i == 64) return;
+  if (i == MAX_REACH) too_many("ADBG_REACHABLE conditions", MAX_REACH);
   if (i == nreach) reach[nreach++].name = name;
   reach[i].hits += hit;
 }
@@ -223,7 +248,8 @@ static void record(void) {
   }
   if (k == nouts) {
     if (nouts == MAX_OUTCOMES) { outs_full = 1; return; }
-    for (int i = 0; i < nobs; ++i) { outs[k].v[i] = vals[i]; outs[k].seen[i] = seen[i]; }
+    memcpy(outs[k].v, vals, sizeof vals);
+    memcpy(outs[k].seen, seen, sizeof seen);
     outs[k].count = 0;
     ++nouts;
   }
@@ -249,6 +275,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--hold") && i + 1 < argc) hold = atol(argv[++i]);
     else { fprintf(stderr, "usage: %s [--test NAME] [--iterations N] [--time SEC] [--delay SPINS] [--hold SPINS] [--fresh-threads]\n", argv[0]); return 2; }
   }
+  setvbuf(stdout, NULL, _IOLBF, 0);
+  atexit(at_exit);
+  int crashes[] = {SIGSEGV, SIGBUS, SIGFPE, SIGABRT, SIGILL};
+  for (int i = 0; i < 5; ++i) sigaction(crashes[i], &(struct sigaction){.sa_handler = on_crash, .sa_flags = SA_RESETHAND | SA_NODEFER}, NULL);
   int bad = 0, ran = 0;
   for (int t = 0; t < ntests; ++t) {
     if (only && strcmp(only, tests[t].name)) continue;
@@ -258,24 +288,29 @@ int main(int argc, char **argv) {
     atomic_store(&fail_msg, NULL);
     long n = 0, failed = 0;
     double t0 = now();
-    for (; secs > 0 ? now() - t0 < secs : n < iters; ++n) {
+    running = tests[t].name;
+    for (; !n || (secs > 0 ? now() - t0 < secs : n < iters); ++n) {
+      run = n + 1;
       memset(seen, 0, sizeof seen);
       hold_run = !(n & 1);
       long before = atomic_load(&fails);
       tests[t].fn();
       if (atomic_load(&fails) != before) ++failed;
-      else if (nobs) record();
+      else record();
     }
+    running = NULL;
     printf("%s  %s  %ld runs in %.1fs, %ld failed\n", failed ? "FAIL" : "PASS", tests[t].name, n, now() - t0, failed);
     if (failed) printf("  first failure: %s\n  at %s\n", atomic_load(&fail_msg), atomic_load(&fail_src));
     for (int r = 0; r < nreach; ++r)
       printf("  reachable %s: %s (%ld times)\n", reach[r].name, reach[r].hits ? "seen" : "NOT SEEN", reach[r].hits);
+    if (!nobs) nouts = 0;
     if (nouts) printf("    %d outcome(s) in passing runs%s:\n", nouts, outs_full ? " (table full)" : "");
     for (int k = 0; k < nouts; ++k) {
       printf("      %10ld  ", outs[k].count);
+      int any = 0;
       for (int i = 0; i < nobs; ++i)
-        if (outs[k].seen[i]) printf("%s=%lld; ", names[i], outs[k].v[i]);
-      printf("\n");
+        if (outs[k].seen[i]) any = printf("%s=%lld; ", names[i], outs[k].v[i]);
+      printf(any ? "\n" : "(nothing observed)\n");
     }
     bad |= failed > 0;
   }

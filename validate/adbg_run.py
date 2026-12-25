@@ -43,7 +43,7 @@ def read(line):
     a = r.get("promise_analysis")
     return r["test"], Result(status="incomplete" if r["result"] == "incomplete" else r["status"], message=r["message"], how=how,
                              limits=r.get("limit_kinds", []), complete=r["complete"], executions=r["executions"], pruned=r["pruned"],
-                             states=frozenset(frozenset(o.items()) for o in r["outcomes"]),
+                             states=frozenset(frozenset(o.items()) for o in r["outcomes"] if o),
                              analysis=a and (a["cleared"], a["may"], a["uncovered"]))
 
 

@@ -270,7 +270,7 @@ void progress(const Thread *restorer, uintptr_t a) {
 
 // ---------------------------------------------------------------- virtual time
 int64_t vclock;
-static int64_t clockBase[kClocks];
+int64_t clockBase[kClocks];
 constexpr int64_t kSecond = 1000000000;
 timespec readTime(const timespec *ts) {
   access((uintptr_t)ts, sizeof *ts, PlainRead, self->lastSrc);

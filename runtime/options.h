@@ -20,7 +20,7 @@ struct Options {
   bool mca = false;          // mca: writes reach all other threads at once
   RmwPairs rmwPairs = RmwPairsNone;
   bool ntPlain = false;      // non-temporal stores are plain stores (the non-x86 hardware models)
-  int bound = 2;             // preemption bound for the schedule search, -1 = unbounded
+  int bound = 2;             // preemption bound, -1 = unbounded (the default with --random)
   uint64_t maxExecs = 1000000;
   uint64_t maxSteps = 20000; // operations per execution
   uint64_t randomRuns = 0;   // > 0: random sampling instead of systematic search

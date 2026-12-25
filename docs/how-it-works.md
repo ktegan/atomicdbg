@@ -258,7 +258,8 @@ The search skips an interleaving if it reaches an execution graph already
 explored with at least as many preemptions left.
 - An execution graph is each thread's events, what each read read from, and
   the modification order of each location. The result line counts distinct
-  complete graphs, as herd7 and GenMC do.
+  complete graphs, as herd7 and GenMC do. With `--time` it adds up those of all
+  bounds.
 - Heap addresses depend on the order in which threads allocate. So a graph
   names heap memory by the allocating thread, its count of allocations, and
   the offset. Values that point into the heap are named the same way.

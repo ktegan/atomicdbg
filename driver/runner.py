@@ -1,6 +1,8 @@
 """Runs a compiled test binary."""
 import ctypes, json, os, pathlib, signal, subprocess
 
+from driver.toolchain import usage
+
 # Options that go to the test binary as they are. The runtime has their defaults (runtime/options.h).
 VALUES = ["test", "model", "bound", "random", "seed", "max_execs", "max_steps", "time", "jobs", "checkpoint", "checkpoint_every",
           "stale_repeat", "spurious", "promise_events", "granule", "timeout", "json", "graphs"]
@@ -21,7 +23,9 @@ def ignore_specs(args):
     """--ignore specs, then those of --ignore-file (one per line, # starts a comment)."""
     specs = list(args.ignore or [])
     if args.ignore_file:
-        for line in pathlib.Path(args.ignore_file).read_text().splitlines():
+        try: text = pathlib.Path(args.ignore_file).read_text()
+        except OSError as e: usage(f"--ignore-file {args.ignore_file}: {e.strerror}")
+        for line in text.splitlines():
             line = line.split("#")[0].strip()
             if line: specs.append(line)
     return specs
@@ -37,5 +41,5 @@ def spawn(cmd, **kw):
 
 
 def read_results(file):
-    """{test: its result} from a --results file (docs/json-format.md)."""
-    return {r["test"]: r for r in map(json.loads, pathlib.Path(file).read_text().splitlines())} if os.path.exists(file) else {}
+    """The results in a --results file (docs/json-format.md)."""
+    return list(map(json.loads, pathlib.Path(file).read_text().splitlines())) if os.path.exists(file) else []

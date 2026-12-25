@@ -51,7 +51,8 @@ void __adbg_observe(const char *name, long long value);
     if (!(cond)) __adbg_assert_fail(msg, ADBG_HERE);                           \
   } while (0)
 
-// Fails the run if `cond` is never true in any explored execution.
+// Fails the run if `cond` is never true in any explored execution. Put it where
+// the test always gets to: one that never runs is not noticed.
 // Used to check that a weak behaviour can actually happen.
 #define ADBG_REACHABLE(cond, name) __adbg_reachable(name, (cond) ? 1 : 0, ADBG_HERE)
 

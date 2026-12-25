@@ -53,9 +53,21 @@ static std::string locName(const Event &e) {
   return symbolize(e.addr);
 }
 
+// The length of the UTF-8 character at s[i], or 0 if there is none.
+static size_t utf8Length(const std::string &s, size_t i) {
+  auto c = (unsigned char)s[i];
+  size_t n = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xf0 && c < 0xf5 ? 4 : 0;
+  for (size_t k = 1; k < n; ++k)
+    if (i + k >= s.size() || ((unsigned char)s[i + k] & 0xc0) != 0x80) return 0;
+  return n;
+}
+
+// Bytes that are not UTF-8 become U+FFFD.
 static std::string jsonStr(const std::string &s) {
   std::string r = "\"";
-  for (unsigned char c : s) {
+  for (size_t i = 0, n; i < s.size(); i += std::max<size_t>(n, 1)) {
+    unsigned char c = s[i];
+    if (n = utf8Length(s, i); n != 1) { r += n ? s.substr(i, n) : "\uFFFD"; continue; }
     if (c == '"' || c == '\\') { r += '\\'; r += c; }
     else if (c == '\n') r += "\\n";
     else if (c == '\t') r += "\\t";
@@ -169,11 +181,14 @@ static void printStats(const Counts &n) {
   for (auto r : rs) printf("        %lu discarded: %s\n", (unsigned long)r->n, r->why);
 }
 
+// Whether some execution observed something.
+static bool anyObserved() { return S->noutcomes > 1 || (S->noutcomes && S->outcomes[0].n); }
+
 static void printOutcomes() {
-  if (!S->noutcomes) return;
+  if (!anyObserved()) return;
   printf("      %u outcome%s%s:\n", S->noutcomes, S->noutcomes == 1 ? "" : "s", S->outcomesFull ? " (table full, more exist)" : "");
   for (const Outcome *o = S->outcomes; o < S->outcomes + S->noutcomes; ++o) {
-    printf("       ");
+    printf(o->n ? "       " : "        (nothing observed)");
     for (uint32_t k = 0; k < o->n; ++k) printf(" %s=%lld;", o->names[k], (long long)o->vals[k]);
     printf("\n");
   }
@@ -298,7 +313,7 @@ static std::string resultJson(const TestResult &r) {
   }
   if (!O.hbA.empty()) s += field("hb_query", "{\"a\":" + jsonStr(O.hbA) + ",\"b\":" + jsonStr(O.hbB) + ",\"checks\":" + n(S->hbChecks) + "}");
   s += field("fail_src", jsonSrc(S->failSrc)) + field("fail_event", n(S->status == StOk ? -1 : S->failEvent));
-  s += jsonList("outcomes", S->noutcomes, [](size_t i) { return outcomeJson(S->outcomes[i]); });
+  s += jsonList("outcomes", anyObserved() ? S->noutcomes : 0, [](size_t i) { return outcomeJson(S->outcomes[i]); });
   s += field("outcomes_complete", jsonBool(!S->outcomesFull)) + field("deterministic", jsonBool(!S->nondeterministic));
   if (S->status == StRace)
     s += field("race", "{\"tid\":" + n(S->raceTid) + ",\"what\":" + jsonStr(S->raceWhat) + ",\"src\":" + jsonSrc(S->raceSrc) + "}");

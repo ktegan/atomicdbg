@@ -1,9 +1,9 @@
 """adbg weaken: finds the weakest memory orders for which the tests still pass."""
-import collections, dataclasses, json, os, pathlib, platform, re, subprocess, tempfile
+import collections, dataclasses, json, os, pathlib, platform, re, shutil, subprocess, tempfile
 
 from driver import runner
 from driver.toolchain import (Compiler, Overlay, build_tool, compile_test, dependencies, is_c, is_source, parallel,
-                              reorder_command, run)
+                              reorder_command, run, usage)
 
 # Weaker alternatives per operation kind, weakest first.
 WEAKER = {
@@ -70,6 +70,12 @@ class Sources:
                 if (t := pathlib.Path(d).resolve()) in self.texts: self.names[d] = t
         self.written = 0
 
+    def edited(self):
+        """Whether a target changed during the run. Says so."""
+        names = [t.name for t, text in self.texts.items() if t.read_bytes() != text]
+        if names: print(f"{', '.join(names)} changed during the run; nothing is written")
+        return bool(names)
+
     def text(self, target, orders):
         """A target's text with orders {site: order}."""
         data = self.texts[target]
@@ -113,7 +119,7 @@ class Tests:
         p = runner.spawn([str(exe), *runner.runtime_args(self.args), "--quiet", "--results", str(self.results), *extra],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         out = p.communicate()[0]
-        results = runner.read_results(self.results).values()
+        results = runner.read_results(self.results)
         if p.returncode != 0 or not results or not all(r["result"] == "pass" and r["complete"] for r in results): return False, out
         limits = {k: text for r in results for k, text in zip(r["limit_kinds"], r["limits"])}
         if "max-steps" in limits or (self.allowed is not None and not limits.keys() <= self.allowed): return False, out
@@ -181,6 +187,8 @@ def weaken(args):
 def weaken_in(work, args):
     files = [pathlib.Path(f).resolve() for f in args.files]
     targets = [pathlib.Path(f).resolve() for f in args.target or files if args.target or is_source(f)]
+    for t in targets:
+        if not t.is_file(): usage(f"{t}: no such file")
     compiler = Compiler.of(args)
     all_sites = find_sites(files, targets, compiler)
     sites = [s for s in all_sites if s.editable]
@@ -207,6 +215,7 @@ def weaken_in(work, args):
     print(f"\n{len(orders)} of {len(ran)} executed orders can be weakened under --model {args.model}"
           + (". The tests still pass within these limits: " + "; ".join(tests.limits.values()) if tests.limits else "") + ".")
     if orders:
+        if sources.edited(): return 1  # the compiler would see the new text
         here = platform.machine()
         print(f"\nCompiled code on this machine ({here}, clang -O2):")
 
@@ -223,7 +232,7 @@ def weaken_in(work, args):
     if orders:
         print("\nNote: only behaviour exercised by the tests is checked. Re-run with a larger --bound to gain confidence.\n"
               "The search changes one order at a time, so other combinations may be cheaper.")
-        write(sources, orders, targets, args.write)
+        return write(sources, orders, targets, args.write)
     return 0
 
 
@@ -235,11 +244,17 @@ def listing(sites, wanted, what):
 
 
 def write(sources, orders, targets, in_place):
-    """Writes the changed targets, to the sources or to a new directory with the same layout."""
+    """Writes the changed targets, to the sources or to a new directory with the same layout. Returns the exit status."""
+    changed = {s.file for s in orders}
+    if sources.edited(): return 1
     root = os.path.commonpath([t.parent for t in targets])
     out = pathlib.Path(root if in_place else tempfile.mkdtemp(prefix="adbg-weakened-"))
-    for t in {s.file for s in orders}:
+    for t in changed:
         to = out / t.relative_to(root)
         to.parent.mkdir(parents=True, exist_ok=True)
-        to.write_bytes(sources.text(t, orders))
+        new = to.with_name(to.name + ".adbg-new")  # a full disk leaves the source as it is
+        new.write_bytes(sources.text(t, orders))
+        shutil.copymode(t, new)
+        new.replace(to)
     print("sources updated in place" if in_place else f"weakened sources: {out}")
+    return 0

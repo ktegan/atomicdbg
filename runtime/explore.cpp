@@ -20,7 +20,7 @@ static void searchBounds(const Test &t, Search &r) {
     search(t, r);
     if (r.failed || !r.boundComplete) return;
     r.doneBound = r.bound;
-    r.cutByBound = S->boundHit && r.doneBound >= 0;
+    r.cutByBound = S->boundHit && r.bound >= 0;
     if (!r.cutByBound || !rising) return;
   }
 }
@@ -53,7 +53,7 @@ static std::vector<Limit> limitsHit(const Search &s) {
   std::vector<Limit> l;
   auto add = [&](bool hit, const char *kind, const std::string &what) { if (hit) l.push_back({kind, what}); };
   auto n = [](long v) { return std::to_string(v); };
-  add(s.cutByBound, "bound", n(s.doneBound) + " preemptions");
+  add(s.cutByBound || (O.randomRuns && O.bound >= 0), "bound", n(O.randomRuns ? O.bound : s.doneBound) + " preemptions");
   add(S->capped & CapSteps, "max-steps", n(O.maxSteps) + " operations per execution (--max-steps)");
   add(S->capped & CapEvents, "events", n(kMaxEvents) + " events per execution");
   add(S->capped & CapChoices, "choices", n(kMaxChoices) + " choices per execution");
@@ -77,14 +77,17 @@ static std::vector<Limit> limitsHit(const Search &s) {
 // How far the search went, in words.
 static std::string extent(const TestResult &r) {
   const Search &s = r.search;
-  if (O.randomRuns) return "random sample";
+  const std::string stop = s.n.runs() >= O.maxExecs ? "--max-execs" : "--time";
+  if (O.randomRuns)
+    return "random sample" + (O.bound >= 0 ? " up to " + std::to_string(O.bound) + " preemptions" : "") +
+           (s.n.execs < O.randomRuns ? ", stopped by " + stop : "");
   if (r.exhaustive) return "exhaustive";
   std::string how;
   if (r.complete)
     for (const Limit &l : r.limits) how += (how.empty() ? "exhaustive up to " : ", ") + l.what;
-  else if (s.deadline) how = "--time ran out, not exhaustive";
+  else if (stop == "--time") how = "--time ran out, not exhaustive";
   else how = "stopped at --max-execs, not exhaustive; " + std::to_string(s.n.discarded) + " other runs discarded as already explored or invalid";
-  if (s.deadline && s.doneBound >= 0) how += "; --time ran out at " + std::to_string(s.doneBound + 1);
+  if (s.deadline && s.doneBound >= 0) how += "; " + (stop == "--time" ? "--time ran out" : "stopped by " + stop) + " at " + std::to_string(s.doneBound + 1);
   return how;
 }
 

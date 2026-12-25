@@ -180,9 +180,10 @@ def main():
 
     # argparse takes the -O2 of "--opt -O2" for an option.
     argv = sys.argv[1:]
-    if "--opt" in argv[:-1]:
+    while "--opt" in argv[:-1]:
         i = argv.index("--opt")
         argv[i:i + 2] = [f"--opt={argv[i + 1]}"]
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that temporary files go
     args = ap.parse_args(argv)
     return args.run(args) or 0
 

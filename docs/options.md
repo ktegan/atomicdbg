@@ -50,7 +50,8 @@ These options apply to `c++` and the models built on it:
 - `--max-steps N`: cuts off an execution after N operations, default 20000.
 - `--timeout SEC`: ends an execution that takes longer, default 10.
 - `--random N`: runs N random executions instead of searching.
-  `--seed N` chooses which ones, default 1.
+  `--seed N` chooses which ones, default 1. The preemption bound is then off,
+  unless `--bound` is given.
 
 The search varies the latest choices first. If `--max-execs` or `--time` stops
 it, the early choices have barely varied, and the output says so. `--random`

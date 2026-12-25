@@ -17,7 +17,7 @@ TMP = tempfile.TemporaryDirectory(prefix="adbg-tests-")  # what adbg leaves in t
 
 
 def adbg(*args, cwd=None, env=None):
-    r = subprocess.run([sys.executable, str(ADBG), *map(str, args)], capture_output=True, text=True, cwd=cwd, timeout=600,
+    r = subprocess.run([sys.executable, str(ADBG), *map(str, args)], capture_output=True, text=True, errors="replace", cwd=cwd, timeout=600,
                        env={**os.environ, "TMPDIR": TMP.name, **(env or {})})
     return r.returncode, r.stdout + r.stderr
 
@@ -657,7 +657,7 @@ def random_mode():
         ok, outs = ok and "100 executions (random sample)" in out, outs + out
     t0 = time.time()
     _, out = adbg("check", f, "--test", name, "--random", 10**8, "--time", 1, "--quiet")
-    ok, outs = ok and time.time() - t0 < 60 and "(random sample)" in out, outs + out
+    ok, outs = ok and time.time() - t0 < 60 and "(random sample, stopped by --time)" in out, outs + out
     return ok, outs
 
 
@@ -914,7 +914,179 @@ def nothing_left_running():
             if int(stat[3]) == p.pid and stat[0] != "Z": left.append(f"{t}: {q}"); os.kill(int(q), signal.SIGKILL)
     return not left, "\n".join(left)
 
-CASES = [analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
+MP_TESTS = """#include <atomicdbg.h>
+#include <atomic>
+#include <thread>
+ADBG_TEST(same) {
+  std::atomic<int> f{0}, n{0};
+  int data = 0;
+  std::thread t([&] { for (int i = 0; i < 4; ++i) n.fetch_add(1); data = 1; f.store(1, std::memory_order_release); });
+  for (int i = 0; i < 4; ++i) n.fetch_add(1);
+  if (f.load(std::memory_order_acquire)) ADBG_ASSERT(data == 1);
+  t.join();
+}
+"""
+
+
+def weaken_same_test_name():
+    # two files have a test of this name, and the search of the first is cut off
+    other = "#include <atomicdbg.h>\nADBG_TEST(same) { ADBG_ASSERT(true); }\n"
+    with sources(a__cpp=MP_TESTS, b__cpp=other) as d:
+        rc, out = adbg("weaken", d / "a.cpp", d / "b.cpp", "--max-execs", 3)
+        return rc == 1 and "their search did not finish" in out, out
+
+
+def weaken_keeps_edits():
+    # a source that changes during the run is not overwritten
+    with sources(a__cpp=MP_TESTS.replace("release", "seq_cst")) as d:
+        p = subprocess.Popen([sys.executable, str(ADBG), "weaken", str(d / "a.cpp"), "--write"], stdout=subprocess.PIPE, text=True,
+                             env={**os.environ, "PYTHONUNBUFFERED": "1"})
+        out = ""
+        while line := p.stdout.readline():
+            if "memory_order arguments" in line: (d / "a.cpp").write_text(MP_TESTS + "// edited\n")
+            out += line
+        return p.wait() == 1 and "a.cpp changed during the run" in out and (d / "a.cpp").read_text().endswith("// edited\n"), out
+
+
+ALTERNATE = """#include <atomicdbg.h>
+#include <atomic>
+#include <thread>
+ADBG_TEST(alternate) {
+  std::atomic<int> x{0};
+  int a = 0, b = 0;
+  std::thread t([&] { for (int i = 0; i < 3; ++i) a = a * 10 + x.fetch_add(1); });
+  for (int i = 0; i < 3; ++i) b = b * 10 + x.fetch_add(1);
+  t.join();
+  ADBG_ASSERT(!(a == 24 && b == 135), "strict alternation");
+}
+"""
+
+
+def random_has_no_bound():
+    # the failure needs more than 2 preemptions; a bound or limit that applies is named
+    with sources(t__cpp=ALTERNATE) as d:
+        free, out = adbg("check", d / "t.cpp", "--quiet", "--random", 2000)
+        bounded, out2 = adbg("check", d / "t.cpp", "--quiet", "--random", 200, "--bound", 2)
+        short, out3 = adbg("check", d / "t.cpp", "--quiet", "--random", 200, "--max-execs", 5, "--bound", 0)
+        jobs, out4 = adbg("check", d / "t.cpp", "--random", 200, "--jobs", 2)
+        return (free == 1 and bounded == short == 0 and "random sample up to 2 preemptions" in out2
+                and "stopped by --max-execs" in out3 and jobs == 2), out + out2 + out3 + out4
+
+
+def max_execs_with_time():
+    with sources(t__cpp=ALTERNATE) as d:
+        out = adbg("check", d / "t.cpp", "--quiet", "--time", 60, "--max-execs", 3)[1]
+        return "stopped by --max-execs at" in out and "ran out" not in out, out
+
+
+def observe_same_name():
+    # by two threads at once: the search does not vary which is last
+    cpp = """#include <atomicdbg.h>
+#include <atomic>
+#include <thread>
+ADBG_TEST(both) {
+  std::thread t([] { ADBG_OBSERVE("who", 1); });
+  ADBG_OBSERVE("who", 0);
+  t.join();
+}
+ADBG_TEST(in_turn) {
+  std::atomic<int> x{0};
+  std::thread t([&] { ADBG_OBSERVE("x", x.exchange(1)); });
+  t.join();
+  ADBG_OBSERVE("x", x.load());
+}
+ADBG_TEST(some) {
+  std::atomic<int> x{0};
+  std::thread t([&] { x = 1; });
+  if (x) ADBG_OBSERVE("x", 1);
+  t.join();
+}
+"""
+    with sources(t__cpp=cpp) as d:
+        out = adbg("check", d / "t.cpp")[1]
+        return ("FAIL  both" in out and 'record ADBG_OBSERVE "who" at the same time' in out and "PASS  in_turn" in out
+                and out.count("(nothing observed)") == 1), out
+
+
+def checkpoint_keeps_the_clock():
+    # a resumed search sees the time that it started with
+    cpp = """#include <atomicdbg.h>
+#include <atomic>
+#include <chrono>
+#include <thread>
+ADBG_TEST(clk) {
+  std::atomic<long> x{0}, y{0};
+  long now = std::chrono::steady_clock::now().time_since_epoch().count();
+  auto f = [&] { for (int i = 0; i < 6; ++i) x.fetch_add(1), y.store(now + i); };
+  std::thread t(f);
+  f();
+  t.join();
+  ADBG_OBSERVE("bits", now & 0xffffff);
+}
+"""
+    with sources(t__cpp=cpp) as d:
+        cmd = ["check", d / "t.cpp", "--test", "clk", "--bound", -1, "--checkpoint", d / "ck", "--max-execs", 20000]
+        adbg(*cmd[:-1], 1)  # compiles it
+        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, cmd)], stdout=subprocess.PIPE, text=True)
+        time.sleep(1)
+        p.send_signal(signal.SIGINT)
+        stopped = p.communicate()[0]
+        out = adbg(*cmd)[1]
+        return p.returncode == 3 and "1 outcome:" in out, stopped + out
+
+
+def json_is_utf8():
+    cpp = """#include <atomicdbg.h>
+#include <atomic>
+struct { std::atomic<int> \u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9; } a_;
+ADBG_TEST(bytes) { a_.\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9 = 1; ADBG_ASSERT(false, "\\xff caf\u00e9"); }
+"""
+    with sources(t__cpp=cpp) as d:
+        out = adbg("check", d / "t.cpp", "--quiet", "--json", d / "r.json")[1]
+        text = (d / "r.json").read_bytes().decode()  # raises if it is not UTF-8
+        return "\ufffd caf\u00e9" in json.loads(text)["message"], out + text
+
+
+def wrong_arguments():
+    # each is refused with status 2
+    with sources(t__cpp=ALTERNATE) as d:
+        t = d / "t.cpp"
+        runs = [adbg(*a) for a in (("check", t, "--bound", 1 << 32), ("check", t, "--test", ""), ("check", t, "--ignore-file", d / "none"),
+                                   ("weaken", t, "--target", d / "none.h"), ("reorder", t, "--func", "none"),
+                                   ("stress", t, "--iterations", 0), ("stress", t, "--time", "nan"), ("stress", t, "--delay", -1))]
+        twice = adbg("check", t, "--opt", "-O1", "--opt", "-O0", "--max-execs", 1)[1]
+        return all(rc == 2 and "Traceback" not in out for rc, out in runs) and "alternate" in twice, str(runs) + twice
+
+
+def stress_unusual_ends():
+    # what earlier tests printed stays; a crash or exit is a failure; every test runs, and every run counts
+    c = "#include <atomicdbg.h>\n#include <stdlib.h>\n#include <signal.h>\nstatic int n;\n"
+    c += "ADBG_TEST(half) { if (n++ % 2) ADBG_OBSERVE(\"x\", 1); }\n" + "".join(f"ADBG_TEST(t{i}) {{}}\n" for i in range(300))
+    with sources(crash__c=c + "ADBG_TEST(crash) { raise(SIGSEGV); }\n", exit__c=c + "ADBG_TEST(exits) { exit(0); }\n") as d:
+        rc, out = adbg("stress", d / "crash.c", "--iterations", 10)
+        rc2, out2 = adbg("stress", d / "exit.c", "--iterations", 10)
+        return (rc == rc2 == 1 and out.count("PASS") == out2.count("PASS") == 301 and "FAIL  crash  Segmentation fault in run 1" in out
+                and "FAIL  exits  exit called in run 1" in out2 and re.search(r" 5  x=1;", out) and re.search(r" 5  \(nothing observed\)", out)), out + out2
+
+
+def stress_ends_with_adbg():
+    # SIGTERM ends the native program too, and removes the temporary directory
+    with sources(t__c="#include <atomicdbg.h>\nADBG_TEST(t) {}\n") as d, tempfile.TemporaryDirectory() as tmp:
+        p = subprocess.Popen([sys.executable, str(ADBG), "stress", str(d / "t.c"), "--time", "100"], env={**os.environ, "TMPDIR": tmp})
+        started = lambda: [c for c in children(p.pid) if "/stress" in pathlib.Path(f"/proc/{c}/cmdline").read_text()]
+        for _ in range(200):
+            if pids := started(): break
+            time.sleep(0.05)
+        p.terminate()
+        p.wait()
+        time.sleep(0.5)
+        left = [c for c in pids if os.path.exists(f"/proc/{c}")]
+        return bool(pids) and not left and not os.listdir(tmp), f"{pids} {left} {os.listdir(tmp)}"
+
+
+CASES = [weaken_same_test_name, weaken_keeps_edits, random_has_no_bound, max_execs_with_time, observe_same_name,
+         checkpoint_keeps_the_clock, json_is_utf8, wrong_arguments, stress_unusual_ends, stress_ends_with_adbg,
+         analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_cost, weaken_crlf_utf8, weaken_leaves_only_sources, uninstrumented_warning, opt_flag, axioms_selftest, checks_selftest, json_output, racy_scopes_as_atomics, explain_data_race, seqlock_cases,
          explain_claim_limits, graphs_consistent_cxx, graphs_consistent_locks, promise_events_limit, analysis_seqlock,
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,

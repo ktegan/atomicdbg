@@ -53,6 +53,7 @@ void progress(const Thread *restorer = nullptr, uintptr_t a = 0);
 // execution. Timeouts advance vclock to their deadline.
 constexpr int kClocks = 12;
 extern int64_t vclock;         // ns
+extern int64_t clockBase[kClocks]; // ns, when the run started; saved in checkpoints
 int64_t ns(const timespec &ts);
 timespec toTimespec(int64_t ns);
 timespec readTime(const timespec *ts); // a plain read by the current thread

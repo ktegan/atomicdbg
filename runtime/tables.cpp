@@ -35,7 +35,6 @@ static bool sameOutcome(const Outcome &a, const Outcome &b) {
 }
 
 void addOutcome(const Outcome &a) {
-  if (!a.n) return;
   Outcome *end = S->outcomes + S->noutcomes;
   if (std::any_of(S->outcomes, end, [&](const Outcome &b) { return sameOutcome(a, b); })) return;
   if (S->noutcomes == kMaxOutcomes) S->outcomesFull = true;

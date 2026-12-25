@@ -76,10 +76,12 @@ Include `atomicdbg.h`. It is harmless in a production build.
 - `ADBG_TEST(name)` defines a test. It runs many times, so it must behave the
   same each time, apart from thread scheduling.
 - `ADBG_ASSERT(cond, msg)` fails if `cond` is false. The message is optional.
-- `ADBG_REACHABLE(cond, name)` fails if `cond` is never true. Use it to confirm
-  that a weak outcome can happen.
+- `ADBG_REACHABLE(cond, name)` fails if it runs and `cond` is never true. Use it
+  to confirm that a weak outcome can happen. Put it where the test always gets
+  to, not inside an `if`: a macro that never runs is not noticed.
 - `ADBG_OBSERVE(name, value)` records part of the outcome. A passing run lists
-  every distinct outcome.
+  every distinct outcome. Two threads may not record the same name at the same
+  time.
 - `ADBG_RACY_SCOPE()` marks deliberate data races, such as the payload copy of a
   seqlock. Plain accesses inside it act as relaxed atomics of `--granule`
   bytes. Torn and stale copies are then explored, not reported as data races.

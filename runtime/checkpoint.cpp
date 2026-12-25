@@ -2,6 +2,7 @@
 
 #include "graph.h"
 #include "parallel.h"
+#include "sched.h"
 
 #include <cstdio>
 #include <cstring>
@@ -61,9 +62,10 @@ struct Header {
   uint64_t args;  // hash of Options::fixedArgs
   Search r;
   double left;    // --time seconds left
+  int64_t clocks[kClocks]; // clockBase
   Work::Sizes work;
 };
-constexpr char kMagic[8] = "adbgck7";
+constexpr char kMagic[8] = "adbgck8";
 static_assert(std::is_trivially_copyable_v<Shared> && std::is_trivially_copyable_v<Header>);
 
 // Calls io for each part after the header, until one fails.
@@ -104,6 +106,7 @@ static void load(const Test &t, Search &r) {
   work().size = h.work;
   if (!work().sizesFit() || !eachPart(readPart)) bad("the file is truncated");
   close(fd);
+  memcpy(clockBase, h.clocks, sizeof clockBase);
   double deadline = r.deadline ? now() + h.left : 0;
   r = h.r;
   r.deadline = deadline;
@@ -128,6 +131,7 @@ void saveCheckpoint(const Test &t, const Search &r) {
   h.args = std::hash<std::string>()(O.fixedArgs);
   h.r = r;
   h.left = r.deadline ? r.deadline - now() : 0;
+  memcpy(h.clocks, clockBase, sizeof clockBase);
   h.work = work().size;
   static char tmp[4096]; // not on the heap, whose layout executions inherit
   snprintf(tmp, sizeof tmp, "%s.tmp", O.checkpoint.c_str());

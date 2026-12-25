@@ -137,7 +137,7 @@ def claim(g, out=print):
     out("    inputs and thread counts other than those the test uses")
     if g["outcomes"]:
         out(f"  {len(g['outcomes'])} outcome(s){'' if g['outcomes_complete'] else ' (table full)'}:")
-        for o in g["outcomes"]: out("    " + " ".join(f"{k}={v};" for k, v in o.items()))
+        for o in g["outcomes"]: out("    " + (" ".join(f"{k}={v};" for k, v in o.items()) or "(nothing observed)"))
 
 
 def explain(g, out=print):

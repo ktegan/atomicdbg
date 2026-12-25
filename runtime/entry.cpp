@@ -36,6 +36,11 @@ void __adbg_observe(const char *name, long long value) {
   uint32_t k = std::find_if(o.names, o.names + o.n, [&](const char *s) { return !strcmp(s, name); }) - o.names;
   if (k == kMaxObs) fail(StError, self->lastSrc, "more than %d ADBG_OBSERVE names", kMaxObs);
   if (k == o.n) o.names[o.n++] = name;
+  // The search does not vary the order of these calls.
+  static struct { int tid = -1; uint32_t clk = 0; } last[kMaxObs];
+  if (last[k].tid >= 0 && self->vc.c[last[k].tid] < last[k].clk)
+    fail(StError, self->lastSrc, "T%d and T%d record ADBG_OBSERVE \"%s\" at the same time", last[k].tid, self->id, name);
+  last[k] = {self->id, self->clock()};
   o.vals[k] = value;
 }
 

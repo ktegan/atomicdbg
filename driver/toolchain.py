@@ -11,6 +11,12 @@ CC = os.environ.get("ADBG_CC", "clang-21" if shutil.which("clang-21") else "clan
 SOURCE = {".cpp", ".cc", ".cxx", ".c++", ".C", ".c"}
 
 
+def usage(message):
+    """Ends adbg with the status for wrong arguments."""
+    print(f"adbg: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
 def run(cmd):
     """Runs a command and returns its output. If it fails, prints why and exits."""
     r = subprocess.run(list(map(str, cmd)), capture_output=True, text=True)
@@ -166,7 +172,9 @@ def evict(cache):
             cached.append((st.st_mtime, st.st_size, old))
         except FileNotFoundError:
             pass
-    total, limit, now = sum(c[1] for c in cached), int(os.environ.get("ADBG_CACHE_MB", "1024")) << 20, time.time()
+    megabytes = os.environ.get("ADBG_CACHE_MB", "1024")
+    if not megabytes.isdigit(): usage(f"ADBG_CACHE_MB={megabytes}: expected a number")
+    total, limit, now = sum(c[1] for c in cached), int(megabytes) << 20, time.time()
     for mtime, size, old in sorted(cached):
         if mtime > now - 60 or (mtime > now - 2 * 86400 and total <= limit): break
         old.unlink(missing_ok=True)
