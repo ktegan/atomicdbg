@@ -9,63 +9,68 @@ const char *name(Kind k) {
 
 namespace {
 
-// What holds on every path from a source op x to a program point.
+// What holds on every path from operation x to a program point. The ints are
+// operations, -1 if there is none.
 struct State {
-  bool top = true;          // not reached (yet)
-  std::vector<bool> K;      // ops ordered after x (x included)
-  std::vector<bool> on;     // ops passed
-  int every = -1, everyF = -1; // acquire op (or atomic load + acquire fence): orders everything after
-  int relF = -1;            // release fence: orders later atomic stores
-  int scVia = -1, scF = -1; // atomic op + seq_cst fence: orders later atomic ops
+  bool unreached = true;
+  std::vector<bool> afterX; // operations that stay after x, and x itself
+  std::vector<bool> passed; // operations on every path so far
+  // Everything later stays after `acquire`: an acquire operation, or an atomic
+  // load before the fence `acquireFence`.
+  int acquire = -1, acquireFence = -1;
+  int releaseFence = -1; // later atomic stores stay after x
+  // Later atomic operations stay after `beforeScFence`, an atomic operation
+  // before the fence `scFence`.
+  int beforeScFence = -1, scFence = -1;
 };
 
 void meet(State &a, const State &b) {
-  if (b.top) return;
-  if (a.top) { a = b; return; }
-  for (size_t i = 0; i < a.K.size(); ++i) {
-    a.K[i] = a.K[i] && b.K[i];
-    a.on[i] = a.on[i] && b.on[i];
+  if (b.unreached) return;
+  if (a.unreached) { a = b; return; }
+  for (size_t i = 0; i < a.afterX.size(); ++i) {
+    a.afterX[i] = a.afterX[i] && b.afterX[i];
+    a.passed[i] = a.passed[i] && b.passed[i];
   }
-  if (b.every < 0) a.every = -1;
-  if (b.relF < 0) a.relF = -1;
-  if (b.scVia < 0) a.scVia = -1;
+  if (b.acquire < 0) a.acquire = -1;
+  if (b.releaseFence < 0) a.releaseFence = -1;
+  if (b.beforeScFence < 0) a.beforeScFence = -1;
 }
 
 bool same(const State &a, const State &b) {
-  return a.top == b.top && a.K == b.K && a.on == b.on && (a.every < 0) == (b.every < 0) &&
-         (a.relF < 0) == (b.relF < 0) && (a.scVia < 0) == (b.scVia < 0);
+  return a.unreached == b.unreached && a.afterX == b.afterX && a.passed == b.passed && (a.acquire < 0) == (b.acquire < 0) &&
+         (a.releaseFence < 0) == (b.releaseFence < 0) && (a.beforeScFence < 0) == (b.beforeScFence < 0);
 }
 
-std::string L(const Op &o) { return "line " + std::to_string(o.line); }
+std::string lineOf(const Op &o) { return "line " + std::to_string(o.line); }
 
 // Is y ordered after x, given the facts `s` at y? Sets via and why.
 bool ordered(const Func &F, int x, int y, const State &s, Rel &r) {
   const Op &Y = F.ops[y];
-  if (s.every >= 0) {
-    const Op &C = F.ops[s.every];
-    r.via = s.every;
-    r.why = s.everyF < 0 ? L(C) + " is an " + C.order + " " + name(C.kind) + ": later operations cannot move above it"
-                         : F.ops[s.everyF].order + " fence at " + L(F.ops[s.everyF]) + ": earlier atomic loads stay before later operations";
+  if (s.acquire >= 0) {
+    const Op &C = F.ops[s.acquire];
+    r.via = s.acquire;
+    r.why = s.acquireFence < 0 ? lineOf(C) + " is an " + C.order + " " + name(C.kind) + ": later operations cannot move above it"
+                         : F.ops[s.acquireFence].order + " fence at " + lineOf(F.ops[s.acquireFence]) + ": earlier atomic loads stay before later operations";
     return true;
   }
   if (Y.atomic && Y.rel) {
     r.via = x;
-    r.why = L(Y) + " is a " + Y.order + " " + name(Y.kind) + ": earlier operations cannot move below it";
+    r.why = lineOf(Y) + " is a " + Y.order + " " + name(Y.kind) + ": earlier operations cannot move below it";
     return true;
   }
-  if (s.relF >= 0 && Y.atomic && Y.stores() && !Y.mayFail) {
+  if (s.releaseFence >= 0 && Y.atomic && Y.stores() && !Y.mayFail) {
     r.via = x;
-    r.why = F.ops[s.relF].order + " fence at " + L(F.ops[s.relF]) + ": earlier operations stay before later atomic stores";
+    r.why = F.ops[s.releaseFence].order + " fence at " + lineOf(F.ops[s.releaseFence]) + ": earlier operations stay before later atomic stores";
     return true;
   }
-  if (s.scVia >= 0 && Y.atomic) {
-    r.via = s.scVia;
-    r.why = "seq_cst fence at " + L(F.ops[s.scF]) + " keeps atomic operations on their side";
+  if (s.beforeScFence >= 0 && Y.atomic) {
+    r.via = s.beforeScFence;
+    r.why = "seq_cst fence at " + lineOf(F.ops[s.scFence]) + " keeps atomic operations on their side";
     return true;
   }
   auto direct = [&](int c) {
     const Op &C = F.ops[c];
-    if (C.sameObject(Y) && (C.atomic || C.stores() || Y.stores())) r.why = "same location " + C.loc;
+    if (C.sameObject(Y) && (C.atomic || C.stores() || Y.stores())) r.why = "same location " + C.loc, r.sameLocation = true;
     else if (C.sc && Y.sc && C.atomic && Y.atomic) r.why = "both are seq_cst";
     if (r.why.empty()) return false;
     r.via = c;
@@ -73,7 +78,7 @@ bool ordered(const Func &F, int x, int y, const State &s, Rel &r) {
   };
   if (direct(x)) return true;
   for (int c = F.ops.size() - 1; c >= 0; --c)
-    if (c != x && s.K[c] && direct(c)) return true;
+    if (c != x && s.afterX[c] && direct(c)) return true;
   return false;
 }
 
@@ -82,13 +87,13 @@ void transfer(const Func &F, int x, int v, State &s) {
   int y = F.nodeOp[v];
   if (y < 0) return;
   const Op &Y = F.ops[y];
-  s.on[y] = true;
+  s.passed[y] = true;
   if (Y.fence()) {
-    if (Y.rel && s.relF < 0) s.relF = y;
+    if (Y.rel && s.releaseFence < 0) s.releaseFence = y;
     for (size_t c = 0; c < F.ops.size(); ++c) {
-      if (!s.K[c] || !F.ops[c].atomic) continue;
-      if (Y.acq && F.ops[c].loads() && s.every < 0) { s.every = c; s.everyF = y; }
-      if (Y.sc && s.scVia < 0) { s.scVia = c; s.scF = y; }
+      if (!s.afterX[c] || !F.ops[c].atomic) continue;
+      if (Y.acq && F.ops[c].loads() && s.acquire < 0) { s.acquire = c; s.acquireFence = y; }
+      if (Y.sc && s.beforeScFence < 0) { s.beforeScFence = c; s.scFence = y; }
     }
     return;
   }
@@ -97,9 +102,9 @@ void transfer(const Func &F, int x, int v, State &s) {
     // A load may read a same-location store of this thread before others
     // see that store, so it orders nothing else after the store.
     const Op &V = F.ops[r.via < 0 ? x : r.via];
-    if (y != x && r.why.starts_with("same location") && V.stores() && !V.loads() && Y.loads() && !Y.stores()) return;
-    s.K[y] = true;
-    if (Y.atomic && Y.acq && s.every < 0) { s.every = y; s.everyF = -1; }
+    if (y != x && r.sameLocation && V.stores() && !V.loads() && Y.loads() && !Y.stores()) return;
+    s.afterX[y] = true;
+    if (Y.atomic && Y.acq && s.acquire < 0) { s.acquire = y; s.acquireFence = -1; }
   }
 }
 
@@ -116,11 +121,11 @@ Analysis analyze(const Func &F) {
   for (size_t x = 0; x < n; ++x) {
     if (F.ops[x].fence()) continue;
     State start;
-    start.top = false;
-    start.K.assign(n, false);
-    start.on.assign(n, false);
-    start.K[x] = true;
-    if (F.ops[x].atomic && F.ops[x].acq) start.every = x;
+    start.unreached = false;
+    start.afterX.assign(n, false);
+    start.passed.assign(n, false);
+    start.afterX[x] = true;
+    if (F.ops[x].atomic && F.ops[x].acq) start.acquire = x;
     std::vector<State> in(N);
     std::vector<int> work;
     auto send = [&](int v, const State &s) {
@@ -138,10 +143,10 @@ Analysis analyze(const Func &F) {
     }
     for (size_t y = 0; y < n; ++y) { // y == x: x in the next loop iteration
       const State &s = in[nodeOf[y]];
-      if (F.ops[y].fence() || s.top) continue;
+      if (F.ops[y].fence() || s.unreached) continue;
       Rel &r = R[x][y];
       r.reach = true;
-      r.on = s.on;
+      r.passed = s.passed;
       if (!(r.fixed = ordered(F, x, y, s, r))) { r.via = -1; r.why.clear(); }
     }
   }
@@ -150,7 +155,7 @@ Analysis analyze(const Func &F) {
 
 bool implied(const Analysis &A, int x, int y) {
   for (size_t c = 0; c < A.size(); ++c)
-    if ((int)c != x && (int)c != y && A[x][y].on[c] && A[x][c].fixed && A[c][y].fixed) return true;
+    if ((int)c != x && (int)c != y && A[x][y].passed[c] && A[x][c].fixed && A[c][y].fixed) return true;
   return false;
 }
 
@@ -160,7 +165,7 @@ std::vector<std::string> notes(const Func &F, const Analysis &A) {
     for (size_t b = 0; b < A.size(); ++b) {
       if (a == b || !A[a][b].reach || A[a][b].fixed) continue;
       const Op &x = F.ops[a], &y = F.ops[b];
-      std::string lx = L(x), ly = L(y);
+      std::string lx = lineOf(x), ly = lineOf(y);
       if (x.atomic && x.rel && !x.acq && y.stores())
         out.push_back(ly + " (" + name(y.kind) + " " + y.loc + ") can become visible before the " + x.order + " store on " + lx +
                       " (" + x.loc + "). A release store only keeps EARLIER operations before it; use a release fence "

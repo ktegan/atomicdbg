@@ -183,7 +183,7 @@ noticed.
 - **Memory orders** are found by evaluating constant expressions, template
   arguments and parameters of inlined calls. Any other memory order is taken
   as relaxed, so no ordering is claimed from it.
-- **Calls** are inlined up to 4 deep, when the body is in the translation unit
+- **Calls** are inlined up to three levels deep, when the body is in the translation unit
   and not in a system header. `--no-inline` turns this off. Virtual calls are
   not inlined. A function whose atomics all come from callees is listed only
   when `--func` names it.

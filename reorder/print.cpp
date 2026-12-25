@@ -10,12 +10,13 @@ std::string opLabel(const Op &o) {
   if (!o.what.empty() && o.what != name(o.kind) && o.what != "read") s += " (" + o.what + ")";
   if (!o.loc.empty()) s += "  " + o.loc;
   if (o.implicitOrder) s += "  [implicit seq_cst]";
-  if (!o.in.empty()) s += "  [in " + o.in + "]";
+  if (!o.inlinedFrom.empty()) s += "  [in " + o.inlinedFrom + "]";
   return s;
 }
 
 std::string baseName(const std::string &f) { auto p = f.rfind('/'); return p == std::string::npos ? f : f.substr(p + 1); }
 
+// Prints the rules that keep y after x, one line per step.
 void chain(const Func &F, const Analysis &A, int x, int y, int depth, llvm::raw_ostream &os) {
   const Rel &r = A[x][y];
   if (r.via != x && depth < (int)A.size() && A[x][r.via].fixed) chain(F, A, x, r.via, depth + 1, os);
@@ -37,7 +38,8 @@ void explain(const Func &F, const Analysis &A, int la, int lb, llvm::raw_ostream
   if (!A[a][b].reach) std::swap(a, b);
   const Op &x = F.ops[a], &y = F.ops[b];
   os << "  query: line " << x.line << " (" << opLabel(x) << ") vs line " << y.line << " (" << opLabel(y) << ")\n";
-  if (!A[a][b].reach) os << "    never both executed in one pass (different branches).\n";
+  if (!A[a][b].reach && a == b) os << "    a single operation, not in a loop: there is nothing to reorder it with.\n";
+  else if (!A[a][b].reach) os << "    never both executed in one pass (different branches).\n";
   else if (!A[a][b].fixed) os << "    CAN be reordered: no rule orders them, directly or through other operations.\n";
   else {
     os << "    always in program order, because:\n";
@@ -87,7 +89,7 @@ llvm::json::Value toJson(const std::vector<Func> &funcs) {
       llvm::json::Object j{{"id", (int)k}, {"line", o.line}, {"col", o.col}, {"kind", name(o.kind)},
                            {"order", o.order}, {"loc", o.loc}, {"what", o.what}, {"text", o.text},
                            {"atomic", o.atomic}, {"implicit_order", o.implicitOrder}, {"label", opLabel(o)}};
-      if (!o.in.empty()) j["inlined_from"] = o.in;
+      if (!o.inlinedFrom.empty()) j["inlined_from"] = o.inlinedFrom;
       ops.push_back(std::move(j));
     }
     for (size_t a = 0; a < F.ops.size(); ++a)

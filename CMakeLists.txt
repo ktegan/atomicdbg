@@ -32,7 +32,8 @@ target_include_directories(adbg_rt PRIVATE include)
 target_compile_options(adbg_rt PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 # Static reorder analyzer (clang tool).
-add_executable(adbg-reorder reorder/main.cpp reorder/collect.cpp reorder/order.cpp reorder/print.cpp)
+add_executable(adbg-reorder reorder/main.cpp reorder/collect.cpp reorder/collector.cpp reorder/locations.cpp reorder/order.cpp
+  reorder/print.cpp reorder/scan.cpp)
 target_include_directories(adbg-reorder SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(adbg-reorder PRIVATE ${LLVM_DEFINITIONS})
 target_compile_options(adbg-reorder PRIVATE -fno-rtti -Wall -Wextra -Wno-unused-parameter)

@@ -27,7 +27,7 @@ struct Op {
   int object = -1;    // equal numbers: the same object; -1: not known
   std::string what;   // method or construct, e.g. fetch_add, memcpy, =
   std::string text;   // source of the whole expression
-  std::string in;     // function it was inlined from, "" if none
+  std::string inlinedFrom; // the function, "" if none
   bool atomic = false, implicitOrder = false;
   bool acq = false, rel = false, sc = false;
   bool mayFail = false; // compare_exchange: may store nothing
@@ -44,7 +44,6 @@ struct Func {
   // Flow graph: node -> op (-1 for join points) and successors.
   std::vector<int> nodeOp;
   std::vector<std::vector<int>> succ;
-  int entry = -1;
 };
 
 // The relation of an operation x to an operation y.
@@ -53,7 +52,8 @@ struct Rel {
   bool fixed = false;   // on every such path, y stays after x
   int via = -1;         // op before y on the constraint chain (x itself: direct)
   std::string why;      // rule between `via` and y
-  std::vector<bool> on; // ops on every path from x to y
+  bool sameLocation = false; // that rule is "same location"
+  std::vector<bool> passed;  // ops on every path from x to y
 };
 using Analysis = std::vector<std::vector<Rel>>;
 

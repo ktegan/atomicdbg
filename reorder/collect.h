@@ -8,7 +8,7 @@
 //    different pointers are assumed not to alias.
 //  * Data flow through local variables is flow-insensitive.
 //  * Dependencies are not used. C++ keeps them only for memory_order_consume.
-//  * Calls are inlined up to 4 deep, when their body is available.
+//  * Calls are inlined up to three levels deep, when their body is available.
 #pragma once
 #include "order.h"
 
@@ -19,7 +19,7 @@ struct Site {
   std::string prefix; // what comes before the order's name, such as "std::memory_order_"
   Kind kind = Kind::Load;
   int line = 0;
-  int callLine = 0, callCol = 0;   // the operation, as in runtime coverage
+  int callLine = 0, callCol = 0;   // where the operation is; coverage from the runtime uses the same place
   unsigned offset = 0, length = 0;
   bool implicit = false;           // no order is written: seq_cst
   bool editable = false;           // the order is written here by name: at offset, with length
