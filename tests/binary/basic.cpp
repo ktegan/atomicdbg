@@ -8,9 +8,12 @@
 #include <cstring>
 #include <emmintrin.h>
 #include <memory>
+#include <linux/futex.h>
 #include <mutex>
 #include <shared_mutex>
+#include <sys/syscall.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 using namespace std;
 
@@ -95,6 +98,16 @@ ADBG_TEST(lost_wakeup) {
   both([&] { ready = true; c.notify_one(); }, [&] {
     if (!ready) { unique_lock l(m); c.wait(l); }
   });
+}
+
+// The trace has a spurious wakeup.
+// expect wakes_without_a_reason: assertion failed: word == 1
+ADBG_TEST(wakes_without_a_reason) {
+  atomic<int> word{0};
+  thread t([&] { word = 1; syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0); });
+  if (word == 0) syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+  ADBG_ASSERT(word == 1);
+  t.join();
 }
 
 // expect spins_forever: livelock

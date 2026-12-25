@@ -455,6 +455,7 @@ def binary_tests():
         if test in outcomes: ok &= sorted(o["r"] for o in r["outcomes"]) == sorted(map(int, outcomes[test].split()))
         if not ok: bad.append(f"{test}: {r}")
     if "never on x86" in out: bad.append(out)  # ADBG_REACHABLE
+    if "wakes up spuriously" not in out: bad.append(out)  # in the trace of wakes_without_a_reason
     return not bad, "\n".join(bad)
 
 

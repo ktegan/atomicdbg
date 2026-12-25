@@ -249,7 +249,9 @@ class Search:
             value = self.seen(th, argument, 8)
             self.step = Step(t, what, th.regs[0], ((argument, value),), ())
             self.threads[t] = th._replace(latched=th.latched + ((argument, value),))
-        elif what in ("wake", "timeout"): self.wake(t, 0 if what == "wake" else models.TIMED_OUT)
+        elif what in ("wake", "timeout"):
+            self.step = Step(t, what, th.regs[0], (), ())
+            self.wake(t, 0 if what == "wake" else models.TIMED_OUT)
         else: self.advance(t, True, argument)
         return self.step, self.state()
 
