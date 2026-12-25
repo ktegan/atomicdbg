@@ -7,18 +7,19 @@ asks each question separately for ten seqlock variants, using several
 independent tools.
 
 The code is in `examples/seqlock_cases.c`. It uses C11 atomics and pthreads,
-so GenMC can check the same file. All but `plain_data` are
-also in `validate/seqlock/*.litmus`, cut down to one writer update and one
-reader attempt. herd7 and litmus7 check those versions. The question is always the
-same. A reader's sequence-number check passes. Can it still return a torn
-pair, half old and half new?
+so GenMC can check the same file. All but `plain_data` are also in
+`validate/seqlock/*.litmus`, cut down to one writer update and one reader
+attempt. herd7 and litmus7 check those versions.
+
+The question is always the same. A reader's sequence-number check passes. Can
+it still return a torn pair, half old and half new?
 
 ## The layers
 
 | Layer | Question | Tools |
 |---|---|---|
 | C++ | Does the C++20 memory model allow a torn read (or a data race)? | atomicdbg `--model rc11` and `--model c++`; GenMC (RC11); herd7 with the C++20 cat models in `validate/cat/` |
-| Compiler and hardware model | May a conforming compiler, followed by this kind of hardware, produce one? | atomicdbg `--model x86/aarch64/riscv`; herd7's architecture models on the textbook C++-to-assembly mappings (`validate/asm.py`) |
+| Compiler and hardware model | May a conforming compiler, followed by this kind of hardware, produce one? | atomicdbg `--model x86/aarch64/riscv`; herd7's architecture models on the textbook C++-to-assembly mappings (`validate/mappings.py`) |
 | Compiled code | Does the code clang 21 actually emits at -O2 allow one, under the vendor's architecture model? | `validate/compiler_diff.py`: clang's assembly run through herd7's AArch64, RISC-V and X86_64 models |
 | Hardware | Does this machine show one? | `adbg stress` on the C file; litmus7 on the litmus tests (x86-64, AMD Ryzen 7 5800H) |
 
@@ -70,18 +71,21 @@ How these were reached:
   --conditions validate/seqlock`. herd7's verdict on each test's
   condition, for clang 21.1.8 -O2.
 - **Hardware.** litmus7 ran each litmus test 20,000,000 times (gcc -O2,
-  four threads). `adbg stress` ran each C variant about 5.5 million times
-  in 10 s. A reader overlapped a write in between 2,000 and 240,000 of
-  those runs (the `returned=1` outcome), and none of them tore.
+  four threads). `adbg stress` ran each C variant about 3 million times in
+  5 s, and no read tore. The reader returned the value between the writer's
+  two updates (`returned=1`) in 48 to 128 of those runs for six variants, in
+  about 300 for `plain_data`, and in 70,000 to 96,000 for the three whose
+  writer runs locked instructions.
 
 ## Why each surprising cell is what it is
 
 **`no_fences`, `acquire_second_load`: broken in C++, fine on x86 as
 compiled.** In the reader, the payload loads are relaxed and come before
 the second counter load. An acquire load only orders what comes *after* it.
-So the payload loads may run after the counter is re-read. On x86 no reordering of loads is visible, and clang does not move
-them, so these variants work there by accident. The column "compiler +
-x86" shows that a conforming compiler could still break them on x86.
+So the payload loads may run after the counter is re-read. On x86 no
+reordering of loads is visible, and clang does not move them, so these
+variants work there by accident. The column "compiler + x86" shows that a
+conforming compiler could still break them on x86.
 
 **`seq_cst_counter`: broken in C++, though some compiled code happens to work.**
 seq_cst on the counter does not order the relaxed payload accesses. clang's
