@@ -1021,7 +1021,7 @@ class Alone:
             if earlier: silent = self.write_at(earlier, ahead)[:3] == write[:3]
             else: silent = data is not None and address < weak_models.QUEUES and self.private(th, address, n)[0] == data
             if silent and core is None:
-                core = hash((th.pc, tuple(th.regs), frozenset((w, d) for w, (d, _) in th.mem.items()), th.heap, th.log, th.created,
+                core = hash((address, th.pc, tuple(th.regs), frozenset((w, d) for w, (d, _) in th.mem.items()), th.heap, th.log, th.created,
                              frozenset((w, d) for w, (d, _, _) in th.notes.items())))
             if silent and core in th.silent: continue
             if t == now and len(ahead) >= MAX_AHEAD:

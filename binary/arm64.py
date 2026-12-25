@@ -3,7 +3,7 @@ import operator, re, struct
 
 import capstone, capstone.arm64 as ca
 from unicorn import UC_ARCH_ARM64, UC_HOOK_MEM_INVALID, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_ARM, Uc, UcError
-from unicorn import arm64_const as ua, unicorn_const as uc_const
+from unicorn import arm64_const as ua
 
 from .layout import Failure
 from .process import NoVerdict
@@ -81,7 +81,7 @@ class Instruction:
             self.kind, self.exclusive = "load", "xr" in m or "xp" in m
             self.acquire = STRONG if m.startswith(("ldar", "ldax")) else WEAK if m.startswith("ldap") else PLAIN
             if self.exclusive and "xp" in m: self.size = 2 * wide
-        elif self.address: self.kind = "unknown"
+        elif self.address or re.match(r"cpy|set[pmeg]", m): self.kind = "unknown"
         if m.startswith("stlur"): self.release = STRONG
         self.reads, self.writes = tuple(sorted(reads)), tuple(sorted(writes))
         self.data_reads = tuple(r for r in self.reads if r not in self.address)
@@ -169,8 +169,7 @@ class Emulator:
         try: uc.emu_start(i.pc, 0, count=1)
         except UcError as e:
             if self.invalid is not None: raise Failure(f"invalid memory access: address {self.invalid:#x}")
-            if e.errno == uc_const.UC_ERR_INSN_INVALID: raise NoVerdict(f"the emulator cannot run `{i.text}`")
-            raise Failure(f"{e} at `{i.text}`")
+            raise NoVerdict(f"the emulator cannot run `{i.text}`: {e}")
         finally:
             for a, d in reversed(under + self.old): uc.mem_write(a, d)
 

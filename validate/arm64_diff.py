@@ -90,7 +90,8 @@ promising.Alone = WithRegisters
 
 def compare(path):
     text, name = pathlib.Path(path).read_text(), pathlib.Path(path).name
-    try: out = subprocess.run(["herd7", path], capture_output=True, text=True, timeout=LIMIT).stdout
+    mixed = ["-variant", "mixed"] if re.search(r"uint64_t \w+\[", text) else []  # accesses of several sizes to an array
+    try: out = subprocess.run(["herd7", *mixed, path], capture_output=True, text=True, timeout=LIMIT).stdout
     except subprocess.TimeoutExpired: return name, "herd7 not finished", "", 0, 0
     herd = {frozenset(x.strip() for x in l.split(";") if x.strip()) for l in out.splitlines() if l.endswith(";") and "=" in l}
     if not herd: return name, "herd7 gives nothing", out[:200], 0, 0

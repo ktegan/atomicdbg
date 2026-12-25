@@ -463,7 +463,8 @@ def binary_results(processor, *args):
     cases = []
     for source in (ROOT / "tests" / "binary" / f"{name}.cpp" for name in ("basic", "races")):
         text = source.read_text()
-        if processor != "x86": text = re.sub(r"^#ifdef __x86_64__.*?^#endif", "", text, flags=re.S | re.M)
+        own = {"x86": "x86_64", "ARM64": "aarch64"}[processor]
+        text = re.sub(r"^#ifdef __(\w+)__\n.*?^#endif", lambda m: m[0] if m[1] == own else "", text, flags=re.S | re.M)
         comments = [expected(text, word, processor) for word in ("expect", "no verdict", "outcomes", "not finished")]
         cases += [(source, test, *comments) for test in re.findall(r"ADBG_TEST\((\w+)\)", text)]
     with concurrent.futures.ThreadPoolExecutor(4) as pool: bad = [p for p in pool.map(problem, cases) if p]
@@ -481,7 +482,15 @@ def binary_arm64_tests():
         pathlib.Path(tmp, "a.cpp").write_text("#include <atomicdbg.h>\nADBG_TEST(nothing) {}\n")
         found, out = run_binary(f"{tmp}/a.cpp", "--target", "aarch64")
     if not found: return True, f"  not checked: no ARM64 compiler, libraries or QEMU: {out[-200:]}"
-    return binary_results("ARM64", "--target", "aarch64")
+    # LDAPR, which Clang uses for acquire loads on newer processors, may go before an earlier STLR.
+    basic, bad = ROOT / "tests" / "binary" / "basic.cpp", ""
+    found, out = run_binary(basic, "--target", "aarch64", "--test", "store_buffering", "--cxxflags=-march=armv8.4-a")
+    if [o["r"] for o in found.get("store_buffering", {}).get("outcomes", [])] != [0, 1, 10, 11]: bad += out
+    # At -O0 the C library's memset clears the mutex.
+    found, out = run_binary(basic, "--target", "aarch64", "--test", "mutexes", "--opt=-O0")
+    if not found.get("mutexes", {}).get("complete"): bad += out
+    ok, detail = binary_results("ARM64", "--target", "aarch64")
+    return ok and not bad, bad + detail
 
 
 def binary_checks_the_compiled_order():

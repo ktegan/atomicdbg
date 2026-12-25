@@ -85,3 +85,41 @@ ADBG_TEST(early_store) {  // the store after the flag may come first
   both([&] { f.store(1, REL); x.store(1, RLX); }, [&] { r = x.load(RLX); s = f.load(ACQ); });
   ADBG_OBSERVE("r", 10 * r + s);
 }
+
+// Each store of 16 bytes is two writes. The second time they change nothing.
+// outcomes same_value_twice: 0 1 10 11
+typedef long vec __attribute__((vector_size(16)));
+alignas(16) static long halves[2];
+ADBG_TEST(same_value_twice) {
+  halves[0] = halves[1] = 0;
+  long a = 0, b = 0;
+  both([&] { *(volatile vec *)halves = vec{1, 1}; *(volatile vec *)halves = vec{1, 1}; }, [&] { a = ((volatile long *)halves)[0]; b = ((volatile long *)halves)[1]; });
+  ADBG_OBSERVE("r", 10 * a + b);
+}
+
+// Two threads change neighbour bytes. The main thread loads both at once.
+// outcomes neighbour_bytes: 0 3 7 65280 65283 65287
+ADBG_TEST(neighbour_bytes) {
+  alignas(8) static atomic<unsigned char> c[2];
+  c[0] = c[1] = 0;
+  thread t([] { c[0].fetch_add(3, RLX); c[0].fetch_or(4, RLX); }), u([] { c[1].fetch_sub(1, RLX); });
+  int r = __atomic_load_n((unsigned short *)c, __ATOMIC_RELAXED);
+  t.join(); u.join();
+  ADBG_ASSERT(c[0] == 7 && c[1] == 255);
+  ADBG_OBSERVE("r", r);
+}
+
+#ifdef __aarch64__
+// LDXP and STXP, or CASP. Both halves count together.
+ADBG_TEST(sixteen_bytes) {
+  typedef unsigned __int128 wide;
+  alignas(16) static wide v;
+  v = 0;
+  auto f = [] {
+    wide old = 0;
+    while (!__atomic_compare_exchange_n(&v, &old, old + ((wide)1 << 64) + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) ADBG_ASSERT((long)old == (long)(old >> 64));
+  };
+  both(f, f);
+  ADBG_ASSERT((long)v == 2 && (long)(v >> 64) == 2);
+}
+#endif

@@ -8,6 +8,7 @@ ENVIRONMENT = {"GLIBC_TUNABLES": "glibc.cpu.hwcaps=-AVX,-AVX2,-AVX512F,-AVX512VL
 ADDR_NO_RANDOMIZE = 0x40000
 MACHINES = {62: "x86_64", 183: "aarch64", 243: "riscv64"}  # in the header of a program
 QEMU_BASE = 0x200000000000  # where QEMU puts address 0 of a program for another processor
+MODELS = {"aarch64": "neoverse-v1,sve=off"}  # ARMv8.4: with newer processors the C library uses instructions that are not modelled
 
 
 class NoVerdict(Exception):
@@ -168,7 +169,8 @@ def starter(program):
     qemu = shutil.which(f"qemu-{machine}") or shutil.which(f"qemu-{machine}-static") or shutil.which(f"{root}/usr/bin/qemu-{machine}")
     if not qemu: raise NoVerdict(f"the program is for {machine}. To load it here, install QEMU (the package qemu-user)")
     libraries = f"{root}/usr/{machine}-linux-gnu"
-    return [qemu, "-B", hex(QEMU_BASE), *(["-L", libraries] if os.path.isdir(libraries) and "QEMU_LD_PREFIX" not in os.environ else [])]
+    model = ["-cpu", MODELS[machine]] if machine in MODELS and "QEMU_CPU" not in os.environ else []
+    return [qemu, *model, "-B", hex(QEMU_BASE), *(["-L", libraries] if os.path.isdir(libraries) and "QEMU_LD_PREFIX" not in os.environ else [])]
 
 
 def tls_size(file):
