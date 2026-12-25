@@ -10,6 +10,9 @@ answers a different question:
 | `compiler_diff.py --arch A` | does the code a real compiler emits allow anything atomicdbg forbids? | herd7's hardware models, on clang -O2's assembly for each thread |
 | `binary_diff.py` | does `adbg binary` find exactly the outcomes that x86 allows? | herd7's x86-TSO model, on assembly tests from diy7 |
 | `binary_diff.py DIR` | does a program built by GCC or clang ever show an outcome that `--model x86` forbids? | `adbg binary`, on C11 tests at `-O0` and `-O2` |
+| `weak_diff.py` | does `adbg binary` find exactly the outcomes that ARM64 and RISC-V allow? | herd7's AArch64 and RISC-V models, on assembly tests from diy7 and `gen_guarded.py` |
+| `weak_reductions.py` | does the ARM64 and RISC-V search lose outcomes because it assumes data without races? | the same search without that |
+| `riscv64_instructions.py` | are the RISC-V instructions right that Unicorn does not know? | QEMU |
 | `bounds.py` | does `--model c++` lie between two published models? | the C++20 axioms (herd7, `cat/cpp20.cat`) above, IMM (GenMC `--imm`) below |
 | `check_graphs.py` | is every explored execution consistent? | `axioms.py`, written from [intro.races] and [atomics.order] |
 | `genmc_diff.py` | do verdicts on programs with loops agree? | GenMC (RC11, loops unbounded) |

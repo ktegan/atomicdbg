@@ -230,10 +230,15 @@ race on it.
 
 ## `adbg binary`
 - **The verdict holds for one program file.** The output has its hash and the
-  compilers that made it. The C library is this machine's. It is told that the
-  processor has no AVX, so it may choose other string functions than usual.
+  compilers that made it. The C library is the one that the program loads. On
+  x86 it is told that the processor has no AVX, so it may choose other string
+  functions than usual.
+- **Another processor's program** is started in QEMU, as an ARMv8.4 processor
+  for ARM64. `QEMU_CPU` chooses another one. The C library may then choose other
+  functions than on your processor.
 - **No verdict.** The test is not checked, and the output says why, if it uses
-  AVX or x87 instructions, non-temporal stores, the clock, `pthread_exit`,
+  AVX, x87, SVE or RISC-V vector instructions, the ARM64 copy instructions
+  (`CPY`, `SET`), non-temporal stores, the clock, `pthread_exit`,
   thread-specific data, or a system call other than plain futex waits and
   wakes, sleeps and `write`. More than 32 threads give no verdict either.
 - **Data races are not reported.** Machine code does not show which accesses
@@ -243,9 +248,15 @@ race on it.
   every use of freed memory is found, but an ABA problem that needs a reused
   block is not.
 - **Timeouts** may expire at any moment, and sleeps take no time.
+- **RISC-V code for the RVA23 profile** uses vector instructions. Ubuntu's Clang
+  and C library are built for it. Compile with `-march=rv64gc`, and use a C
+  library that is built so, such as Debian's.
 - **Unaligned and 16-byte accesses** are split into 8-byte parts. Some
-  processors do more at once, so a failure that needs a torn SSE access may be
-  impossible on yours.
+  processors do more at once, so a failure that needs a torn 16-byte access may
+  be impossible on yours.
+- **ARM64 and RISC-V take longer than x86.** They allow more executions. Code
+  that takes the C library's loader lock, such as a `thread_local` variable with
+  a destructor, may need minutes.
 - **Loops that count** without a limit have no end of new states. The search
   then stops at `--time` (60 seconds for each test by default), and a pass says
   "not exhaustive".

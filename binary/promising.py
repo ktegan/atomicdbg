@@ -305,12 +305,11 @@ class Search:
     # ------------------------------------------------------------ the order of writes
     def run(self):
         """Searches. Returns how many orders of writes end in each outcome, or raises Failure."""
-        self.known, self.results, self.segments = {}, {}, {}
-        if self.first.alone: self.first = self.prologue()
         while True:
             self.known, self.results, self.segments = {}, {}, {}
             self.outcomes, self.orders, self.complete = collections.Counter(), 0, True
             try:
+                if self.first.alone and self.initial is self.first: self.first = self.prologue()
                 self.search()
                 return self.outcomes
             except Restart: self.restarts += 1

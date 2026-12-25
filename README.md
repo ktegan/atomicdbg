@@ -55,7 +55,7 @@ PASS  publish  2 executions (exhaustive up to 2 preemptions)
 | [`adbg strengthen`](#adbg-strengthen) | Finds stronger orders and fences that cost nothing on x86, and that code which works there needs on AArch64 |
 | [`adbg reorder`](#adbg-reorder) | Shows which memory operations of a function may be reordered, without running it |
 | [`adbg stress`](#adbg-stress) | Runs the tests natively many times. It can show a bug, but not that there is none |
-| [`adbg binary`](#adbg-binary) | Checks the machine code that your compiler made of the tests, on every execution that x86 allows |
+| [`adbg binary`](#adbg-binary) | Checks the machine code that your compiler made of the tests, on every execution that x86, ARM64 or RISC-V allows |
 
 All of them print text. `check` and `reorder` also write JSON
 ([formats](docs/json-format.md)), and `ui/render.py` turns that into an HTML
@@ -275,10 +275,10 @@ ADBG_CXX=g++ ./adbg binary examples/spsc_test.cpp --opt=-O3 --cxxflags -flto
 ```
 
 `adbg check --model x86` asks whether the source is correct with any compiler.
-`adbg binary` asks whether the finished program is correct on x86. It builds
-the tests with your compiler, linker and flags, and emulates the machine code
-with a store buffer per thread. A pass says "every execution on x86": loops and
-preemptions have no limit. The verdict holds for that program only. Another
+`adbg binary` asks whether the finished program is correct on the processor it
+was built for. It builds the tests with your compiler, linker and flags, and
+emulates the machine code with that processor's memory model. A pass says, for
+example, "every execution on x86": loops and preemptions have no limit. The verdict holds for that program only. Another
 compiler, or another flag, may give another one.
 
 It can also check a program that you built yourself. Compile the tests with
@@ -288,11 +288,25 @@ It can also check a program that you built yourself. Compile the tests with
 ./adbg binary ./my-tests
 ```
 
-It needs Linux on x86-64. A test that does something it does not model, such as
-reading the clock, gets no verdict
-([limitations](docs/limitations.md#adbg-binary)). The design follows
+It checks Linux programs for x86-64, ARM64 and RISC-V. The program's file says
+which processor it is for. To build and check tests for another processor than
+yours, install QEMU (`qemu-user`) and that processor's libraries, such as
+`libstdc++-14-dev-arm64-cross`:
+
+```sh
+./adbg binary examples/spsc_test.cpp --target aarch64
+./adbg binary examples/spsc_test.cpp --target riscv64 --cxxflags=-march=rv64gc
+```
+
+`--target` needs Clang. For GCC, set `ADBG_CXX` and `ADBG_CC` to a cross
+compiler instead. `ADBG_SYSROOT` names a directory with the libraries, if they
+are not where your distribution puts them.
+
+A test that does something it does not model, such as reading the clock, gets
+no verdict ([limitations](docs/limitations.md#adbg-binary)). The design follows
 [Xavier](docs/how-it-works.md#compiled-programs-binary), a model checker for
-x86-64 programs.
+x86-64 programs. The search for ARM64 and RISC-V follows
+[Promising-ARM/RISC-V](docs/how-it-works.md#arm64-and-risc-v).
 
 ## Limits
 
@@ -322,7 +336,7 @@ atomicdbg is checked against independent references:
   that the machine shows.
 - **GenMC**, on programs with loops.
 - **Machine code:** `adbg binary` must find exactly the outcomes of herd7's
-  x86 model, on about 1,000 assembly tests. For C++ tests built by GCC and
+  x86, AArch64 and RISC-V models, on more than 1,000 assembly tests each. For C++ tests built by GCC and
   clang, `--model x86` must allow every outcome it finds.
 - **The standard's text:** a separate program checks every explored execution
   against rules written from it. It shares no code with the runtime.

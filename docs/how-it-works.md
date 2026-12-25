@@ -312,11 +312,12 @@ from clang's CFG. The bodies of called functions are inlined.
 
 ## Compiled programs (`binary/`)
 
-`adbg binary` follows Xavier: Abhijith Ananth Bharadwaj,
+`adbg binary` runs the compiled program in an emulator. There are two searches:
+one for x86, and one for ARM64 and RISC-V. Both follow Xavier: Abhijith Ananth Bharadwaj,
 [Explicit-State Model Checking of Concurrent x86-64 Assembly](https://www.ssrg.ece.vt.edu/theses/Bharadwaj_AA_T_2020.pdf),
 MSc thesis, Virginia Tech, 2020. These ideas are from it:
 - The compiled program is emulated, one instruction at a time.
-- Each thread has a store buffer that holds bytes. "The oldest store reaches
+- On x86, each thread has a store buffer that holds bytes. "The oldest store reaches
   memory" is a step of its own, which the search schedules.
 - Only loads, those steps, and instructions that empty the buffer need a
   scheduling choice, and only if they touch shared memory.
@@ -324,7 +325,8 @@ MSc thesis, Virginia Tech, 2020. These ideas are from it:
   models.
 
 These parts differ from Xavier:
-- **Start.** The program runs natively up to the test, and stops itself there.
+- **Start.** The program runs natively, or in QEMU, up to the test, and stops
+  itself there.
   Its memory is then copied into the emulator. So dynamic libraries and
   constructors need no model.
 - **Library code.** Mutexes, condition variables and semaphores are not
@@ -337,6 +339,8 @@ These parts differ from Xavier:
   and no thread start or join orders the two. The search begins with no shared
   words. When it finds a new one, it begins again.
 
+### x86
+
 The store buffers are those of x86-TSO (Owens, Sarkar and Sewell,
 [A better x86 memory model](https://www.cl.cam.ac.uk/~pes20/weakmemory/x86tso-paper.tphols.pdf), 2009):
 - Stores reach memory in program order. A load takes each byte from the
@@ -346,11 +350,54 @@ The store buffers are those of x86-TSO (Owens, Sarkar and Sewell,
 - An access that crosses an 8-byte boundary is split there. The parts of a load
   may be read in any order.
 
+### ARM64 and RISC-V
+
+These processors also run loads and stores out of order, so a store buffer is
+not enough. The model is Promising-ARM/RISC-V: Pulte, Pichon-Pharabod, Kang, Lee
+and Hur,
+[Promising-ARM/RISC-V: a simpler and faster operational concurrency model](https://doi.org/10.1145/3314221.3314624),
+PLDI 2019. The authors proved it equal to the official models:
+- Memory is a list of writes. A thread may promise a write before it reaches
+  the store, if it can still make that store when it runs alone.
+- Each register has a view: the last write in the list that its value depends
+  on. Views of loads, stores and fences say which writes a load must see, and
+  how early a store may be promised.
+
+The search is as in that paper: it first chooses the order of all writes, then
+runs each thread alone against that order. An order counts only if every thread
+makes its writes. These parts are new:
+- **Order step by step.** Each thread's states are explored once for the start
+  of an order, and used again for all orders that begin the same way.
+- **Data without races.** Memory that locks or flags protect needs no place in
+  the order. Dolan, Sivaramakrishnan and Madhavapeddy,
+  [Bounding data races in space and time](https://doi.org/10.1145/3192366.3192421),
+  PLDI 2018, explain why. The search assumes that all data is such, and checks
+  that each access happens after the writes to it. When one does not, that word
+  joins the order, and the search begins again. Acquire and release
+  instructions synchronize, and so do fences.
+- **Loops.** A loop that reads the same writes again adds no new state.
+
+A failure needs a trace that a person can follow. So the search runs the failing
+order again and puts the threads' steps in one sequence. A step that takes
+effect earlier than its place in the program says "before its store to X".
+
+The two processors differ in a few rules:
+- On RISC-V an atomic operation such as `amoadd` is one step. What comes after
+  its load also comes after its store. On ARM64 a later load may go between.
+- On ARM64 `LDAPR` orders less than `LDAR`. RISC-V has no such pair.
+- A RISC-V fence names the accesses that it orders, such as `fence r,rw`.
+
 | file | what it does |
 |---|---|
 | `runtime/binary.c` | the main program, which stops itself before the test |
 | `binary/process.py` | copies the stopped process, and reads its symbols |
-| `binary/emulator.py` | runs instructions in Unicorn, and reports their memory accesses |
-| `binary/models.py` | threads, the heap and system calls |
-| `binary/search.py` | the store buffers and the search |
+| `binary/library.py` | the heap, the test's macros, and what ends a test |
+| `binary/layout.py` | the addresses of stacks and heaps, and the steps of a trace |
+| `binary/emulator.py` | x86: runs instructions in Unicorn, and reports their memory accesses |
+| `binary/models.py` | x86: threads and system calls |
+| `binary/search.py` | x86: the store buffers and the search |
+| `binary/stepper.py` | ARM64 and RISC-V: runs one instruction in Unicorn |
+| `binary/arm64.py`, `binary/riscv64.py` | which registers an instruction uses, and how it orders memory |
+| `binary/weak_models.py` | ARM64 and RISC-V: threads and system calls |
+| `binary/promising.py` | ARM64 and RISC-V: the memory model and the search |
 | `driver/binary.py` | builds the tests, and prints the results |
