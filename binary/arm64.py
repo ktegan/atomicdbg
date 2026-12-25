@@ -1,10 +1,11 @@
 """Decodes and runs single ARM64 instructions: what they compute, which registers that depends on, how they order memory."""
-import operator, re
+import operator, re, struct
 
 import capstone, capstone.arm64 as ca
 from unicorn import UC_ARCH_ARM64, UC_HOOK_MEM_INVALID, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_ARM, Uc, UcError
 from unicorn import arm64_const as ua, unicorn_const as uc_const
 
+from .layout import Failure
 from .process import NoVerdict
 
 # Positions in a thread's registers: x0 to x30, then these, then v0 to v31.
@@ -12,19 +13,15 @@ LR, SP, FLAGS, TP, V0 = 30, 31, 32, 33, 34
 COUNT = V0 + 32
 IDS = [getattr(ua, f"UC_ARM64_REG_X{i}") for i in range(31)] + [ua.UC_ARM64_REG_SP, ua.UC_ARM64_REG_NZCV, ua.UC_ARM64_REG_TPIDR_EL0]
 IDS += [getattr(ua, f"UC_ARM64_REG_Q{i}") for i in range(32)]
-ARGUMENTS, RESULT = range(8), 0
+ARGUMENTS, RESULT, SYSCALL_NUMBER = range(8), 0, 8
 
 PLAIN, WEAK, STRONG = 0, 1, 2  # how an access orders: not, as LDAPR, as LDAR and STLR
 ATOMIC = re.compile(r"(casp|cas|swp|(?:ld|st)(?:add|clr|eor|set|smax|smin|umax|umin))(al|a|l|)(b|h|)$")
 SYSTEM = {"dczid_el0": 0x10}  # "DC ZVA is not allowed": the C library then clears memory with plain stores
 
 
-class Failure(Exception):
-    """The test fails."""
-
-
 class Instruction:
-    """kind: local, branch, isb, fence, load, store, exclusive (a store-exclusive), atomic, syscall, trap or unknown.
+    """kind: nothing, local, branch, isb, fence, load, store, exclusive (a store-exclusive), atomic, syscall, trap or unknown.
     reads, writes: registers. address: the registers that an address is made of. status: what a store-exclusive sets.
     acquire, release: PLAIN, WEAK or STRONG. before, after: the accesses that a fence orders, out of "RW"."""
 
@@ -41,6 +38,7 @@ class Instruction:
         # Capstone is wrong about the registers of these, and of the atomic instructions below.
         if m in ("cmp", "cmn", "tst"): reads, writes = reads | some(operands), {FLAGS}
         if m.startswith(("cbz", "cbnz", "tb")): reads.discard(FLAGS)
+        if m == "ret" and not operands: reads.add(LR)
         wide = 16 if re.match(r"\w+ q", self.text) else 8 if re.search(r"\bx\d+|\bxzr", i.op_str.split("[")[0]) else 4
         atomic = ATOMIC.match(m)
         if m.startswith(("dmb", "dsb")):
@@ -56,7 +54,8 @@ class Instruction:
             elif name in SYSTEM: self.constant = SYSTEM[name]
             elif name not in ("fpcr", "fpsr", "midr_el1", "ctr_el0"): self.kind = "unknown"
         elif m in ("msr", "wfe", "wfi", "wfet", "wfit", "dc", "sys", "sysl"): self.kind = "unknown" if m not in ("wfe",) else "local"
-        elif m.startswith(("prfm", "hint", "bti", "ic")): reads, writes = set(), set()
+        # Pointers are not signed: that makes no difference to a program that works.
+        elif m.startswith(("prfm", "hint", "bti", "ic")) or re.match(r"(pac|aut|xpac)(i|d|laswp)", m): self.kind, reads, writes = "nothing", set(), set()
         elif atomic:
             self.kind, op = "atomic", atomic[1]
             pair = op == "casp"
@@ -87,12 +86,15 @@ class Instruction:
         self.reads, self.writes = tuple(sorted(reads)), tuple(sorted(writes))
         self.data_reads = tuple(r for r in self.reads if r not in self.address)
         # results: what a load sets or a store writes, in the order of memory. one_by_one: each comes from its own part of it.
-        self.results = [r for o, r in zip([o for o in i.operands if o.type == ca.ARM64_OP_REG], operands)]
+        kinds = [o.type for o in i.operands]
+        at = kinds.index(ca.ARM64_OP_MEM) if ca.ARM64_OP_MEM in kinds else 0
+        self.results = operands[:at]
+        if self.kind in ("load", "store") and ca.ARM64_OP_REG in kinds[at:]: self.kind = "unknown"  # moves the address by a register
         self.one_by_one = self.kind in ("load", "store") and bool(self.results) and not re.match(r"(ld|st)[234]", m)
         self.input, self.base = getter(self.reads), getter(self.address)
         # Post- and pre-indexed forms also write the address register. That value does not depend on the memory.
         self.moves_base = set(self.writes) & set(self.address) if self.kind in ("load", "store") and re.search(r"\]!|\], ", self.text) else set()
-        self.effects, self.places = {}, {}  # caches
+        self.effects, self.places, self.checked = {}, {}, False  # caches
 
 
 def getter(positions):
@@ -119,7 +121,7 @@ class Emulator:
         uc.reg_write(ua.UC_ARM64_REG_CPACR_EL1, 3 << 20)  # allows the vector registers
         for start, data in memory.items():
             uc.mem_map(start, len(data))
-            uc.mem_write(start, bytes(data))
+            if type(data) is not range: uc.mem_write(start, bytes(data))  # a range is empty memory of that length
         self.reads, self.writes, self.old, self.invalid = [], [], [], None
         uc.hook_add(UC_HOOK_MEM_READ, lambda uc, kind, a, n, value, _: self.reads.append((a, n)))
         uc.hook_add(UC_HOOK_MEM_WRITE, self.on_write)
@@ -154,11 +156,11 @@ class Emulator:
             self.decoded[pc] = i
         return i
 
-    def start(self, i, regs, seen=()):
+    def start(self, i, regs, seen=(), restore=False):
         """Runs instruction i once, with the bytes `seen` in memory: [(address, bytes)]. Fills self.reads and self.writes, and
-        leaves memory as it was."""
+        leaves memory as it was. restore: sets all registers, also those that it does not read."""
         uc = self.uc
-        for r in i.reads: uc.reg_write(IDS[r], regs[r])
+        for r in range(COUNT) if restore else i.reads: uc.reg_write(IDS[r], regs[r])
         self.reads.clear(); self.writes.clear(); self.old.clear()
         self.invalid = None
         under = [(a, bytes(uc.mem_read(a, len(d)))) for a, d in seen]
@@ -188,10 +190,29 @@ class Emulator:
             constant = getattr(i, "constant", None)
             if constant is not None: found = tuple((r, constant) for r in i.writes), (), i.next
             else:
+                if not i.checked: self.check(i, regs, seen)
                 self.start(i, regs, seen)
                 found = tuple((r, self.uc.reg_read(IDS[r])) for r in i.writes), tuple(self.writes), self.uc.reg_read(ua.UC_ARM64_REG_PC)
             i.effects[key] = found
         return found
+
+
+    def check(self, i, regs, seen):
+        """Checks what the disassembler says about registers: changing others makes no difference, and no others change.
+        A wrong answer would hide a dependency."""
+        i.checked, uc, results = True, self.uc, []
+        for filling in 0x5a5a5a5a5a50, 0xa5a5a5a5a5a0:
+            others = [r for r in range(COUNT) if r not in i.reads]
+            for r in others: uc.reg_write(IDS[r], (filling >> 4 & 15) << 28 if r == FLAGS else filling + 16 * r)
+            before = [uc.reg_read(IDS[r]) for r in others]
+            try: self.start(i, regs, seen)
+            except Failure:
+                self.start(i, regs, seen, restore=True)  # fails too, if the program is wrong
+                raise NoVerdict(f"the emulator does not know all registers that `{i.text}` reads")
+            changed = {r for r, v in zip(others, before) if uc.reg_read(IDS[r]) != v}
+            if not changed <= set(i.writes): raise NoVerdict(f"the emulator does not know all registers that `{i.text}` writes")
+            results.append((list(self.reads), list(self.writes), uc.reg_read(ua.UC_ARM64_REG_PC), [uc.reg_read(IDS[r]) for r in i.writes]))
+        if results[0] != results[1]: raise NoVerdict(f"the emulator does not know all registers that `{i.text}` reads")
 
 
 def parts(accesses):
@@ -201,3 +222,24 @@ def parts(accesses):
             yield a, step
             a, n = a + step, n - step
         if n: yield a, n
+
+
+def stub(destructors):
+    """The code that a thread function returns to, and where in it the thread has ended. It runs the destructors of
+    thread_local variables: mov x19, x0; ldr x16, =destructors; blr x16; mov x0, x19; brk"""
+    code = [0xaa0003f3, 0x580000b0, 0xd63f0200, 0xaa1303e0, 0xd4200000, 0] if destructors else [0xd503201f] * 4 + [0xd4200000, 0]
+    return struct.pack("<6IQ", *code, destructors), 16
+
+
+def start(argument, stack, back, thread_pointer):
+    """The registers of a new thread. It returns to `back`."""
+    regs = [0] * COUNT
+    regs[0], regs[LR], regs[SP], regs[TP] = argument, back, stack, thread_pointer
+    return regs
+
+
+def leave(th, result):
+    """Returns from a modelled function. What the caller may not rely on becomes 0."""
+    th.pc = th.regs[LR]
+    for r in [*range(18), FLAGS, *range(V0, V0 + 8), *range(V0 + 16, V0 + 32)]: th.regs[r] = th.views[r] = 0
+    th.regs[RESULT] = result & (1 << 64) - 1

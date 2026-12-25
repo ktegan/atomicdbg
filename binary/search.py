@@ -13,7 +13,8 @@ import collections, hashlib, itertools, marshal, struct, time
 
 from . import models
 from .clocks import before, merged, passed
-from .emulator import DONE, MAX_THREADS, R, STACK, STACKS, Emulator, Failure, words
+from .emulator import DONE, R, Emulator, words
+from .layout import MAX_THREADS, STACK, STACKS, Failure
 from .process import NoVerdict
 
 # buffer: ((address, bytes, address of the instruction), ...), the oldest store first.
@@ -256,6 +257,9 @@ class Search:
         else: self.advance(t, True, argument)
         return self.step, self.state()
 
+    def size(self):
+        return f"{len(self.parents)} states"
+
     def run(self):
         """Searches. Returns the number of runs of each outcome, or raises Failure. self.complete tells if it finished."""
         while True:
@@ -263,7 +267,7 @@ class Search:
                 return self.search()
             except NewSharedWord: pass
             except OutOfTime:
-                self.complete = False
+                self.complete, self.why = False, "stopped at --time"
                 return self.outcomes
 
     def search(self):

@@ -44,13 +44,12 @@ def ours(text, wanted):
     for a, v in mem.items(): memory[DATA][a - DATA:a - DATA + 8] = v.to_bytes(8, "little")
     root = CODE + 0xf000
     first = Thread(0, root, [0] * arm64.COUNT, {}, (1,))
-    search = Search(arm64.Emulator(memory), {}, {root, *(CODE + t * 4096 + len(c) for t, c in enumerate(codes))}, first, LIMIT)
+    search = Search(arm64.Emulator(memory), {}, {root, *(CODE + t * 4096 + len(c) for t, c in enumerate(codes))}, first, time.time() + LIMIT)
     for t, r in enumerate(regs):
         kid = search.thread_id(0, t)
         first.kids[kid] = Thread(kid, CODE + t * 4096, r, {}, (0,) * (kid + 1)).simplify()
     first.created = len(regs)
     first.simplify()
-    search.stack = lambda t: (0, 0)
     orders, identity = {}, search.identity
 
     def remember(writes):
@@ -68,7 +67,7 @@ def ours(text, wanted):
             private = {a: d for e in ends for a, d in e.mem}
             outcome = set()
             for name in wanted:
-                if m := re.match(r"(\d+):X(\d+)$", name): value = ends[int(m[1])].log[int(m[2])] & 0xffffffff
+                if m := re.match(r"(\d+):X(\d+)$", name): value = ends[int(m[1])].log[0][1][int(m[2])] & 0xffffffff
                 else: value = int.from_bytes({**private, **final}.get(places.get(name.strip("[]")), bytes(8))[:4], "little")
                 outcome.add(f"{name}={value}")
             found.add(frozenset(outcome))
@@ -79,7 +78,7 @@ class WithRegisters(promising.Alone):
     """The outcomes of litmus tests need all registers."""
 
     def end(self, th, first):
-        return super().end(th, first)._replace(log=tuple(th.regs[:31]))
+        return super().end(th, first)._replace(log=(("saw", tuple(th.regs[:31])),))
 
 
 promising.Alone = WithRegisters

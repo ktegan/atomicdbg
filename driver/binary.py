@@ -4,6 +4,8 @@ import hashlib, json, os, pathlib, platform, re, subprocess, sys, tempfile, time
 from driver import runner
 from driver.toolchain import CC, CXX, ROOT, Compiler, is_c, is_source, usage
 
+NAMES = {"x86_64": "x86", "aarch64": "ARM64", "riscv64": "RISC-V"}
+
 
 def binary(args):
     if why := unavailable(): sys.exit(f"adbg: {why}")
@@ -50,12 +52,12 @@ def build(files, compiler, opt, tmp):
 
 def run_tests(program, only, limit):
     """Checks the program's tests, or one of them, for `limit` seconds each. Prints and returns their results."""
-    from binary.process import NoVerdict
+    from binary.process import NoVerdict, starter
     data = pathlib.Path(program).read_bytes()
     made_by = subprocess.run(["readelf", "-p", ".comment", program], capture_output=True, text=True).stdout
     made_by = ", ".join(dict.fromkeys(re.findall(r"\]\s+(.*)", made_by))) or "unknown"
     print(f"program: sha256 {hashlib.sha256(data).hexdigest()[:16]}, compilers: {made_by}", flush=True)
-    listed = subprocess.run([program, "--list"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    listed = subprocess.run([*starter(program), program, "--list"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if listed.returncode or b"adbg_binary_start" not in data:
         sys.exit("adbg: this program is not linked with runtime/binary.c, or is stripped")
     tests = [t for t in listed.stdout.split() if only in (None, t)]
@@ -73,29 +75,33 @@ def run_tests(program, only, limit):
 
 def run_test(program, test, limit):
     """Checks one test and prints the result. Returns what --results gets."""
-    from binary.emulator import Failure
+    from binary.layout import Failure
     from binary.process import Process
-    from binary.search import Search
     start = time.time()
     process = Process(program, test)
-    search = Search(process, start, limit)
+    if process.machine == "x86_64":
+        from binary.search import Search
+        search = Search(process, start, limit)
+    else:
+        from binary import promising
+        search = promising.of(process, start, limit)
     try:
         outcomes, failure = search.run(), None
     except Failure as e:
         outcomes, failure = {}, str(e)
-    size = f"{len(search.parents)} states, {time.time() - start:.1f} s"
+    size = f"{search.size()}, {time.time() - start:.1f} s"
     unreached = [k for k, hit in search.reached.items() if not hit]
     if failure:
         failure = demangled(failure)
         print(f"FAIL  {test}  {failure}  ({size})")
         print_trace(process, search.path(), {t: [rip, *search.callers(stack)] for t, rip, stack in search.here})
     elif not search.complete and not outcomes: print(f"INCOMPLETE  {test}  no execution ended  ({size})")
-    else: print(f"PASS  {test}  {'every execution on x86' if search.complete else 'not exhaustive: stopped at --time'}  ({size})")
+    else: print(f"PASS  {test}  {f'every execution on {NAMES[process.machine]}' if search.complete else f'not exhaustive: {search.why}'}  ({size})")
     if not failure:
         for outcome in sorted(outcomes):
             if outcome: print("    " + "  ".join(f"{n}={v}" for n, v in outcome))
         # No failure: other hardware or another compiler may reach it.
-        for n, place in unreached if search.complete else (): print(f"    never on x86: {n}  ({place})")
+        for n, place in unreached if search.complete else (): print(f"    never on {NAMES[process.machine]}: {n}  ({place})")
     sys.stdout.flush()
     return {"result": "fail" if failure else "pass" if outcomes else "incomplete", "message": failure or "",
             "complete": search.complete and not failure, "outcomes": [dict(o) for o in sorted(outcomes)]}
@@ -103,7 +109,7 @@ def run_test(program, test, limit):
 
 def print_trace(process, steps, here):
     """Prints the steps that led to a failure, and where threads are then. here: {thread: its position, and its callers'}."""
-    from binary.emulator import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS
+    from binary.layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS
     from binary.models import FUNCTIONS
 
     def name(a):

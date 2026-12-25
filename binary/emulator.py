@@ -9,13 +9,9 @@ from unicorn import UC_ARCH_X86, UC_HOOK_MEM_INVALID, UC_HOOK_MEM_READ, UC_HOOK_
 from unicorn import unicorn_const as uc_const, x86_const as ux
 from unicorn.unicorn_py3.unicorn import uclib
 
+from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS, STUB, Failure
 from .process import NoVerdict
 
-MAX_THREADS = 32
-STACKS, STACK = 0x100000000000, 1 << 18  # the address of thread t's stack is STACKS + t * STACK
-BLOCKS, BLOCK = 0x110000000000, 1 << 20  # its thread_local variables and control block
-HEAPS, HEAP = 0x120000000000, 1 << 24    # what it allocates
-STUB = 0x130000000000                    # where a thread function returns to
 DONE = STUB + 15                         # a thread that gets here has ended
 
 NAMES = ["rip", "rsp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", *(f"r{i}" for i in range(8, 16)), "fs_base", "eflags",
@@ -27,10 +23,6 @@ LAYOUT = struct.Struct(f"<{len(NAMES) + 16}Q")
 BARRIERS = {cx.X86_INS_MFENCE, cx.X86_INS_CPUID}
 UNMODELLED = {cx.X86_INS_RDTSC: "reads the clock", cx.X86_INS_RDTSCP: "reads the clock", cx.X86_INS_RDRAND: "makes random numbers",
               cx.X86_INS_RDSEED: "makes random numbers", cx.X86_INS_XBEGIN: "starts a transaction"}
-
-
-class Failure(Exception):
-    """The test fails."""
 
 
 def words(address, n):
@@ -51,7 +43,11 @@ class Emulator:
         dtors = process.symbols.get("__call_tls_dtors")
         call = b"\x48\xb8" + struct.pack("<Q", dtors[0]) + b"\xff\xd0" if dtors else b"\x90" * 12
         uc.mem_write(STUB, b"\x48\x89\xc3" + call + b"\xf4")
-        self.thread_pointers = [process.tp] + [self.thread_block(process, t) for t in range(1, MAX_THREADS)]
+        self.thread_pointers = []
+        for t in range(MAX_THREADS):
+            copy, thread_pointer, _ = process.thread_copy(t)
+            for address, data in copy: uc.mem_write(address, data)
+            self.thread_pointers.append(thread_pointer)
         self.reads, self.writes, self.old, self.invalid, self.clock = [], [], [], None, process.clock
         uc.hook_add(UC_HOOK_MEM_READ, self.on_read)
         uc.hook_add(UC_HOOK_MEM_WRITE, self.on_write)
@@ -67,25 +63,6 @@ class Emulator:
         self.mem = {}   # {word address: 8 bytes}: where memory differs from the copied process
         self.base = {}  # the contents of such words in the copied process
         self.instructions = 0
-
-    def thread_block(self, process, t):
-        """Copies the main thread's thread_local variables, control block and dtv for thread t. Returns its thread pointer.
-        Pointers into the block and to the dtv are moved."""
-        block, size = BLOCKS + t * BLOCK, len(process.thread_data)
-        dtv = block + size + 63 & ~63
-        if dtv + process.dtv_size > block + BLOCK: raise NoVerdict("too many thread_local variables")
-
-        def move(data):
-            out = bytearray(data)
-            for i in range(0, len(data) - 7, 8):
-                p = struct.unpack_from("<Q", data, i)[0]
-                if process.tls <= p < process.tls + size: struct.pack_into("<Q", out, i, p - process.tls + block)
-                elif process.dtv <= p < process.dtv + process.dtv_size: struct.pack_into("<Q", out, i, p - process.dtv + dtv)
-            return bytes(out)
-        self.uc.mem_write(block, move(process.thread_data))
-        self.uc.mem_write(dtv, move(process.read(process.dtv, process.dtv_size)))
-        self.uc.mem_write(block + process.tid_offset, struct.pack("<I", process.pid + t))
-        return block + process.tp - process.tls
 
     def on_read(self, uc, access, address, size, value, data):
         self.reads.append((address, size))

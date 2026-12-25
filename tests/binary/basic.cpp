@@ -6,7 +6,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#ifdef __x86_64__
 #include <emmintrin.h>
+#endif
 #include <memory>
 #include <linux/futex.h>
 #include <mutex>
@@ -144,7 +146,9 @@ ADBG_TEST(thread_locals) {
   ADBG_ASSERT(own == 5 && !destroyed);
 }
 
-// Two stores into the two halves of an SSE load.
+// Two stores into the two halves of a load of 16 bytes.
+typedef long vec __attribute__((vector_size(16)));
+typedef long unaligned __attribute__((vector_size(16), aligned(4), may_alias));
 // outcomes torn_load: 0 1 10 11
 alignas(16) static long halves[2];
 ADBG_TEST(torn_load) {
@@ -152,7 +156,7 @@ ADBG_TEST(torn_load) {
   long out[2];
   both([] { atomic_ref(halves[0]).store(1, RLX); }, [&] {
     thread t([] { atomic_ref(halves[1]).store(1, RLX); });
-    _mm_storeu_si128((__m128i *)out, *(volatile __m128i *)halves);
+    *(unaligned *)out = *(volatile vec *)halves;
     t.join();
   });
   ADBG_OBSERVE("r", 10 * out[0] + out[1]);
@@ -165,7 +169,7 @@ ADBG_TEST(torn_unaligned_load) {
   parts[1] = parts[2] = parts[4] = 0;
   int out[4];
   both([] { for (int i : {4, 2, 1}) atomic_ref(parts[i]).store(1, RLX); },
-       [&] { _mm_storeu_si128((__m128i *)out, _mm_loadu_si128((__m128i *)&parts[1])); });
+       [&] { *(unaligned *)out = *(volatile unaligned *)&parts[1]; });
   ADBG_OBSERVE("r", 10 * out[0] + out[3]);
 }
 
@@ -214,6 +218,7 @@ ADBG_TEST(crash) {
 // no verdict clock_read: clock_gettime
 ADBG_TEST(clock_read) { ADBG_ASSERT(chrono::steady_clock::now().time_since_epoch().count() > 0); }
 
+#ifdef __x86_64__
 // no verdict avx: vmovdqu
 __attribute__((target("avx"), noinline)) static void copy(void *to, const void *from) {
   asm volatile("vmovdqu (%0), %%ymm0; vmovdqu %%ymm0, (%1)" ::"r"(from), "r"(to) : "memory", "xmm0");
@@ -230,3 +235,4 @@ ADBG_TEST(streams) {
   _mm_stream_si32((int *)&x, 1);
   ADBG_ASSERT(x == 1);
 }
+#endif

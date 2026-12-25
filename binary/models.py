@@ -1,10 +1,12 @@
-"""What replaces the start and end of threads, the heap, and system calls. All other code runs as compiled, glibc's locks
-included. Xavier models all pthread functions; here futex calls are enough for the rest of them.
+"""Thread starts, joins and system calls on x86, and the calls to library.py. Glibc's locks run as compiled. Xavier models all
+pthread functions; here futex calls are enough for the rest of them.
 
 A model is called with the search and the number of the thread, whose registers hold the arguments."""
 import dataclasses, struct, typing
 
-from .emulator import DONE, HEAP, HEAPS, MAX_THREADS, R, Failure
+from . import library
+from .emulator import DONE, R
+from .layout import HEAP, HEAPS, MAX_THREADS, Failure
 from .process import NoVerdict
 
 
@@ -18,49 +20,39 @@ class Model:
     enabled: typing.Callable = lambda search, t: True
 
 
-# ---------------------------------------------------------------- the heap
-# Addresses are never used twice, so an access to a freed block is always noticed. 16 bytes before a block hold its size.
-def allocate(search, t, size, align=16):
-    th = search.threads[t]
-    start = HEAPS + t * HEAP + (th.heap + 16 + align - 1) // align * align
-    end = start - HEAPS - t * HEAP + max(size, 1)
-    if end > HEAP: raise NoVerdict(f"a thread allocates more than {HEAP >> 20} MB")
-    search.threads[t] = th._replace(heap=(end + 15) // 16 * 16)
-    search.emulator.write(start - 16, struct.pack("<Q", size + 1))
-    return start
+class Call:
+    """The interface that library.py needs."""
+
+    def __init__(self, search, t):
+        self.search, self.thread = search, t
+        self.string = search.emulator.string
+
+    @property
+    def heap(self): return self.search.threads[self.thread].heap
+
+    @heap.setter
+    def heap(self, value): self.search.threads[self.thread] = self.search.threads[self.thread]._replace(heap=value)
+
+    def load(self, address, n): return self.search.load(self.thread, address, n)
+    def store(self, address, data): self.search.store(self.thread, address, data)
+    def free(self, address, size): self.search.free(self.thread, address, size)
+
+    def note_size(self, start, size):
+        """16 bytes before a block hold its size."""
+        self.search.emulator.write(start - 16, struct.pack("<Q", size + 1))
+        return True
+
+    def noted_size(self, p):
+        word = lambda a: struct.unpack("<Q", self.search.emulator.read(a, 8))[0]
+        if HEAPS <= p < HEAPS + MAX_THREADS * HEAP: return word(p - 16) - 1 if word(p - 16) and p % 16 == 0 else None
+        return (word(p - 8) & ~7) - 8  # allocated before the test: glibc's header
+
+    def observe(self, entry): self.search.log += (entry,)
+    def reach(self, key, hit): self.search.reached[key] = self.search.reached.get(key, False) or hit
 
 
-def block_size(search, p):
-    if HEAPS <= p < HEAPS + MAX_THREADS * HEAP:
-        size = struct.unpack("<Q", search.emulator.read(p - 16, 8))[0]
-        if not size or p % 16: raise Failure(f"free of {p:#x}, which malloc did not return")
-        return size - 1
-    return (struct.unpack("<Q", search.emulator.read(p - 8, 8))[0] & ~7) - 8  # allocated before the test: glibc's header
-
-
-def malloc(s, t, size, *_): return allocate(s, t, size)
-def calloc(s, t, n, size, *_): return allocate(s, t, n * size)
-def aligned_alloc(s, t, align, size, *_): return allocate(s, t, size, max(align, 16))
-
-
-def posix_memalign(s, t, out, align, size, *_):
-    s.store(t, out, struct.pack("<Q", allocate(s, t, size, max(align, 16))))
-    return 0
-
-
-def free(s, t, p, *_):
-    if p: s.free(t, p, block_size(s, p))
-    return 0
-
-
-def realloc(s, t, p, size, *_):
-    new = allocate(s, t, size)
-    if p:
-        old = block_size(s, p)
-        data = s.load(t, p, min(old, size))
-        for i in range(0, len(data), 8): s.store(t, new + i, data[i:i + 8])
-        s.free(t, p, old)
-    return new
+def in_library(name, function):
+    return Model(name, lambda search, t, *arguments: function(Call(search, t), *arguments))
 
 
 # ---------------------------------------------------------------- threads
@@ -97,53 +89,9 @@ def pthread_join(s, t, thread, result, *_):
     return 0
 
 
-# ---------------------------------------------------------------- the test's macros, and what ends a test
-def assert_fail(s, t, message, source, *_):
-    raise Failure(f"assertion failed: {s.emulator.string(message)}  ({place(s.emulator.string(source))})")
-
-
-def place(source):
-    """file.cpp:12 of a "/path/file.cpp:12:0"."""
-    return source.rsplit("/", 1)[-1].rsplit(":", 1)[0]
-
-
-def reachable(s, t, name, hit, source, *_):
-    key = s.emulator.string(name), place(s.emulator.string(source))
-    s.reached[key] = s.reached.get(key, False) or bool(hit & 0xffffffff)
-    return 0
-
-
-def observe(s, t, name, value, *_):
-    s.log += ((s.emulator.string(name), value - (value >> 63 << 64)),)
-    return 0
-
-
-def fails(what):
-    def act(s, t, *_): raise Failure(what)
-    return act
-
-
-def c_assert(s, t, text, file, line, *_):
-    raise Failure(f"assertion failed: {s.emulator.string(text)}  ({s.emulator.string(file).rsplit('/', 1)[-1]}:{line})")
-
-
-def unmodelled(name):
-    def act(s, t, *_): raise NoVerdict(f"the test calls {name}, which is not modelled")
-    return act
-
-
 FUNCTIONS = {m.name: m for m in [
-    Model("malloc", malloc), Model("calloc", calloc), Model("realloc", realloc), Model("free", free),
-    Model("aligned_alloc", aligned_alloc), Model("memalign", aligned_alloc), Model("posix_memalign", posix_memalign),
-    Model("malloc_usable_size", lambda s, t, p, *_: block_size(s, p) if p else 0),
-    Model("pthread_create", pthread_create, handle_is_private), Model("pthread_join", pthread_join, join_enabled, join_enabled),
-    Model("pthread_detach", lambda *_: 0),
-    Model("__adbg_assert_fail", assert_fail), Model("__adbg_reachable", reachable), Model("__adbg_observe", observe),
-    Model("__assert_fail", c_assert), Model("abort", fails("abort")), Model("_ZSt9terminatev", fails("std::terminate")),
-    Model("__stack_chk_fail", fails("stack smashing detected")),
-    *(Model(n, unmodelled(n)) for n in (
-        "clock_gettime", "gettimeofday", "time", "pthread_exit", "pthread_cancel", "pthread_kill", "exit", "_exit", "fork", "vfork", "dlopen",
-        "pthread_setspecific", "tss_set", "_setjmp", "__sigsetjmp", "longjmp", "pthread_timedjoin_np", "pthread_clockjoin_np", "pthread_tryjoin_np"))]}
+    *(in_library(n, f) for n, f in library.FUNCTIONS.items()),
+    Model("pthread_create", pthread_create, handle_is_private), Model("pthread_join", pthread_join, join_enabled, join_enabled)]}
 
 
 # ---------------------------------------------------------------- system calls
