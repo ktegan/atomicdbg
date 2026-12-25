@@ -129,6 +129,7 @@ class Emulator:
         self.disassembler = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
         self.disassembler.detail = True
         self.decoded, self.words, self.instructions = {}, {}, 0
+        self.fillings = []  # for check()
 
     def on_write(self, uc, kind, address, size, value, _):
         """Runs before the write."""
@@ -196,22 +197,24 @@ class Emulator:
             i.effects[key] = found
         return found
 
-
     def check(self, i, regs, seen):
         """Checks what the disassembler says about registers: changing others makes no difference, and no others change.
         A wrong answer would hide a dependency."""
         i.checked, uc, results = True, self.uc, []
-        for filling in 0x5a5a5a5a5a50, 0xa5a5a5a5a5a0:
-            others = [r for r in range(COUNT) if r not in i.reads]
-            for r in others: uc.reg_write(IDS[r], (filling >> 4 & 15) << 28 if r == FLAGS else filling + 16 * r)
-            before = [uc.reg_read(IDS[r]) for r in others]
+        if not self.fillings:
+            for filling in 0x5a5a5a5a5a50, 0xa5a5a5a5a5a0:
+                for r in range(COUNT): uc.reg_write(IDS[r], (filling >> 4 & 15) << 28 if r == FLAGS else filling + 16 * r)
+                self.fillings.append((uc.context_save(), uc.reg_read_batch(IDS)))
+        for registers, before in self.fillings:
+            uc.context_restore(registers)
             try: self.start(i, regs, seen)
             except Failure:
                 self.start(i, regs, seen, restore=True)  # fails too, if the program is wrong
                 raise NoVerdict(f"the emulator does not know all registers that `{i.text}` reads")
-            changed = {r for r, v in zip(others, before) if uc.reg_read(IDS[r]) != v}
-            if not changed <= set(i.writes): raise NoVerdict(f"the emulator does not know all registers that `{i.text}` writes")
-            results.append((list(self.reads), list(self.writes), uc.reg_read(ua.UC_ARM64_REG_PC), [uc.reg_read(IDS[r]) for r in i.writes]))
+            after = uc.reg_read_batch(IDS)
+            if any(before[r] != after[r] for r in range(COUNT) if r not in i.reads and r not in i.writes):
+                raise NoVerdict(f"the emulator does not know all registers that `{i.text}` writes")
+            results.append((list(self.reads), list(self.writes), uc.reg_read(ua.UC_ARM64_REG_PC), [after[r] for r in i.writes]))
         if results[0] != results[1]: raise NoVerdict(f"the emulator does not know all registers that `{i.text}` reads")
 
 

@@ -5,9 +5,11 @@ A model is a function that may ask for a choice (Call.pick). The search then run
 import struct
 
 from . import library
-from .clocks import merged, passed
+from .clocks import at, merged, passed
 from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS, STUB, Failure
 from .process import NoVerdict
+
+PRIVATE, ORDERED, RACY = 0, 1, 2  # as in promising.py
 
 # The waiters of the futex at address a are a word of the order of writes, at QUEUES + 2 * a: one byte for each waiting thread.
 # The kernel changes them under a lock.
@@ -69,17 +71,19 @@ class Call:
             address, data = address + step, data[step:]
 
     def write(self, address, data, size=None, seen=None):
-        shared = self.search.share(self.th, address, size or len(data), True)
+        shared = self.search.share(self.th, address, size or len(data), True) == RACY
         self.th, new, promises = self.pick(self.alone.write(self.th, self.ahead + self.new, self, address, data, 0, 0, seen, size=size), shared)
         if self.th.stop: raise self.th.stop
         self.new, self.promises = self.new + new, self.promises + promises
 
     def free(self, address, size):
         size, mem = max(size, 1) + 7 & ~7, self.th.mem
-        words = range(address, address + size, 8)
-        if any(w in mem and not mem[w][0] for w in words): raise Failure("double free")
-        if self.search.share(self.th, address, size, True): self.write(address, None, size)
-        self.th.mem.update(dict.fromkeys(words, (b"", 0)))
+        notes = self.th.notes
+        if any((notes.get(w) or mem.get(w) or "x")[0] == b"" for w in range(address, address + size, 8)): raise Failure("double free")
+        kind = self.search.share(self.th, address, size, True)
+        if kind == RACY: self.write(address, None, size)
+        elif kind == ORDERED: self.alone.record(self.th, self.ahead + self.new, self, address, size, True)
+        self.alone.drop(self.th, address, size, kind)
 
     def string(self, address):
         out = b""
@@ -139,15 +143,17 @@ def pthread_create(c, out, attributes, function, argument, *_):
     th = c.th
     view = th.everything()
     if th.id != search.first.id: search.note_whole(th.id)
-    if not th.alone and view > th.start: search.note_whole(t)
+    if not th.alone and view.bit_length() > th.start: search.note_whole(t)
     th.see(view)
-    th.clock = passed(th.id, th.clock)
+    th.clock, th.hb = passed(th.id, th.clock), passed(th.id, th.hb)
     mem = {w: (d, 0) for w, (d, _) in th.mem.items()}
     kid = type(th)(t, function, search.arch.start(argument, STACKS + (t + 1) * STACK - 4096, STUB, search.handles[t][1]), mem,
                    th.clock + (0,) * (t + 1 - len(th.clock)))
     kid.new_reads = kid.new_writes = view
+    kid.notes = {w: (d, 0, stamp) for w, (d, _, stamp) in th.notes.items()}
+    kid.hb = th.hb + (0,) * (t + 1 - len(th.hb))
     kid.start = th.start
-    th.kids[t], th.created, th.alone = kid.simplify(), th.created + 1, False
+    th.kids[t], th.created, th.alone = kid.simplify(c.alone), th.created + 1, False
     return 0
 
 
@@ -163,14 +169,16 @@ def pthread_join(c, handle, result, *_):
     th, search = c.th, c.search
     t = joined(search, th, handle)
     kid = th.kids[t]
-    if kid.new_reads > c.alone.count: raise Blocked  # it has started after writes that are not in the order yet
-    end = c.pick(search.alone(kid, c.alone.order).ends)
+    if kid.new_reads >> c.alone.count: raise Blocked  # it has started after writes that are not in the order yet
+    end = c.pick(search.alone(kid, c.alone.order).ends, always=True)  # a step of its own: the kid may also fail
     for w, data in end.mem:
-        old, start = th.mem.get(w), kid.mem.get(w)
-        if data and old and old != start and old[0]:  # both changed other bytes of the word
-            before = start[0] if start else c.alone.emulator.word(w)
-            data = bytes(d if d != b else o for d, b, o in zip(data, before, old[0]))
-        th.mem[w] = data, 0
+        start = (kid.mem.get(w) or (c.alone.emulator.word(w),))[0]
+        if not data: c.alone.drop(th, w, 8, PRIVATE)
+        elif not start or w not in th.notes and th.mem.get(w, (start,))[0] == start: th.mem[w] = data, 0
+        else:  # both changed other bytes of the word
+            for k in range(8):
+                if data[k] != start[k]: c.alone.put(th, w + k, data[k:k + 1], 0, PRIVATE)
+    c.alone.take(th, (end.hb, end.notes))
     th.see(end.view)
     th.clock = merged(th.clock, end.clock)
     del th.kids[t]
@@ -205,7 +213,8 @@ def futex(c, address, operation, value, timeout):
             events = [t for t in alone.times(queue, 8, c.ahead) if t > c.th.wait and c.thread not in alone.write_at(t, c.ahead).data]
             if not events: raise Blocked
             c.th.wait = None
-            c.th.see(events[0])
+            c.th.see(at(events[0]))
+            alone.learn(c.th, events[0], c.ahead)
             return 0
         if timeout: check_time(c, timeout)
         barrier(c.th)
@@ -221,7 +230,8 @@ def futex(c, address, operation, value, timeout):
             return 0 if what == "wake" else TIMED_OUT
         seen, waiting = c.pick(waiters(c, queue))
         c.write(queue, waiting + bytes([c.thread]), 8, seen)
-        now = c.th.coherence[queue, 8]
+        now = c.th.coherence[queue, 8].bit_length()
+        alone.loading(at(now), address, 4, c.ahead + c.new)  # what it has seen must still be there
         source = times if type(times) is int else max(times or (0,))
         if any(source < t < now for t in alone.times(address, 4, c.ahead)): raise Blocked  # the value has changed before it sleeps
         c.th.wait, c.waits = now, True
@@ -232,8 +242,9 @@ def futex(c, address, operation, value, timeout):
         seen, waiting = c.pick(waiters(c, queue))
         count = min(value, len(waiting))
         if not count:
-            c.th.see(seen)
+            c.th.see(at(seen))
             return 0
+        c.release = True
         woken = c.pick(list(library.combinations(waiting, count)))
         c.write(queue, bytes(t for t in waiting if t not in woken), 8, seen)
         c.th.see(c.th.coherence[queue, 8])
@@ -242,13 +253,14 @@ def futex(c, address, operation, value, timeout):
 
 
 def barrier(th):
-    th.see(max(th.old_reads, th.old_writes))
+    th.see(th.old_reads | th.old_writes)
 
 
 def waiters(c, queue):
     """What a futex call can find: [(time, the waiting threads)]."""
     c.search.share(c.th, queue, 8, True)
-    low, times = max(c.th.new_reads, c.alone.behind(c.th, queue, 8)), c.alone.times(queue, 8, c.ahead)
+    c.alone.loading(c.th.new_reads, queue, 8, c.ahead)
+    low, times = (c.th.new_reads | c.alone.behind(c.th, queue, 8)).bit_length(), c.alone.times(queue, 8, c.ahead)
     first = max((t for t in times if t <= low), default=0)
     return [(t, c.alone.write_at(t, c.ahead).data if t else b"") for t in [first] + [t for t in times if t > low]]
 

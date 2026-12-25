@@ -64,7 +64,11 @@ def ours(text, wanted):
         final = {a: v.to_bytes(8, "little") for a, v in mem.items()}
         for w in writes: final[w.address] = w.data
         for ends in itertools.product(*(search.alone(k, writes).ends for k in first.kids.values())):
-            private = {a: d for e in ends for a, d in e.mem}
+            private, notes, hb = {a: d for e in ends for a, d in e.mem}, {}, ()
+            for e in ends:
+                promising.merge(notes, hb, e.notes, lambda w: (search.emulator.word(w), 0))
+                hb = promising.merged(hb, e.hb)
+            private.update((w, d) for w, (d, _, _) in notes.items())
             outcome = set()
             for name in wanted:
                 if m := re.match(r"(\d+):X(\d+)$", name): value = ends[int(m[1])].log[0][1][int(m[2])] & 0xffffffff
