@@ -12,6 +12,7 @@ with no shared words, and begins again whenever it finds a new one."""
 import collections, hashlib, itertools, marshal, struct, time
 
 from . import models
+from .clocks import before, merged, passed
 from .emulator import DONE, MAX_THREADS, R, STACK, STACKS, Emulator, Failure, words
 from .process import NoVerdict
 
@@ -338,20 +339,6 @@ class Search:
             key, step = self.parents[key]
             steps.append(step)
         return steps[::-1]
-
-
-def before(t, clock, other):
-    """Whether what thread t does at `clock` is ordered before what a thread with the clock `other` does."""
-    return len(other) > t and other[t] > clock[t]
-
-
-def passed(t, clock):
-    """A clock that orders all that thread t did so far, with its clock `clock`, before what comes next."""
-    return clock[:t] + (clock[t] + 1,) + clock[t + 1:]
-
-
-def merged(a, b):
-    return tuple(max(x) for x in itertools.zip_longest(a, b, fillvalue=0))
 
 
 def identity(s):
