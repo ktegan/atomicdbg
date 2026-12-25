@@ -38,6 +38,7 @@ PRIVATE, ORDERED, RACY = 0, 1, 2  # memory that other threads: do not use at the
 
 MAX_WRITES = 200          # in the order of writes
 MAX_AHEAD = 40            # writes that a thread makes, on its own, to show that it can keep a promise
+VIEWS = "old_reads", "old_writes", "new_reads", "new_writes", "control", "release"  # those of a Thread
 PRIVATE_STEPS = 2000      # after so many, a thread stops at each load: it may spin on memory not yet known as shared
 MAX_PRIVATE = 20_000_000  # instructions without a stop
 
@@ -48,6 +49,10 @@ class Restart(Exception):
 
 class OutOfTime(Exception):
     pass
+
+
+class UsesOrder(Exception):
+    """The next step of a segment() uses the order of writes."""
 
 
 class Thread:
@@ -64,8 +69,6 @@ class Thread:
     wait: the time since when it sleeps in a futex call. mixed: it has joined a thread, and others still run.
     silent: the states in which it wrote what was already there, since its last other write.
     alone: no other thread runs. start: the time from which the order of writes counts; `mem` has what was before."""
-    __slots__ = ("id", "pc", "regs", "views", "mem", "notes", "hb", "coherence", "forward", "old_reads", "old_writes", "new_reads", "new_writes",
-                 "control", "release", "monitor", "promises", "kids", "alone", "start", "created", "heap", "log", "clock", "wait", "mixed", "silent", "key", "stop")
 
     def __init__(self, id, pc, regs, mem, clock):
         self.id, self.pc, self.regs, self.views, self.mem, self.clock = id, pc, list(regs), [0] * len(regs), mem, clock
@@ -77,7 +80,7 @@ class Thread:
 
     def copy(self):
         new = Thread.__new__(Thread)
-        for name in Thread.__slots__: setattr(new, name, getattr(self, name))
+        new.__dict__.update(self.__dict__)
         new.regs, new.views, new.mem = list(self.regs), list(self.views), dict(self.mem)
         new.notes = dict(self.notes)
         new.coherence, new.forward, new.kids = dict(self.coherence), dict(self.forward), dict(self.kids)
@@ -100,7 +103,7 @@ class Thread:
             low = self.new_reads & self.new_writes
             rest = lambda v: v and alone.tidy(v | low) & ~low
             self.views = [v and rest(v) for v in self.views]
-            for name in "old_reads", "old_writes", "control", "release": setattr(self, name, rest(getattr(self, name)))
+            for name in VIEWS[:2] + VIEWS[4:]: setattr(self, name, rest(getattr(self, name)))
             self.coherence = {k: v for k, v in ((k, rest(v)) for k, v in self.coherence.items()) if v}
             self.forward = {k: (t, rest(v), x) for k, (t, v, x) in self.forward.items() if rest(at(t))}
             for w, (data, view) in self.mem.items():
@@ -141,6 +144,7 @@ class Search:
     def __init__(self, emulator, models, ended, first, deadline, handles=()):
         self.emulator, self.models, self.ended, self.first, self.deadline = emulator, models, frozenset(ended), first, deadline
         self.handles, self.sizes, self.starting = handles, {}, False
+        self.apart = False                                # in a segment()
         self.shared, self.racy = set(), set()             # addresses of bytes that are not PRIVATE, and that are RACY
         self.accesses = collections.defaultdict(set)      # {byte: {(thread, its clock, whether it writes)}}
         self.uses = collections.defaultdict(set)          # {thread: the words of the order of writes that it uses}
@@ -179,6 +183,7 @@ class Search:
 
     def use(self, th, address, n):
         """Notes that thread th uses this part of the order of writes."""
+        if self.apart: raise UsesOrder
         if th.mixed: self.note_whole(th.id)
         uses = self.uses[th.id]
         first = address & ~7
@@ -225,10 +230,10 @@ class Search:
     # ------------------------------------------------------------ the order of writes
     def run(self):
         """Searches. Returns how many orders of writes end in each outcome, or raises Failure."""
-        self.known, self.results, self.after = {}, {}, {}
+        self.known, self.results, self.segments = {}, {}, {}
         if self.first.alone: self.first = self.prologue()
         while True:
-            self.known, self.results, self.after = {}, {}, {}
+            self.known, self.results, self.segments = {}, {}, {}
             self.outcomes, self.orders, self.complete = collections.Counter(), 0, True
             try:
                 self.search()
@@ -366,7 +371,7 @@ class Alone:
     def __init__(self, search, first, order, run=True):
         self.search, self.emulator, self.order, self.count, self.t = search, search.emulator, order, len(order), first.id
         self.times_of, self.tidied, self.size, self.loads, self.seen = {}, {}, 0, set(), set()
-        self.accesses = collections.defaultdict(set)
+        self.accesses, self.trace = collections.defaultdict(set), None
         first.promises = frozenset(i for i, w in enumerate(order, 1) if w.thread == self.t and i > first.start)
         if run: self.explore(first)
 
@@ -504,29 +509,91 @@ class Alone:
 
     # ------------------------------------------------------------ running
     def proceed(self, th, ahead):
-        """Runs th up to its next choice. Sets th.stop if there is none: "end" or a Failure."""
-        e, models, ended, count, memo = self.emulator, self.search.models, self.search.ended, 0, None
-        if th.alone and th.start == self.count and not th.promises and not ahead:  # what comes now does not depend on the order
-            memo = th.pc, tuple(th.regs), frozenset(th.mem.items()), th.heap, th.log, th.clock, th.hb
-            if known := self.search.after.get(memo):
-                new = known.copy()
-                new.start, new.new_reads, new.new_writes = th.start, th.new_reads, th.new_writes
-                new.simplify(self).stop = known.stop
-                return new
+        """Runs th up to its next choice. Sets th.stop if there is none: "end" or a Failure or NoVerdict. It may change th."""
+        count, search = 0, self.search
+        try:
+            while True:
+                th, steps, paused, trace = self.segment(th)
+                if not ahead:
+                    for unit, access in trace: self.accesses[unit].add(access)
+                count += steps + 1
+                if th.stop or paused: break
+                i = None if th.pc in search.models else self.emulator.instruction(th.pc)
+                if i is None or i.kind == "syscall":
+                    new = (weak_models.SYSCALL if i else search.models[th.pc]).run(self, th, ahead)
+                    if new is None: break
+                    th = new
+                elif i.kind == "load" and count <= PRIVATE_STEPS:
+                    choices = [self.choices(th, ahead, i, a, n) for a, n in self.reads(i, th.regs)]
+                    if any(len(c) != 1 for c in choices): break
+                    self.load(th, ahead, i, [c[0] for c in choices])
+                else: break
+        except (Failure, NoVerdict) as failure: th.stop = failure
+        (lo, hi), _ = weak_models.ranges(th.id)
+        for known in th.mem, th.notes:
+            for w in [w for w in known if lo <= w < (hi if th.stop == "end" else th.regs[SP] & ~7)]: del known[w]
+        return th.simplify(self)
+
+    def segment(self, th):
+        """Runs th up to its next step that uses the order of writes. Returns (th, instructions, whether it paused in what may be a
+        loop, its accesses to ORDERED memory). The result does not depend on the order, except that the times in views have other
+        numbers. So it is kept with the times numbered from 1."""
+        instruction = self.emulator.decoded.get(th.pc)
+        if instruction and instruction.kind in ("atomic", "exclusive") and th.pc not in self.search.models: return th, 0, False, ()
+        used = union(th.views, union(getattr(th, name) for name in VIEWS))
+        for items in th.mem, th.notes:
+            for x in items.values():
+                if x[1]: used |= x[1] if type(x[1]) is int else union(x[1])
+        times = list(bits(used))
+        same_numbers = used == (1 << len(times)) - 1
+        start = th if same_numbers else self.renamed(th.copy(), {t: n for n, t in enumerate(times, 1)})
+        key = (th.id, th.pc, tuple(th.regs), th.hb, th.clock, th.heap, th.log, th.alone, tuple(start.views),
+               *[getattr(start, name) for name in VIEWS], frozenset(start.mem.items()), frozenset(start.notes.items()))
+        found = self.search.segments.get(key)
+        if not found:
+            self.trace, self.search.apart = [], True
+            try: found = self.search.segments[key] = *self.run(start.copy() if same_numbers else start), self.trace
+            finally: self.trace, self.search.apart = None, False
+        end, steps, paused, trace = found
+        if not same_numbers: end = self.renamed(end.copy(), dict(enumerate(times, 1)))
+        th.stop = found[0].stop
+        for name in ("pc", "heap", "log", *VIEWS): setattr(th, name, getattr(end, name))
+        th.regs, th.views, th.mem, th.notes = list(end.regs), list(end.views), dict(end.mem), dict(end.notes)
+        return th, steps, paused, trace
+
+    def renamed(self, th, names):
+        """Changes the times in the views of th. names: {old: new}."""
+        cache = {}
+
+        def change(v):
+            if type(v) is tuple: return tuple(change(x) for x in v)
+            if v not in cache: cache[v] = union(at(names[t]) for t in bits(v))
+            return cache[v]
+
+        th.views = [v and change(v) for v in th.views]
+        for name in VIEWS: setattr(th, name, change(getattr(th, name)))
+        for items in th.mem, th.notes:
+            for w, (data, view, *stamp) in items.items():
+                if view: items[w] = data, change(view), *stamp
+        return th
+
+    def run(self, th):
+        """The work of segment(). Returns (th, instructions, whether it paused)."""
+        e, search, count = self.emulator, self.search, 0
         try:
             while True:
                 pc = th.pc
-                if pc in ended:
+                if pc in search.ended:
                     th.stop = "end"
                     break
-                if pc in models:
-                    new = models[pc].run(self, th, ahead)
+                i = None if pc in search.models else e.instruction(pc)
+                if i is None or i.kind == "syscall":
+                    model = weak_models.SYSCALL if i else search.models[pc]
+                    new = None if model.uses_order else model.run(self, th, ())
                     if new is None: break
                     th = new
                     continue
-                i = e.instruction(pc)
                 kind, regs, views = i.kind, th.regs, th.views
-                count += 1
                 if kind == "local" or kind == "branch":
                     out, _, th.pc = e.run(i, regs)
                     v = 0
@@ -534,14 +601,14 @@ class Alone:
                     for r, x in out: regs[r], views[r] = x, v
                     if kind == "branch": th.control |= v
                 elif kind == "load":
-                    if count > PRIVATE_STEPS and count != 1 and not th.alone: break
-                    choices = [self.choices(th, ahead, i, a, n) for a, n in self.reads(i, regs)]
-                    if any(len(c) != 1 for c in choices): break
-                    self.load(th, ahead, i, [c[0] for c in choices])
+                    if count > PRIVATE_STEPS and not th.alone: return th, count, True
+                    parts = self.reads(i, regs)
+                    for a, n in parts: search.share(th, a, n, False)  # raises UsesOrder before the load changes th
+                    self.load(th, (), i, [self.choices(th, (), i, a, n)[0] for a, n in parts])
                 elif kind == "store":
-                    if RACY in [self.search.share(th, a, n, True) for a, n in e.places(i, regs)[1]]: break
+                    for a, n in e.places(i, regs)[1]: search.share(th, a, n, True)
                     th.pc = i.next
-                    (th, _, _), = self.store(th, ahead, i)
+                    (th, _, _), = self.store(th, (), i)
                 elif kind == "fence":
                     v = ("R" in i.before and th.old_reads) | ("W" in i.before and th.old_writes)
                     if "R" in i.after: th.new_reads |= v
@@ -550,20 +617,13 @@ class Alone:
                 elif kind == "isb": th.new_reads, th.pc = th.new_reads | th.control, i.next
                 elif kind in ("exclusive", "atomic"): break
                 elif kind == "trap": raise Failure("trap instruction")
-                elif kind == "syscall":
-                    new = weak_models.SYSCALL.run(self, th, ahead)
-                    if new is None: break
-                    th = new
                 else: raise NoVerdict(f"the test runs {i.text}, which is not modelled")
-                if count % 4096 == 0 and time.time() > self.search.deadline: raise OutOfTime
+                count += 1
+                if count % 4096 == 0 and time.time() > search.deadline: raise OutOfTime
                 if count > MAX_PRIVATE: raise NoVerdict(f"a thread runs {MAX_PRIVATE} instructions without a step that others can see")
+        except UsesOrder: pass
         except (Failure, NoVerdict) as failure: th.stop = failure
-        (lo, hi), _ = weak_models.ranges(th.id)
-        for known in th.mem, th.notes:
-            for w in [w for w in known if lo <= w < (hi if th.stop == "end" else th.regs[SP] & ~7)]: del known[w]
-        th.simplify(self)
-        if memo and th.stop: self.search.after[memo] = th
-        return th
+        return th, count, False
 
     def steps(self, th, ahead):
         """The choices of a thread that has stopped: (its next state, its new writes, those that can be promised now, whether
@@ -651,9 +711,11 @@ class Alone:
             else: th.mem[w] = b"", 0
 
     def record(self, th, ahead, i, address, n, write):
-        if ahead: return
         sync = bool(i.acquire or i.release or i.kind in ("atomic", "exclusive"))
-        for unit in range(address & ~3, address + n, 4): self.accesses[unit].add((th.id, th.hb, write, address, n, sync))
+        access = th.id, th.hb, write, address, n, sync
+        for unit in range(address & ~3, address + n, 4):
+            if self.trace is not None: self.trace.append((unit, access))
+            elif not ahead: self.accesses[unit].add(access)
 
     def learn(self, th, times, ahead=()):
         """th has seen the writes of these times with a load-acquire: a time, a tuple of them, or None."""
@@ -690,6 +752,8 @@ class Alone:
             data, views = self.private(th, address, n)
             return [(address, data, union(views, before), None)]
         times = [t for t in self.times(address, n, ahead) if t > th.start]
+        # Its own promise comes later in the thread, so the load cannot see that write or one after it.
+        if own := [t for t in times if t in th.promises]: times = [t for t in times if t < own[0]]
         self.loading(before, address, n, ahead)
         if address % 4 + n > 4:  # it can see one of two writes to different bytes
             for t in times: self.loading(at(t), address, n, ahead)
@@ -815,18 +879,17 @@ class Alone:
         return found
 
     def write(self, th, ahead, i, address, data, address_view, data_view, seen=None, exclusive=False, old_reads=None, size=None):
-        """The ways to write: (state, new writes, promises). data: None frees `size` bytes. seen: the times of the writes that the load of an atomic operation saw.
+        """The ways to write: (state, new writes, promises). It may change th. data: None frees `size` bytes. seen: the times of the writes that the load of an atomic operation saw.
         exclusive: the thread's own writes may come between. old_reads: the loads before an atomic operation."""
         n, last = size or len(data), (th.old_reads if old_reads is None else old_reads) | th.old_writes
         view = address_view | data_view
         low = view | th.control | th.new_writes | (last if i.release else 0)
         if (kind := self.search.share(th, address, n, True)) != RACY:
-            new = th.copy()
             if kind == ORDERED: self.record(th, ahead, i, address, n, True)
-            self.put(new, address, data, view, kind)
-            new.old_writes, new.control = new.old_writes | low, new.control | address_view
-            if i.release == STRONG: new.release |= low
-            return [(new, (), ())]
+            self.put(th, address, data, view, kind)
+            th.old_writes, th.control = th.old_writes | low, th.control | address_view
+            if i.release == STRONG: th.release |= low
+            return [(th, (), ())]
         low |= self.behind(th, address, n)
         first = low.bit_length()
         between = self.times(address, n, ahead)

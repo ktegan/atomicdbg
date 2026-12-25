@@ -105,6 +105,7 @@ class Call:
 class Model:
     def __init__(self, name, act, leave=None):
         self.name, self.act, self.leave = name, act, leave
+        self.uses_order = act in (pthread_create, pthread_join)
 
     def runs(self, alone, th, ahead):
         """All ways to run it: Calls that have ended. None if it asks for no choice but waits."""
