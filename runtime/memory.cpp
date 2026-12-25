@@ -19,6 +19,7 @@
 namespace adbg {
 
 std::vector<AOp> Ops;
+std::vector<SyncOp> SyncOps;
 std::vector<WriteRec> W;
 std::map<uintptr_t, Loc *> Locs;
 std::vector<Loc *> AllLocs;
@@ -26,6 +27,9 @@ std::vector<Loc *> AllLocs;
 // Whether the event may bring in other threads' values. Plain reads do not
 // count: one that saw another thread's write without happens-before is a race.
 static bool isInput(int k) { return k == EvLoad || k == EvRmw || k == EvCasFail || k == EvLock || k == EvPoll || k == EvJoin || k == EvWait; }
+
+static bool isSyncAcquire(int k) { return k == EvStart || k == EvJoin || k == EvLock; }
+static bool isSyncRelease(int k) { return k == EvSpawn || k == EvEnd || k == EvUnlock; }
 
 int logEv(Event e) {
   if (S->nevents >= kMaxEvents) cutOff(CapEvents, "event log full");
@@ -39,6 +43,7 @@ int logEv(Event e) {
   if (e.kind == EvLock || e.kind == EvPoll || e.kind == EvWait) // counts as depending on everything before it
     for (uint32_t &c : t.dep.c) c = id;
   if (e.kind == EvWrite || e.kind == EvUnlock || e.kind == EvNotify) markSpread();
+  if (O.mca && (isSyncAcquire(e.kind) || isSyncRelease(e.kind))) SyncOps.push_back({id, t.id, isSyncAcquire(e.kind), t.vc});
   if (isAtomic(e.kind)) {
     if (e.src) noteCovered(e.src);
     Loc *L = e.loc < 0 ? nullptr : AllLocs[e.loc];

@@ -57,9 +57,18 @@ struct AOp {
   uint8_t kind, order;
 };
 
+// A thread's start, end or join, or an operation on a lock or semaphore: an
+// acquire or a release.
+struct SyncOp {
+  int ev, tid;
+  bool acquire;
+  VC vc; // thread clock, after an acquire
+};
+
 // The execution so far.
 extern std::vector<WriteRec> W;         // writes, by id
 extern std::vector<AOp> Ops;
+extern std::vector<SyncOp> SyncOps;     // for --model mca
 extern std::map<uintptr_t, Loc *> Locs; // live locations by address
 extern std::vector<Loc *> AllLocs;      // including freed ones
 

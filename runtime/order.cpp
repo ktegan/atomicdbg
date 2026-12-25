@@ -3,6 +3,7 @@
 #include "execution.h"
 
 #include <algorithm>
+#include <climits>
 #include <map>
 #include <unordered_map>
 
@@ -162,6 +163,8 @@ static bool scCyclic() {
 //  * anything, a seq_cst fence, then anything;
 //  * two seq_cst operations;
 //  * two operations on one location.
+// Locks, semaphores, and the start, end and join of threads count as acquire
+// and release operations here.
 // Some RMWs run as a load-exclusive/store-exclusive pair: LDAXR/STLXR on
 // AArch64 without LSE atomics, and LR/SC for compare-exchange on RISC-V. The
 // read and the write of a pair are placed separately. Acquire orders what
@@ -172,6 +175,8 @@ struct McaGraph {
   const int n = Ops.size();
   Edges adj = Edges(n);
   std::vector<int> byThread[kMaxThreads]; // operations
+  std::vector<int> syncs[kMaxThreads];    // indices into SyncOps
+  std::vector<int> syncNode;              // by index
   std::vector<int> writeNode = std::vector<int>(n); // by operation: the node of its write
 
   McaGraph() {
@@ -180,6 +185,10 @@ struct McaGraph {
       bool pair = S->events[Ops[i].ev].pair;
       writeNode[i] = pair ? node() : i;
       if (pair) adj[i].push_back(writeNode[i]);
+    }
+    for (const SyncOp &o : SyncOps) {
+      syncs[o.tid].push_back(syncNode.size());
+      syncNode.push_back(node());
     }
   }
   int node() {
@@ -207,8 +216,17 @@ void McaGraph::addProgramOrder() {
   for (int t = 0; t < nthreads; ++t) {
     int afterAcq = -1, reads = -1, beforeRel = -1, afterRelFence = -1, sc = -1;
     std::unordered_map<Loc *, int> last;
+    auto sync = syncs[t].begin();
+    auto addSyncs = [&](int until) { // events
+      for (; sync != syncs[t].end() && SyncOps[*sync].ev < until; ++sync) {
+        take(afterAcq, syncNode[*sync]);
+        if (SyncOps[*sync].acquire) feed(afterAcq, syncNode[*sync]);
+        else take(beforeRel, syncNode[*sync]);
+      }
+    };
     for (int i : byThread[t]) {
       const AOp &o = Ops[i];
+      addSyncs(o.ev);
       bool acq = isAcq(o.order), rel = isRel(o.order);
       if (o.sc) {
         if (sc >= 0) adj[sc].push_back(i);
@@ -234,6 +252,7 @@ void McaGraph::addProgramOrder() {
       auto [it, fresh] = last.emplace(o.L, writeNode[i]);
       if (!fresh) { adj[it->second].push_back(i); it->second = writeNode[i]; }
     }
+    addSyncs(INT_MAX);
   }
 }
 
@@ -246,6 +265,7 @@ void McaGraph::addHappensBefore() {
     std::map<uint32_t, int> h;
     for (int i : byThread[u])
       if (!Ops[i].fence) h.emplace(Ops[i].pre.c[u], -1);
+    for (int i : syncs[u]) h.emplace(SyncOps[i].vc.c[u], -1);
     int prev = -1;
     for (auto &[k, x] : h) {
       x = node();
@@ -254,12 +274,15 @@ void McaGraph::addHappensBefore() {
     }
     for (int i : byThread[u])
       if (!Ops[i].fence) adj[writeNode[i]].push_back(h[Ops[i].pre.c[u]]);
-    if (h.empty()) continue;
-    for (int i = 0; i < n; ++i) {
-      if (Ops[i].tid == u || Ops[i].fence) continue;
-      auto it = h.upper_bound(Ops[i].post.c[u]);
-      if (it != h.begin()) adj[std::prev(it)->second].push_back(i);
-    }
+    for (int i : syncs[u]) adj[syncNode[i]].push_back(h[SyncOps[i].vc.c[u]]);
+    auto takeKnown = [&](uint32_t clock, int dst) {
+      auto it = h.upper_bound(clock);
+      if (it != h.begin()) adj[std::prev(it)->second].push_back(dst);
+    };
+    for (int i = 0; i < n; ++i)
+      if (Ops[i].tid != u && !Ops[i].fence) takeKnown(Ops[i].post.c[u], i);
+    for (size_t i = 0; i < SyncOps.size(); ++i)
+      if (SyncOps[i].tid != u && SyncOps[i].acquire) takeKnown(SyncOps[i].vc.c[u], syncNode[i]);
   }
 }
 

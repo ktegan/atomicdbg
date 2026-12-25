@@ -254,6 +254,8 @@ static void syncLate(int tid, int at, const VC &msg, int relEv) {
       if (Ops[i].ev != at) Ops[i].pre.join(msg);
       Ops[i].post.join(msg);
     }
+  for (SyncOp &o : SyncOps)
+    if (o.tid == tid && o.ev > at) o.vc.join(msg);
   dropKnownRaces(tid, at, msg);
   S->events[at].sync = relEv;
   ordersChanged(true);

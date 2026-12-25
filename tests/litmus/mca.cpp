@@ -2,6 +2,8 @@
 // The hardware shows each write to all other threads at once (x86, AArch64,
 // RISC-V). POWER and ARMv7 do not, so they get --model c++.
 #include <atomic>
+#include <mutex>
+#include <semaphore.h>
 #include <thread>
 #include "atomicdbg.h"
 using namespace std;
@@ -175,3 +177,59 @@ ADBG_TEST(cas_store_riscv) { rmw_then_store<true>(true); }
 ADBG_TEST(rmw_store_x86) { rmw_then_store<false>(false); }
 // args cas_store_x86: --model x86
 ADBG_TEST(cas_store_x86) { rmw_then_store<true>(false); }
+
+// Store buffering, where the first thread's operations are ordered through
+// another thread and back: by semaphores, by a join, or by a mutex. A lock of
+// its own does not order them.
+template <class F> void sbThrough(bool allowed, F between) {
+  atomic<int> x{0}, y{0};
+  int r = 0, s = 0;
+  thread v([&] { y.store(1, RLX); atomic_thread_fence(SC); s = x.load(RLX); });
+  x.store(1, RLX);
+  bool ordered = between();
+  r = y.load(RLX);
+  v.join();
+  if (allowed) ADBG_REACHABLE(ordered && r == 0 && s == 0, "store buffering");
+  else ADBG_ASSERT(!ordered || r == 1 || s == 1, "store buffering");
+}
+// args sb_through_semaphores: --model mca
+ADBG_TEST(sb_through_semaphores) {
+  sbThrough(false, [] {
+    sem_t a, b;
+    sem_init(&a, 0, 0);
+    sem_init(&b, 0, 0);
+    thread u([&] { sem_wait(&a); sem_post(&b); });
+    sem_post(&a);
+    sem_wait(&b);
+    u.join();
+    return true;
+  });
+}
+// args sb_through_join: --model mca
+ADBG_TEST(sb_through_join) {
+  sbThrough(false, [] { thread([] {}).join(); return true; });
+}
+// args sb_through_mutex: --model mca
+ADBG_TEST(sb_through_mutex) {
+  sbThrough(false, [] {
+    static mutex m;
+    static bool here, seen;
+    here = seen = false;
+    thread u([] { lock_guard l(m); seen = here; });
+    m.lock(), here = true, m.unlock();
+    m.lock();
+    bool r = seen;
+    m.unlock();
+    u.detach();
+    return r;
+  });
+}
+// args sb_own_mutex: --model mca
+ADBG_TEST(sb_own_mutex) {
+  sbThrough(true, [] {
+    mutex m;
+    m.lock(), m.unlock();
+    m.lock(), m.unlock();
+    return true;
+  });
+}
