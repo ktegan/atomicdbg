@@ -182,7 +182,12 @@ static long error(int e) {
   return -1;
 }
 static bool aligned(const int *addr) { return (uintptr_t)addr % 4 == 0; }
-static bool validTime(const timespec *t) { return !t || (t->tv_sec >= 0 && (unsigned long)t->tv_nsec < 1000000000); }
+// Reads *t, if there is one. Whether it is a time.
+static bool validTime(const timespec *t) {
+  if (!t) return true;
+  timespec x = readTime(t);
+  return x.tv_sec >= 0 && (unsigned long)x.tv_nsec < 1000000000;
+}
 
 static long futexCall(int *addr, int op, int val, const timespec *ts, int *addr2, uint32_t val3) {
   int cmd = op & FUTEX_CMD_MASK, val2 = (int)(intptr_t)ts;
@@ -191,7 +196,7 @@ static long futexCall(int *addr, int op, int val, const timespec *ts, int *addr2
   if (!waits && !moves && cmd != FUTEX_WAKE && cmd != FUTEX_WAKE_BITSET && cmd != FUTEX_WAKE_OP)
     fail(StError, self->lastSrc, "futex operation %d is not supported", cmd);
   if (waits && !validTime(ts)) return error(EINVAL);
-  if (realtime && !waits) return error(ENOSYS);
+  if (realtime && cmd != FUTEX_WAIT_BITSET) return error(ENOSYS);
   uint32_t bits = cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_WAKE_BITSET ? val3 : ~0u;
   if (!bits || !aligned(addr)) return error(EINVAL);
   if ((moves || cmd == FUTEX_WAKE_OP) && !aligned(addr2)) return error(EINVAL);
@@ -275,6 +280,7 @@ extern "C" long syscall(long nr, ...) {
   for (long &x : a) x = va_arg(ap, long);
   va_end(ap);
   if (interposed()) switch (nr) {
+    case SYS_gettid: return gettid();
     case SYS_futex: return futexCall((int *)a[0], (int)a[1], (int)a[2], (const timespec *)a[3], (int *)a[4], (uint32_t)a[5]);
     case SysWaitv: return waitvCall((const futex_waitv *)a[0], (uint32_t)a[1], (uint32_t)a[2], (const timespec *)a[3], (clockid_t)a[4]);
     case SysWake: return wakeCall((int *)a[0], a[1], (int)a[2], (uint32_t)a[3]);

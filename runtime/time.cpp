@@ -18,6 +18,8 @@ static int sleepUntil(clockid_t c, const timespec &t) {
 }
 static int sleepFor(const timespec &d) { return sleepUntil(CLOCK_MONOTONIC, toTimespec(clockNow(CLOCK_MONOTONIC) + ns(d))); }
 
+static bool valid(const timespec &t) { return t.tv_sec >= 0 && (uint64_t)t.tv_nsec < 1000000000; }
+
 } // namespace adbg
 
 using namespace adbg;
@@ -50,12 +52,16 @@ int timespec_get(timespec *ts, int base) {
 }
 
 int nanosleep(const timespec *d, timespec *rem) {
-  if (!interposed() || d->tv_sec < 0 || (uint64_t)d->tv_nsec > 999999999) return REAL(nanosleep)(d, rem);
-  return sleepFor(*d);
+  if (!interposed()) return REAL(nanosleep)(d, rem);
+  timespec t = readTime(d);
+  return valid(t) ? sleepFor(t) : REAL(nanosleep)(&t, rem);
 }
 int clock_nanosleep(clockid_t c, int flags, const timespec *t, timespec *rem) {
-  if (!interposed() || t->tv_sec < 0 || (uint64_t)t->tv_nsec > 999999999) return REAL(clock_nanosleep)(c, flags, t, rem);
-  return flags & TIMER_ABSTIME ? sleepUntil(c, *t) : sleepFor(*t);
+  if (!interposed()) return REAL(clock_nanosleep)(c, flags, t, rem);
+  timespec d = readTime(t);
+  bool sleeps = c == CLOCK_REALTIME || c == CLOCK_MONOTONIC || c == CLOCK_BOOTTIME || c == CLOCK_TAI || c == CLOCK_PROCESS_CPUTIME_ID;
+  if (!sleeps || !valid(d)) return REAL(clock_nanosleep)(c, flags, &d, rem); // an error
+  return flags & TIMER_ABSTIME ? sleepUntil(c, d) : sleepFor(d);
 }
 int usleep(useconds_t us) {
   if (!interposed()) return REAL(usleep)(us);

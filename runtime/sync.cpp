@@ -84,10 +84,9 @@ static void noteLook(Obj o, uint64_t available) {
   logEv({.kind = EvPoll, .addr = (uintptr_t)o.p, .size = o.size, .value = available, .src = self->lastSrc});
 }
 
-// Whether a wait can use p's time and clock.
-static bool valid(const Patience &p) {
-  return !p.deadline || ((uint64_t)p.deadline->tv_nsec < 1000000000 && (p.clock == CLOCK_REALTIME || p.clock == CLOCK_MONOTONIC));
-}
+static bool validClock(const Patience &p) { return !p.deadline || p.clock == CLOCK_REALTIME || p.clock == CLOCK_MONOTONIC; }
+// Reads p's deadline. Whether a wait can use it and its clock.
+static bool valid(const Patience &p) { return validClock(p) && (!p.deadline || (uint64_t)readTime(p.deadline).tv_nsec < 1000000000); }
 
 // o is taken: waits for a change. Returns 0, EBUSY, ETIMEDOUT or EINVAL.
 static int waitFor(Obj o, const Patience &p) {
@@ -116,6 +115,22 @@ struct Mutex {
 };
 static std::unordered_map<const void *, Mutex> mutexes;
 
+// These return the lock, with a record. A new record says what the lock's
+// memory says: the main thread may have locked it before the test.
+static const void *recorded(const pthread_mutex_t *m) {
+  if (auto [it, fresh] = mutexes.try_emplace(m); fresh && m->__data.__lock)
+    it->second.owner = 0, it->second.count = std::max(1u, m->__data.__count);
+  return m;
+}
+static const void *recorded(pthread_spinlock_t *l) {
+  const void *p = (const void *)l;
+  if (auto [it, fresh] = mutexes.try_emplace(p); fresh) {
+    if (REAL(pthread_spin_trylock)(l)) it->second.owner = 0, it->second.count = 1;
+    else REAL(pthread_spin_unlock)(l);
+  }
+  return p;
+}
+
 static int kindOf(const pthread_mutex_t *m) {
   if (m->__data.__kind == -1) undefined(m, "uses a mutex after its destruction");
   return m->__data.__kind & 3;
@@ -138,15 +153,14 @@ static int takeMutex(const void *m, int kind, const Patience &p) {
 }
 
 static int mutexLock(const void *m, int kind, const Patience &p = kForever) {
+  if (!validClock(p)) return EINVAL;
   sched();
   touch(m);
   return takeMutex(m, kind, p);
 }
 
-// The current thread must hold m. The owner is unknown if something not
-// instrumented locked m: then m itself says that it is locked.
 static void checkHeld(const pthread_mutex_t *m, const char *does) {
-  if (mutexes[m].owner == -1 && !m->__data.__lock) undefined(m, "%s a mutex that no thread holds", does);
+  if (mutexes[m].owner == -1) undefined(m, "%s a mutex that no thread holds", does);
 }
 // Whether m is of the type that reports such misuse, and the thread does not hold it.
 static bool notMine(const pthread_mutex_t *m) { return kindOf(m) == PTHREAD_MUTEX_ERRORCHECK_NP && mutexes[m].owner != self->id; }
@@ -160,6 +174,7 @@ static void unlock(const void *m) {
 }
 
 static int mutexUnlock(const pthread_mutex_t *m) {
+  recorded(m);
   sched();
   touch(m);
   if (notMine(m)) return EPERM;
@@ -168,7 +183,7 @@ static int mutexUnlock(const pthread_mutex_t *m) {
   return 0;
 }
 
-static int spinUnlock(const void *l) {
+static int spinUnlock(const void *l) { // recorded
   sched();
   touch(l);
   if (mutexes[l].owner == -1) undefined(l, "unlocks a spin lock that no thread holds");
@@ -180,7 +195,7 @@ static void createMutex(const void *m) {
   createOrDestroy(m);
   mutexes.erase(m);
 }
-static void destroyMutex(const void *m) {
+static void destroyMutex(const void *m) { // recorded
   if (int o = mutexes[m].owner; o != -1) undefined(m, "destroys a lock that T%d holds", o);
   destroy(m);
   mutexes.erase(m);
@@ -197,10 +212,20 @@ struct RwLock {
 };
 static std::unordered_map<const void *, RwLock> rwLocks;
 
+// The record of l. A new one says what l's memory says, as for mutexes.
+static RwLock &recordOf(const pthread_rwlock_t *l) {
+  auto [it, fresh] = rwLocks.try_emplace(l);
+  RwLock &R = it->second;
+  if (fresh && l->__data.__cur_writer) R.writer = 0;
+  else if (fresh) R.readers = R.reads[0] = l->__data.__readers >> 3; // the low bits are flags
+  return R;
+}
+
 static int rwLock(pthread_rwlock_t *l, bool write, const Patience &p = kForever) {
+  if (!valid(p)) return EINVAL;
   sched();
   touch(l);
-  RwLock &R = rwLocks[l];
+  RwLock &R = recordOf(l);
   // With this type a waiting writer stops new readers. While only readers
   // hold the lock, all who wait are writers.
   bool afterWriters = !write && l->__data.__flags == PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP;
@@ -222,9 +247,9 @@ static int rwLock(pthread_rwlock_t *l, bool write, const Patience &p = kForever)
 static int rwUnlock(pthread_rwlock_t *l) {
   sched();
   touch(l);
-  RwLock &R = rwLocks[l];
+  RwLock &R = recordOf(l);
   bool write = R.writer == self->id, read = !write && R.reads[self->id];
-  if (!write && !read && !l->__data.__readers) undefined(l, "unlocks a reader-writer lock that it does not hold");
+  if (!write && !read) undefined(l, "unlocks a reader-writer lock that it does not hold");
   if (write) R.writer = -1;
   if (read) --R.readers, --R.reads[self->id];
   Released r = release(objOf(l), 0, read);
@@ -234,7 +259,7 @@ static int rwUnlock(pthread_rwlock_t *l) {
 }
 
 static void destroyRwLock(pthread_rwlock_t *l) {
-  if (RwLock &R = rwLocks[l]; R.writer != -1 || R.readers) undefined(l, "destroys a lock that a thread holds");
+  if (RwLock &R = recordOf(l); R.writer != -1 || R.readers) undefined(l, "destroys a lock that a thread holds");
   destroy(l);
   rwLocks.erase(l);
 }
@@ -322,6 +347,7 @@ static int semPost(sem_t *s) {
 }
 
 static int semWait(sem_t *s, const Patience &p = kForever) {
+  if (!valid(p)) { errno = EINVAL; return -1; }
   sched();
   touch(s);
   Semaphore &X = semOf(s);
@@ -344,6 +370,7 @@ static int semGetValue(sem_t *s, int *v) {
 
 // ---------------------------------------------------------------- condition variables
 static int condWait(pthread_cond_t *c, pthread_mutex_t *m, const Patience &p = kForever) {
+  recorded(m);
   sched();
   touch(c);
   touch(m);
@@ -398,17 +425,17 @@ extern "C" {
     return what; \
   }
 
-INTERPOSE(pthread_mutex_lock, (pthread_mutex_t *m), (m), mutexLock(m, kindOf(m)))
-INTERPOSE(pthread_mutex_trylock, (pthread_mutex_t *m), (m), mutexLock(m, kindOf(m), kTry))
+INTERPOSE(pthread_mutex_lock, (pthread_mutex_t *m), (m), mutexLock(recorded(m), kindOf(m)))
+INTERPOSE(pthread_mutex_trylock, (pthread_mutex_t *m), (m), mutexLock(recorded(m), kindOf(m), kTry))
 INTERPOSE(pthread_mutex_timedlock, (pthread_mutex_t *m, const timespec *abs), (m, abs),
-          mutexLock(m, kindOf(m), until(abs)))
+          mutexLock(recorded(m), kindOf(m), until(abs)))
 INTERPOSE(pthread_mutex_clocklock, (pthread_mutex_t *m, clockid_t clk, const timespec *abs), (m, clk, abs),
-          mutexLock(m, kindOf(m), until(abs, clk)))
+          mutexLock(recorded(m), kindOf(m), until(abs, clk)))
 INTERPOSE(pthread_mutex_unlock, (pthread_mutex_t *m), (m), mutexUnlock(m))
 
-INTERPOSE(pthread_spin_lock, (pthread_spinlock_t *l), (l), mutexLock((const void *)l, PTHREAD_MUTEX_NORMAL))
-INTERPOSE(pthread_spin_trylock, (pthread_spinlock_t *l), (l), mutexLock((const void *)l, PTHREAD_MUTEX_NORMAL, kTry))
-INTERPOSE(pthread_spin_unlock, (pthread_spinlock_t *l), (l), spinUnlock((const void *)l))
+INTERPOSE(pthread_spin_lock, (pthread_spinlock_t *l), (l), mutexLock(recorded(l), PTHREAD_MUTEX_NORMAL))
+INTERPOSE(pthread_spin_trylock, (pthread_spinlock_t *l), (l), mutexLock(recorded(l), PTHREAD_MUTEX_NORMAL, kTry))
+INTERPOSE(pthread_spin_unlock, (pthread_spinlock_t *l), (l), spinUnlock(recorded(l)))
 
 // Creation and destruction. The real functions run too: the object's own
 // memory says of what type it is, or that it is destroyed.
@@ -418,9 +445,9 @@ INTERPOSE(pthread_spin_unlock, (pthread_spinlock_t *l), (l), spinUnlock((const v
     return real(name) args; \
   }
 INTERPOSE_ALSO(pthread_mutex_init, (pthread_mutex_t *m, const pthread_mutexattr_t *a), (m, a), REAL, createMutex(m))
-INTERPOSE_ALSO(pthread_mutex_destroy, (pthread_mutex_t *m), (m), REAL, destroyMutex(m))
+INTERPOSE_ALSO(pthread_mutex_destroy, (pthread_mutex_t *m), (m), REAL, destroyMutex(recorded(m)))
 INTERPOSE_ALSO(pthread_spin_init, (pthread_spinlock_t *l, int shared), (l, shared), REAL, createMutex((const void *)l))
-INTERPOSE_ALSO(pthread_spin_destroy, (pthread_spinlock_t *l), (l), REAL, destroyMutex((const void *)l))
+INTERPOSE_ALSO(pthread_spin_destroy, (pthread_spinlock_t *l), (l), REAL, destroyMutex(recorded(l)))
 INTERPOSE_ALSO(pthread_rwlock_init, (pthread_rwlock_t *l, const pthread_rwlockattr_t *a), (l, a), REAL,
                (createOrDestroy(l), rwLocks.erase(l)))
 INTERPOSE_ALSO(pthread_rwlock_destroy, (pthread_rwlock_t *l), (l), REAL, destroyRwLock(l))
@@ -502,6 +529,7 @@ void __cxa_guard_abort(int64_t *g) {
     return REAL(name)(__VA_ARGS__); \
   }
 UNSUPPORTED(pthread_barrier_wait, (pthread_barrier_t *b), b)
+UNSUPPORTED(pthread_kill, (pthread_t t, int sig), t, sig)
 UNSUPPORTED(pthread_cancel, (pthread_t t), t)
 UNSUPPORTED(pthread_tryjoin_np, (pthread_t t, void **r), t, r)
 UNSUPPORTED(pthread_timedjoin_np, (pthread_t t, void **r, const struct timespec *abs), t, r, abs)

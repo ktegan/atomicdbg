@@ -24,8 +24,8 @@ bool Externals::noEffect(StringRef N) {
   return N.starts_with("__adbg_") || isFree(N) || (N.starts_with("_ZSt") && N.contains("__throw_")) ||
          isOneOf(N, {"putchar", "abort", "_exit", "__assert_fail", "_ZSt9terminatev",
                      "_ZSt21__glibcxx_assert_failPKciS0_S0_", "_ZNSt6thread6_StateD2Ev",
-                     "_ZNSt13__future_base12_Result_baseD2Ev", "_ZNSt6thread6detachEv", "pthread_self",
-                     "pthread_equal", "pthread_key_delete", "thrd_current", "thrd_equal", "thrd_exit", "thrd_detach",
+                     "_ZNSt13__future_base12_Result_baseD2Ev", "_ZNSt6thread6detachEv", "gettid",
+                     "pthread_self", "pthread_detach", "pthread_equal", "pthread_key_delete", "thrd_current", "thrd_equal", "thrd_exit", "thrd_detach",
                      "thrd_yield", "tss_delete", "sched_yield", "usleep", "sleep", "rand", "__cxa_rethrow",
                      "__cxa_free_exception", "__cxa_get_exception_ptr", "__cxa_current_exception_type",
                      "__cxa_pure_virtual", "__cxa_deleted_virtual", "__cxa_bad_cast", "__cxa_bad_typeid",
@@ -165,7 +165,8 @@ std::vector<std::pair<unsigned, unsigned>> atomicCopies(StringRef N) {
 bool locks(StringRef N) {
   return N.starts_with("pthread_mutex_") || N.starts_with("pthread_cond_") || N.starts_with("pthread_rwlock_") ||
          N.starts_with("pthread_spin_") || N.starts_with("sem_") || N.starts_with("__cxa_guard_") ||
-         N.starts_with("mtx_") || N.starts_with("cnd_") || N == "nanosleep" || N == "thrd_sleep" || runsOnce(N);
+         N.starts_with("mtx_") || N.starts_with("cnd_") ||
+         isOneOf(N, {"nanosleep", "clock_nanosleep", "thrd_sleep"}) || runsOnce(N);
 }
 
 // Classes and functions of libstdc++ that synchronize through the pthread

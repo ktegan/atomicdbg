@@ -55,6 +55,7 @@ constexpr int kClocks = 12;
 extern int64_t vclock;         // ns
 int64_t ns(const timespec &ts);
 timespec toTimespec(int64_t ns);
+timespec readTime(const timespec *ts); // a plain read by the current thread
 int64_t clockNow(clockid_t c); // ns
 // clock_gettime. A thread that reads a clock again with no event in between, or
 // in a spin loop, may wait for a time: the clock then moves by 1 ms, and by

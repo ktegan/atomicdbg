@@ -8,7 +8,9 @@
 #include "switch.h"
 
 #include <climits>
+#include <future>
 #include <limits.h>
+#include <unistd.h>
 
 namespace adbg {
 
@@ -80,7 +82,7 @@ static void *trampoline(void *p) {
 
 // Newest first: handles of joined threads are reused.
 static Thread *byHandle(pthread_t h) {
-  for (int i = nthreads - 1; i > 0; --i)
+  for (int i = nthreads - 1; i >= 0; --i)
     if (pthread_equal(T[i]->handle, h)) return T[i];
   return nullptr;
 }
@@ -112,9 +114,15 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
     return e;
   }
   plainWrite((uintptr_t)th, sizeof *th, &n->handle, self->lastSrc); // the new thread may not rely on it
+  int state = PTHREAD_CREATE_JOINABLE;
+  if (attr) pthread_attr_getdetachstate(attr, &state);
+  n->detached = state == PTHREAD_CREATE_DETACHED;
   waitUntilReady(n);
   return 0;
 }
+
+// The threads share a kernel thread. These ids are the same in all executions.
+pid_t gettid() { return interposed() ? 1000000 + self->id : REAL(gettid)(); }
 
 int pthread_key_create(pthread_key_t *key, void (*dtor)(void *)) {
   int r = REAL(pthread_key_create)(key, dtor);
@@ -131,12 +139,15 @@ int pthread_join(pthread_t th, void **ret) {
   Thread *t = interposed() ? byHandle(th) : nullptr;
   if (!t) return REAL(pthread_join)(th, ret);
   if (t == self) return EDEADLK;
-  if (t->joined || t->detached)
-    fail(StAssert, self->lastSrc, "undefined behavior: T%d joins T%d, which was %s before", self->id, t->id, t->joined ? "joined" : "detached");
   self->joining = t->id;
   schedCommuting();
   self->joining = -1;
-  while (t->st != Finished) block({.kind = WJoin, .tid = t->id});
+  for (;;) {
+    if (t->joined || t->detached)
+      fail(StAssert, self->lastSrc, "undefined behavior: T%d joins T%d, which was %s before", self->id, t->id, t->joined ? "joined" : "detached");
+    if (t->st == Finished) break;
+    block({.kind = WJoin, .tid = t->id});
+  }
   self->vc.join(t->vc);
   self->dep.join(t->dep);
   self->dep.c[t->id] = t->endEv + 1;
@@ -151,6 +162,8 @@ int pthread_detach(pthread_t th) {
   if (Thread *t = interposed() ? byHandle(th) : nullptr) {
     if (t->joined || t->detached)
       fail(StAssert, self->lastSrc, "undefined behavior: T%d detaches T%d, which was %s before", self->id, t->id, t->joined ? "joined" : "detached");
+    for (Thread *u : waiters(WJoin, nullptr))
+      if (u->wait.tid == t->id) fail(StAssert, self->lastSrc, "undefined behavior: T%d detaches T%d, which T%d joins", self->id, t->id, u->id);
     t->detached = true;
   }
   return REAL(pthread_detach)(th);
@@ -163,4 +176,16 @@ void pthread_exit(void *ret) {
   __builtin_unreachable();
 }
 
+// At once: exit would run the thread's destructors, and so end the thread.
+void exit(int code) {
+  if (active()) fail(StError, self->lastSrc, "the test calls exit(%d)", code);
+  REAL(exit)(code);
+  __builtin_unreachable();
+}
+
 } // extern "C"
+
+// libstdc++ stores the result where nothing is instrumented.
+void std::__future_base::_State_baseV2::_Make_ready::_M_set() {
+  fail(StError, self ? self->lastSrc : nullptr, "a result made ready at thread exit is not supported");
+}

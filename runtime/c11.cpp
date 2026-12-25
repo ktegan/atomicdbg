@@ -20,6 +20,7 @@ int thrd_join(thrd_t t, int *res) {
   if (res && !e) *res = (int)(intptr_t)r;
   return c11(e);
 }
+int thrd_detach(thrd_t t) { return c11(pthread_detach(t)); }
 int thrd_sleep(const struct timespec *d, struct timespec *rem) { return !nanosleep(d, rem) ? 0 : errno == EINTR ? -1 : -2; }
 void thrd_exit(int res) { pthread_exit((void *)(intptr_t)res); }
 int mtx_init(mtx_t *m, int type) {

@@ -48,8 +48,8 @@ a store be delayed for any length of time. Rattle's x86 model makes the same
 assumption as atomicdbg.
 
 ### Polling through a lock
-A loop around `try_lock`, or one that locks a mutex to look at a plain flag,
-is not recognized as spinning. The search then runs such loops up to
+A loop around `try_lock` or `sem_trywait`, or one that locks a mutex to look at
+a plain flag, is not recognized as spinning. The search then runs such loops up to
 `--max-steps`, and the PASS line says so.
 
 ### Deadlines
@@ -105,13 +105,19 @@ read or write is one made in such a scope.
 At most 32 threads, created with `std::thread`, `pthread_create` or C11
 `thrd_create`. Instrumented code in any other thread is an error. So are
 `pthread_barrier_wait`, `pthread_cancel` and joins that may give up
-(`pthread_tryjoin_np` and the timed ones).
+(`pthread_tryjoin_np` and the timed ones), and results made ready at thread
+exit (`std::promise::set_value_at_thread_exit`).
+
+### Signals
+All threads of a test share one kernel thread, so they also share one signal
+mask. `raise` works. `pthread_kill` stops the test with an error.
 
 ### Locks
 - Unlocking a mutex that the thread does not hold is reported as undefined
   behaviour, also for a recursive mutex. POSIX returns `EPERM` for that type.
 - Robust mutexes act as plain ones. If their owner ends, the next thread to
   lock it waits forever.
+- A lock that is held when the test starts belongs to the test's own thread.
 - A mutex that is freed while locked, or whose owner ends, is not reported.
 
 ### Futexes

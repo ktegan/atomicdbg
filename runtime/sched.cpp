@@ -272,6 +272,10 @@ void progress(const Thread *restorer, uintptr_t a) {
 int64_t vclock;
 static int64_t clockBase[kClocks];
 constexpr int64_t kSecond = 1000000000;
+timespec readTime(const timespec *ts) {
+  access((uintptr_t)ts, sizeof *ts, PlainRead, self->lastSrc);
+  return *ts;
+}
 int64_t ns(const timespec &ts) { return std::min<int64_t>(ts.tv_sec, 1ll << 32) * kSecond + ts.tv_nsec; } // at most 136 years
 timespec toTimespec(int64_t t) { return {t / kSecond, t % kSecond}; }
 int64_t clockNow(clockid_t c) { return (c >= 0 && c < kClocks ? clockBase[c] : 0) + vclock; }
@@ -296,7 +300,8 @@ void initClocks() {
 }
 
 static void timeOut(Thread &t) {
-  vclock += std::max<int64_t>(0, t.wait.deadline - clockNow(t.wait.clock));
+  constexpr int64_t kLatest = 3 * kSecond * kSecond; // about 95 years: no sum with a time overflows
+  vclock = std::min(kLatest, vclock + std::max<int64_t>(0, t.wait.deadline - clockNow(t.wait.clock)));
   int n = t.timeouts + 1;
   wake(&t);
   t.timedOut = true;

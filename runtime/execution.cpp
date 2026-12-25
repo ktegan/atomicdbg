@@ -304,6 +304,7 @@ void runChild(const Test &t, int outFd) {
   initHbQuery();
   Thread *t0 = new Thread;
   t0->id = 0;
+  t0->handle = pthread_self();
   t0->vc.c[0] = 1;
   T[nthreads++] = t0;
   self = t0;
