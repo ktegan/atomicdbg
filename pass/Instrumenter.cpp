@@ -46,21 +46,23 @@ public:
 
   void run() {
     for (Function &F : M)
-      if (!F.isDeclaration() && !F.getName().starts_with("__adbg")) function(F);
+      if (!F.isDeclaration() && !F.getName().starts_with("__adbg")) instrumentFunction(F);
     registerModule();
   }
 
 private:
-  void function(Function &F) {
+  void instrumentFunction(Function &F) {
     SmallVector<Instruction *, 64> Work, Calls;
     for (Instruction &I : instructions(F)) {
       if (wanted(I)) Work.push_back(&I);
       if (auto *CB = dyn_cast<CallBase>(&I); CB && !isGenericAtomic(*CB) && !isa<IntrinsicInst>(CB) && !CB->isInlineAsm()) Calls.push_back(CB);
     }
+    // Clears the stack below each call, so that leftovers of earlier calls do not
+    // make equal loop passes look different (spin detection).
     for (Instruction *I : Calls) IRBuilder<>(I).CreateCall(Runtime.Clear);
     DT.recalculate(F);
     nameLocals(F);
-    for (Instruction *I : Work) handle(I);
+    for (Instruction *I : Work) replace(I);
   }
 
   // Whether the pass replaces I or adds a runtime call for it.
@@ -104,17 +106,18 @@ private:
 
   // Values go to and from the runtime in stack slots, so that every type is
   // handled the same way.
-  static Value *temp(const Instruction *I, Type *T) {
-    IRBuilder<> B(&*const_cast<Function *>(I->getFunction())->getEntryBlock().getFirstInsertionPt());
+  static Value *temp(Instruction *I, Type *T) {
+    IRBuilder<> B(&*I->getFunction()->getEntryBlock().getFirstInsertionPt());
     return B.CreateAlloca(T, nullptr, "adbg.tmp");
   }
-  static Value *passed(IRBuilder<> &B, const Instruction *I, Value *V) {
+  static Value *passed(IRBuilder<> &B, Instruction *I, Value *V) {
     Value *Tmp = temp(I, V->getType());
     B.CreateStore(V, Tmp);
     return Tmp;
   }
 
-  // The promise analysis's verdict on the atomic read I: ReadBits.
+  // The promise analysis's verdict on the atomic read I: ReadBits. Records a
+  // read that the analysis does not cover.
   Value *readBits(IRBuilder<> &B, Instruction *I) {
     auto it = Verdicts.find(I);
     if (it != Verdicts.end() && it->second.v != Verdict::Unknown)
@@ -146,7 +149,7 @@ private:
 
   // ---------------------------------------------------------------- instructions
 
-  void handle(Instruction *I) {
+  void replace(Instruction *I) {
     IRBuilder<> B(I);
     if (auto *L = dyn_cast<LoadInst>(I)) load(L, B);
     else if (auto *S = dyn_cast<StoreInst>(I)) store(S, B);
@@ -218,7 +221,7 @@ private:
     const Function *F = CB.getCalledFunction();
     if (!F) return {};
     External X = Ext.classify(CB, *F);
-    if (!F->isDeclaration()) X.accesses.clear(), X.seen = true;
+    if (!F->isDeclaration()) X.accesses.clear(), X.visible = true;
     return X;
   }
 
@@ -246,7 +249,7 @@ private:
 
   // Whether the runtime must be told that it does not see what CB does.
   bool unseen(const CallBase &CB, const External &X) {
-    if (X.seen) return false;
+    if (X.visible) return false;
     if (CB.isInlineAsm()) return true;
     for (unsigned i = 0; i < CB.arg_size(); ++i)
       if (touchesShared(CB, X, i) || (!X.effectsKnown && hidesPointers(CB, i))) return true;
@@ -258,7 +261,7 @@ private:
       if (copiesShared(CB, i)) return true;
     auto X = external(CB);
     if (!X) return false;
-    if (X->frees || !X->sizeArgs.empty() || X->sync || isGenericAtomic(CB) || unseen(CB, *X) || placed(CB, *X)) return true;
+    if (X->frees || !X->sizeArgs.empty() || X->sync || isGenericAtomic(CB) || unseen(CB, *X) || reportsPlace(CB, *X)) return true;
     return any_of(X->accesses, [&](const External::Access &A) { return Shared.mayBeShared(CB.getArgOperand(A.arg)); });
   }
 
@@ -270,7 +273,7 @@ private:
     if (!Known) return;
     const External &X = *Known;
     if (X.frees) B.CreateCall(Runtime.Free, {CB->getArgOperand(0), src(CB)});
-    if (placed(*CB, X)) B.CreateCall(Runtime.At, {src(CB)});
+    if (reportsPlace(*CB, X)) B.CreateCall(Runtime.At, {src(CB)});
     if (!X.sizeArgs.empty()) {
       Value *Size = B.getInt64(1);
       for (unsigned i : X.sizeArgs) Size = B.CreateMul(Size, B.CreateZExtOrTrunc(CB->getArgOperand(i), Runtime.I64));
@@ -283,9 +286,10 @@ private:
     if (unseen(*CB, X)) noteUnseen(CB, X, B);
   }
 
-  // Whether to tell the runtime where the call is: only the program's own
-  // place says more than that of the thread's last event.
-  static bool placed(const CallBase &CB, const External &X) { return X.replaced && !SourceNames::inSystemHeader(CB); }
+  // Whether to tell the runtime where the call is. Only for calls in the
+  // program's own code: in a system header, the place of the thread's last
+  // event says as much.
+  static bool reportsPlace(const CallBase &CB, const External &X) { return X.replaced && !SourceNames::inSystemHeader(CB); }
 
   // Whether the call copies argument i, a struct passed by value, from memory
   // that other threads may see.

@@ -2,9 +2,12 @@
 //
 // Inclusion-based (Andersen), context-insensitive and field-sensitive by byte
 // offset. The abstract objects are globals, stack slots, allocation sites and
-// functions. The analysis cannot follow calls to external functions it does
-// not know (External.h), integers turned into pointers, or inline assembly.
-// These yield an unknown object that may be any object.
+// functions.
+//
+// Two things yield an unknown object, which may be any object: calls to
+// external functions that External.h does not know, and integers turned into
+// pointers. The analysis gives up on the whole module if it has inline assembly
+// with unknown effects, uses va_arg, or is too large.
 #pragma once
 
 #include "External.h"
@@ -24,14 +27,22 @@ struct Cell {
 };
 using Pts = std::set<Cell>;
 
+// Bytes of an object, and what the pointers in them may point to.
+struct Content {
+  uint64_t bytes = 0;
+  Pts pointers;
+};
+
 struct Object {
   enum Kind { Global, Stack, Heap, Func, Unknown } kind;
-  const llvm::Value *v;                                  // global, alloca, allocating call or function
-  std::string why = {};                              // Unknown: what the analysis could not follow
-  std::map<int64_t, std::pair<uint64_t, Pts>> mem = {}; // contents: offset -> (bytes, pointers)
-  std::string escaped = {};                          // reason, if code the analysis cannot see may reach it
-  bool copied = false;                               // passed by value: a callee's copy may be captured
-  bool shared = true;                                // false for stack slots whose address is never captured
+  // Global, alloca, allocating call or function. Null for exceptions, error
+  // categories and unknown objects.
+  const llvm::Value *v;
+  std::string why = {};                 // Unknown: what the analysis could not follow
+  std::map<int64_t, Content> mem = {};  // by offset
+  std::string escaped = {};             // reason, if code the analysis cannot see may reach it
+  bool copied = false;                  // passed by value: a callee's copy may be captured
+  bool shared = true;                   // false for stack slots whose address is never captured
 };
 
 using Functions = std::set<const llvm::Function *>;
@@ -81,6 +92,9 @@ public:
   Pts runs(const llvm::CallBase &CB, External::Kind k);
 
 private:
+  std::vector<Functions> stdThreadEntries(const llvm::CallBase &CB, bool *hidden);
+  void addEntries(const Pts &f, const Pts &arg, Functions &run, bool *hidden);
+
   llvm::Module &M;
   const llvm::DataLayout &DL;
   std::string GaveUp;
@@ -117,6 +131,7 @@ private:
   void externalCall(const llvm::CallBase &CB, const llvm::Function &F);
   void call(const llvm::CallBase &CB);
   void step(const llvm::Instruction &I);
+  void initGlobals();
   void initGlobal(int o, const llvm::Constant *C, int64_t off);
 };
 

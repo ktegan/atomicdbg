@@ -1,14 +1,18 @@
 // Which atomic reads need promises under --model c++.
 //
-// A read r of thread R takes a value from a later write only if that write
-// depends on r. The dependency leaves R through a write that another thread
-// reads, a thread that R starts, or a join of R. So r needs no promises if
-// two things hold for what R does after r, and for what any thread does after
-// a join. "After" is in program order, through calls and returns.
-//  * No other thread reads what it may write.
-//  * It starts no thread.
-// A promise stays open until every thread that could keep it finishes. In
-// loops, such as a seqlock reader's, that is most of the cost of the search.
+// Take a read r in thread R. A promise lets r read a write that runs later. It
+// is needed only if that write may depend on r. Otherwise the search finds the
+// same execution by running the write first.
+//
+// Another thread's write can depend on r only through what R does after r:
+//  * R writes something that another thread reads.
+//  * R starts a thread.
+//  * R ends, and a thread that joined it then does one of these.
+// If none of them can happen, r needs no promises. "After" is in program
+// order, through calls and returns.
+//
+// Open promises are most of the cost of the search in loops, such as a seqlock
+// reader's: each stays open until every thread that could keep it finishes.
 //
 // PointsTo.h says which memory each pointer may reach. A verdict that depends
 // on something it cannot follow is Unknown, with the reason.
@@ -50,11 +54,26 @@ struct Effects {
   }
 };
 
-struct ReadVerdicts {
+// A function that a thread of a test starts in.
+struct Entry {
+  const Function *f;
+  bool several; // may run in more than one thread at once
+};
+
+class PromiseAnalysis {
   Module &M;
   PointsTo PT;
+  std::map<const Instruction *, Effects> Local;    // of the instruction alone
+  DenseMap<const Function *, Effects> Summary;     // of the function and all it calls
+  DenseMap<const Function *, Effects> AfterReturn; // of what runs after it returns: the rest of every caller
+  std::map<const Function *, Effects> AfterJoin;   // of what runs after a join in it
+  std::vector<const Function *> Roots;             // main and the test functions
+  std::vector<Functions> Threads;                  // per started thread, the entries it runs in turn
+  std::map<const Function *, Functions> Spawns;    // the entries that its calls start
+  std::map<const Function *, Functions> Reach;     // the functions an entry runs, through calls
 
-  explicit ReadVerdicts(Module &M) : M(M), PT(M) {
+public:
+  explicit PromiseAnalysis(Module &M) : M(M), PT(M) {
     if (!PT.gaveUp().empty()) return;
     summarise();
     threads();
@@ -62,6 +81,9 @@ struct ReadVerdicts {
     if (!planted(Mutant::IgnoresJoins)) joined();
   }
 
+  ReadVerdict verdict(const Instruction &I);
+
+private:
   // --- effects ---
 
   std::set<int> objs(const Value *Ptr) {
@@ -110,9 +132,6 @@ struct ReadVerdicts {
     }
     return e;
   }
-
-  DenseMap<const Function *, Effects> Summary; // F and everything it calls
-  std::map<const Instruction *, Effects> Local;
 
   // Adds the module's functions in p to r.
   void defined(const Pts &p, std::vector<const Function *> &r) {
@@ -170,31 +189,37 @@ struct ReadVerdicts {
     return e;
   }
 
-  // Effects of what runs after F returns: the rest of every caller.
-  DenseMap<const Function *, Effects> Cont;
-  void continuations() {
-    std::vector<std::pair<const Instruction *, const Function *>> calls; // call site, callee
+  // --- what runs after a function returns ---
+
+  struct Call { const Instruction *I; const Function *callee; };
+  std::vector<Call> calls() {
+    std::vector<Call> r;
     for (const Function &F : M)
       for (const Instruction &I : instructions(F))
-        for (const Function *C : callees(I)) calls.push_back({&I, C});
-    std::map<const Instruction *, Effects> rest;
-    for (auto &[I, C] : calls)
-      if (!rest.count(I)) rest[I] = after(I);
+        for (const Function *C : callees(I)) r.push_back({&I, C});
+    return r;
+  }
+
+  // Functions that code the analysis cannot see may call back.
+  void addCallbacks() {
     for (const Function &F : M)
       if (std::string why = PT.calledBack(F); !why.empty()) {
-        Effects &c = Cont[&F];
-        c.unknown = PT.unknown("called back by " + why);
-        c.rd.insert(c.unknown);
-        c.wr.insert(c.unknown);
+        Effects &a = AfterReturn[&F];
+        a.unknown = PT.unknown("called back by " + why);
+        a.rd.insert(a.unknown);
+        a.wr.insert(a.unknown);
       }
-    // A thread runs its entries in turn (std::thread: _M_run, then the
-    // state's destructor).
-    for (auto &Es : Runs)
+  }
+
+  // What a thread runs besides its first entry.
+  void addThreadEnds() {
+    // It runs its entries in turn (std::thread: _M_run, then the state's destructor).
+    for (auto &Es : Threads)
       for (const Function *E : Es)
-        for (const Function *E2 : Es) Cont[E].add(Summary[E2]);
+        for (const Function *E2 : Es) AfterReturn[E].add(Summary[E2]);
     // Thread-local destructors run after everything else in their thread.
-    std::vector<const Function *> entries = roots;
-    for (auto &Es : Runs) entries.insert(entries.end(), Es.begin(), Es.end());
+    std::vector<const Function *> entries = Roots;
+    for (auto &Es : Threads) entries.insert(entries.end(), Es.begin(), Es.end());
     for (const Function &F : M)
       for (const Instruction &I : instructions(F))
         if (auto *CB = dyn_cast<CallBase>(&I)) {
@@ -203,47 +228,49 @@ struct ReadVerdicts {
             if (C->isDeclaration()) defined(PT.atExit(*CB, PT.external(*CB, *C).kind), ds);
           for (const Function *D : ds)
             for (const Function *E : entries)
-              if (reach(E).count(&F)) Cont[E].add(Summary[D]);
+              if (reach(E).count(&F)) AfterReturn[E].add(Summary[D]);
         }
+  }
+
+  void continuations() {
+    const std::vector<Call> sites = calls();
+    std::map<const Instruction *, Effects> rest; // of the caller, after the call
+    for (auto &[I, C] : sites)
+      if (!rest.count(I)) rest[I] = after(I);
+    addCallbacks();
+    addThreadEnds();
     if (planted(Mutant::IgnoresCallers)) return;
     for (bool grew = true; grew;) {
       grew = false;
-      for (auto &[I, C] : calls) {
+      for (auto &[I, C] : sites) {
         Effects e = rest[I];
-        e.add(Cont[I->getFunction()]);
-        grew |= Cont[C].add(e);
+        e.add(AfterReturn[I->getFunction()]);
+        grew |= AfterReturn[C].add(e);
       }
     }
   }
 
   // --- threads ---
 
-  std::vector<const Function *> roots;
-  std::map<const Function *, Functions> Reach;  // functions an entry runs, through calls
-  std::map<const Function *, Functions> Spawns; // entries a function's spawn calls start
-  std::vector<Functions> Runs;                  // entries one thread runs in turn
-
   void threads() {
     for (const Function &F : M) {
-      if (F.getName() == "main" && !F.isDeclaration()) roots.push_back(&F);
+      if (F.getName() == "main" && !F.isDeclaration()) Roots.push_back(&F);
       for (const Instruction &I : instructions(F))
         if (auto *CB = dyn_cast<CallBase>(&I)) {
           const Function *C = CB->getCalledFunction();
           if (C && C->getName() == "__adbg_register_test" && CB->arg_size() == 2)
             for (Cell c : PT.pts(CB->getArgOperand(1)))
-              if (const Function *T = PT.function(c.obj)) roots.push_back(T);
+              if (const Function *T = PT.function(c.obj)) Roots.push_back(T);
           bool hidden = false;
           for (auto &run : PT.spawned(*CB, &hidden)) {
             Spawns[&F].insert(run.begin(), run.end());
-            Runs.push_back(run);
+            Threads.push_back(run);
           }
           if (hidden) PT.giveUp("a thread with an unknown entry starts at " + SourceNames::place(I));
         }
     }
   }
 
-  // Per function, the effects of what runs after a join in it.
-  std::map<const Function *, Effects> AfterJoin;
   void joined() {
     for (const Function &F : M)
       for (const Instruction &I : instructions(F)) {
@@ -254,7 +281,7 @@ struct ReadVerdicts {
         Effects &e = AfterJoin[&F];
         e.add(Local[&I]); // pthread_join stores the thread's result
         e.add(after(&I));
-        e.add(Cont[&F]);
+        e.add(AfterReturn[&F]);
       }
   }
 
@@ -273,9 +300,8 @@ struct ReadVerdicts {
     return it->second;
   }
 
-  // Thread entries of a test with root X (X first), and whether each may run
-  // in more than one thread at once.
-  std::vector<std::pair<const Function *, bool>> kinds(const Function *X) {
+  // The thread entries of a test with root X. X comes first.
+  std::vector<Entry> threadEntries(const Function *X) {
     std::map<const Function *, bool> multi{{X, false}};
     std::vector<const Function *> order{X}, work{X};
     while (!work.empty()) {
@@ -288,17 +314,16 @@ struct ReadVerdicts {
           if (fresh) order.push_back(S), work.push_back(S);
         }
     }
-    std::vector<std::pair<const Function *, bool>> r;
+    std::vector<Entry> r;
     for (const Function *E : order) r.push_back({E, multi[E]});
     return r;
   }
 
-  // How effects a of a thread with entry E reach another thread of a test with
-  // entries ks; "" if they do not. Sets why if the analysis cannot tell.
-  std::string leaves(const Effects &a, const Function *E, bool multiE,
-                     const std::vector<std::pair<const Function *, bool>> &ks, std::string &why) {
-    for (auto &[E2, multi2] : ks) {
-      if (E2 == E && (!multiE || planted(Mutant::IgnoresOwnReads))) continue;
+  // How effects a of a thread that starts in E reach another thread of a test
+  // with these entries; "" if they do not. Sets why if the analysis cannot tell.
+  std::string reachesOtherThread(const Effects &a, const Entry &E, const std::vector<Entry> &entries, std::string &why) {
+    for (auto &[E2, several2] : entries) {
+      if (E2 == E.f && (!E.several || planted(Mutant::IgnoresOwnReads))) continue;
       const Effects &o = Summary[E2];
       for (int w : a.wr) {
         if (PT.object(w).kind == Object::Unknown) {
@@ -311,48 +336,47 @@ struct ReadVerdicts {
     }
     return "";
   }
-
-  ReadVerdict verdict(const Instruction &I) {
-    if (!PT.gaveUp().empty()) return {Verdict::Unknown, PT.gaveUp()};
-    const Function *F = I.getFunction();
-    Effects a = run(I);
-    a.rd.clear();
-    a.add(after(&I));
-    a.add(Cont[F]);
-    // Code the analysis cannot see may run after the read; a known write
-    // that another thread reads still keeps it.
-    bool reached = false;
-    std::string why;
-    for (const Function *X : roots) {
-      auto ks = kinds(X);
-      for (auto &[E, multiE] : ks) {
-        if (!reach(E).count(F)) continue;
-        reached = true;
-        if (a.spawn) return {Verdict::Keep, "a thread starts after the read"};
-        if (std::string s = leaves(a, E, multiE, ks, why); !s.empty()) return {Verdict::Keep, s};
-        if (E == X) continue; // the test's own thread is not joined
-        for (auto &[J, multiJ] : ks)
-          for (const Function *G : reach(J)) {
-            auto j = AfterJoin.find(G);
-            if (j == AfterJoin.end()) continue;
-            if (j->second.spawn) return {Verdict::Keep, "a thread starts after a join"};
-            if (std::string s = leaves(j->second, J, multiJ, ks, why); !s.empty())
-              return {Verdict::Keep, "after a join, " + demangle(J->getName().str()) + " " + s};
-          }
-      }
-    }
-    if (a.unknown >= 0) return {Verdict::Unknown, PT.object(a.unknown).why};
-    if (!reached) return {Verdict::Unknown, "not reached from a test function"};
-    if (!why.empty()) return {Verdict::Unknown, why};
-    return {Verdict::Prune, ""};
-  }
 };
+
+ReadVerdict PromiseAnalysis::verdict(const Instruction &I) {
+  if (!PT.gaveUp().empty()) return {Verdict::Unknown, PT.gaveUp()};
+  const Function *F = I.getFunction();
+  Effects a = run(I);
+  a.rd.clear();
+  a.add(after(&I));
+  a.add(AfterReturn[F]);
+  bool reached = false;
+  std::string why;
+  for (const Function *X : Roots) {
+    const std::vector<Entry> entries = threadEntries(X);
+    for (const Entry &E : entries) {
+      if (!reach(E.f).count(F)) continue;
+      reached = true;
+      if (a.spawn) return {Verdict::Keep, "a thread starts after the read"};
+      if (std::string s = reachesOtherThread(a, E, entries, why); !s.empty()) return {Verdict::Keep, s};
+      if (E.f == X) continue; // the test's own thread is not joined
+      for (const Entry &J : entries)
+        for (const Function *G : reach(J.f)) {
+          auto j = AfterJoin.find(G);
+          if (j == AfterJoin.end()) continue;
+          if (j->second.spawn) return {Verdict::Keep, "a thread starts after a join"};
+          if (std::string s = reachesOtherThread(j->second, J, entries, why); !s.empty())
+            return {Verdict::Keep, "after a join, " + demangle(J.f->getName().str()) + " " + s};
+        }
+    }
+  }
+  // Unknown only now: a write that another thread is known to read decides first.
+  if (a.unknown >= 0) return {Verdict::Unknown, PT.object(a.unknown).why};
+  if (!reached) return {Verdict::Unknown, "not reached from a test function"};
+  if (!why.empty()) return {Verdict::Unknown, why};
+  return {Verdict::Prune, ""};
+}
 
 } // namespace
 
 DenseMap<const Instruction *, ReadVerdict>
 analysePromises(Module &M) {
-  ReadVerdicts A(M);
+  PromiseAnalysis A(M);
   DenseMap<const Instruction *, ReadVerdict> r;
   const char *logPath = getenv("ADBG_ANALYSIS_LOG"); // appends "source verdict reason" per read
   FILE *log = logPath ? fopen(logPath, "a") : nullptr;

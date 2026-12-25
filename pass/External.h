@@ -17,7 +17,8 @@
 
 namespace adbg {
 
-bool named(llvm::StringRef N, std::initializer_list<const char *> L);
+// Whether N is in L.
+bool isOneOf(llvm::StringRef N, std::initializer_list<const char *> L);
 
 // One call. Its effects count only accesses to the test's memory.
 struct External {
@@ -60,20 +61,23 @@ struct External {
   bool exception = false;         // reads and writes an exception object
 
   // ---------------------------------------------------------------- what the runtime must know
-  // Whether it sees what the call does: from `accesses`, `sizeArgs`, `frees`
-  // and `sync`, or because it replaces the function (runtime/interpose.h).
-  // Otherwise the call's effects are hidden from it.
-  bool seen = false;
-  bool replaced = false; // it does the latter, for a function that synchronizes or waits
-  // Memory it accesses: length bytes, a string with its end (of at most
-  // length bytes), as much as the string `source` takes, or the bytes up to
-  // the one the call returns.
+  // Whether the runtime learns what the call does. Either the pass reports it
+  // (accesses, sizeArgs, frees, sync), or the runtime replaces the function
+  // (runtime/interpose.h).
+  bool visible = false;
+  // The runtime replaces the function, which synchronizes or waits.
+  bool replaced = false;
+  // Memory that the call accesses through a pointer argument.
   struct Access {
     unsigned arg;
     bool write;
-    enum Extent { Bytes, String, UpToResult } extent;
-    int lengthArg = -1; // -1: no limit
-    int source = -1;    // String: the argument that is the string, if not arg
+    enum Extent {
+      Bytes,      // as many bytes as argument lengthArg says
+      String,     // a string and its terminator
+      UpToResult, // up to the byte the result points to; if null, all it searched
+    } extent;
+    int lengthArg = -1; // the argument with the length or its limit; -1: no limit
+    int source = -1;    // String: the argument whose string sets the length, if not arg
   };
   std::vector<Access> accesses;
   std::vector<unsigned> sizeArgs; // of the block it allocates: the product of these arguments
@@ -101,7 +105,8 @@ public:
   // The inline assembly CB: a fence, a hint, or unknown code.
   static External inlineAsm(const llvm::CallBase &CB);
 
-  // For functions that other external code calls: no effect on the test's memory.
+  // Whether the function has no effect on the test's memory. Also for functions
+  // that only other external code calls.
   static bool noEffect(llvm::StringRef N);
   // Destructor of a standard exception: only that exception's memory.
   static bool errorDtor(llvm::StringRef N);

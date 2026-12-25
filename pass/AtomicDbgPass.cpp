@@ -1,4 +1,5 @@
-// The clang plugin: instruments a module for the runtime (Instrumenter.h).
+// The LLVM pass plugin: inlines the helpers of <atomic>, then instruments the
+// module (Instrumenter.h).
 
 #include "Instrumenter.h"
 #include "SourceNames.h"
@@ -17,22 +18,22 @@ namespace {
 // rather than a line inside <atomic>.
 struct InlineAtomicHelpers : PassInfoMixin<InlineAtomicHelpers> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
-    SmallPtrSet<Function *, 32> Has;
+    SmallPtrSet<Function *, 32> WithAtomics;
     for (Function &F : M)
       for (Instruction &I : instructions(F))
-        if (I.isAtomic()) { Has.insert(&F); break; }
+        if (I.isAtomic()) { WithAtomics.insert(&F); break; }
     for (bool Changed = true; Changed;) {
       Changed = false;
       for (Function &F : M) {
-        if (F.isDeclaration() || Has.count(&F)) continue;
+        if (F.isDeclaration() || WithAtomics.count(&F)) continue;
         for (Instruction &I : instructions(F))
           if (auto *CB = dyn_cast<CallBase>(&I))
-            if (Function *C = CB->getCalledFunction(); C && Has.count(C)) {
-              Has.insert(&F); Changed = true; break;
+            if (Function *C = CB->getCalledFunction(); C && WithAtomics.count(C)) {
+              WithAtomics.insert(&F); Changed = true; break;
             }
       }
     }
-    for (Function *F : Has) {
+    for (Function *F : WithAtomics) {
       DISubprogram *SP = F->getSubprogram();
       if (!SP || !adbg::inSystemHeader(*SP)) continue;
       F->removeFnAttr(Attribute::NoInline);

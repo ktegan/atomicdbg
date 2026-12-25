@@ -124,14 +124,18 @@ const Pts &PointsTo::pts(const Value *V) {
   return it == P.end() ? None : it->second;
 }
 
+// Whether the content e at off and `bytes` bytes at c may overlap.
+static bool overlaps(int64_t off, const Content &e, Cell c, uint64_t bytes) {
+  return off == AnyOffset || c.off == AnyOffset || (off < c.off + (int64_t)bytes && off + (int64_t)e.bytes > c.off);
+}
+
 // What a load of `bytes` bytes at c may yield.
 Pts PointsTo::load(Cell c, uint64_t bytes) {
   Object &o = Objs[c.obj];
   if (o.kind == Object::Unknown) return {c};
   Pts r;
   for (auto &[off, e] : o.mem)
-    if (off == AnyOffset || c.off == AnyOffset || (off < c.off + (int64_t)bytes && off + (int64_t)e.first > c.off))
-      merge(r, e.second);
+    if (overlaps(off, e, c, bytes)) merge(r, e.pointers);
   return r;
 }
 
@@ -140,8 +144,8 @@ void PointsTo::store(Cell c, uint64_t bytes, const Pts &p) {
   if (o.kind == Object::Unknown) return escape(p, o.why);
   if (o.kind == Object::Func || p.empty()) return;
   auto &e = o.mem[c.off];
-  e.first = std::max(e.first, bytes);
-  changed |= insert(e.second, p);
+  e.bytes = std::max(e.bytes, bytes);
+  changed |= insert(e.pointers, p);
 }
 
 // Code the analysis cannot see may reach the objects p points to.
@@ -175,16 +179,16 @@ void PointsTo::spreadEscapes() {
 void PointsTo::copy(const Value *Dst, const Value *Src, uint64_t n) {
   for (Cell s : pts(Src)) {
     Object &so = Objs[s.obj];
-    std::vector<std::pair<int64_t, std::pair<uint64_t, Pts>>> parts;
+    std::vector<std::pair<int64_t, Content>> parts;
     if (so.kind == Object::Unknown) parts.push_back({AnyOffset, {1, {s}}});
     else
       for (auto &[off, e] : so.mem)
-        if (off == AnyOffset || s.off == AnyOffset || !n || (off < s.off + (int64_t)n && off + (int64_t)e.first > s.off))
+        if (!n || overlaps(off, e, s, n))
           parts.push_back({off, e});
     for (Cell d : pts(Dst))
       for (auto &[off, e] : parts) {
         bool exact = n && off != AnyOffset && s.off != AnyOffset && d.off != AnyOffset && off >= s.off;
-        store({d.obj, exact ? d.off + off - s.off : AnyOffset}, e.first, e.second);
+        store({d.obj, exact ? d.off + off - s.off : AnyOffset}, e.bytes, e.pointers);
       }
   }
 }
@@ -201,47 +205,53 @@ std::vector<const Function *> PointsTo::targets(const CallBase &CB, int *unknown
   return r;
 }
 
+// Binds the argument of the functions f may be, and adds them to run.
+void PointsTo::addEntries(const Pts &f, const Pts &arg, Functions &run, bool *hidden) {
+  for (Cell c : f) {
+    const Function *E = function(c.obj);
+    if (hidden && (E ? E->isDeclaration() && !Externals::noEffect(E->getName()) : Objs[c.obj].kind == Object::Unknown)) *hidden = true;
+    if (!E) continue;
+    run.insert(E);
+    if (E->arg_size()) add(E->getArg(0), arg);
+  }
+}
+
+// std::thread passes a unique_ptr to a state object. The new thread calls the
+// state's virtual _M_run, then deletes the state. So every function in the
+// state's vtable counts as an entry.
+//
+// Shared helpers such as unique_ptr<_State> merge pointers, so states of other
+// threads may show up too. libstdc++ allocates the state in the function that
+// calls _M_start_thread. If any state comes from that function, only those count.
+std::vector<Functions> PointsTo::stdThreadEntries(const CallBase &CB, bool *hidden) {
+  Pts states, here;
+  for (Cell u : pts(CB.getArgOperand(1))) merge(states, load(u, 8));
+  for (Cell s : states)
+    if (auto *A = dyn_cast_or_null<Instruction>(Objs[s.obj].v); A && A->getFunction() == CB.getFunction()) here.insert(s);
+  std::vector<Functions> r;
+  for (Cell s : here.empty() ? states : here) {
+    Functions run;
+    for (Cell vp : load(s, 8)) addEntries(load({vp.obj, AnyOffset}, 8), {s}, run, hidden);
+    if (!run.empty()) r.push_back(run);
+  }
+  return r;
+}
+
 std::vector<Functions> PointsTo::spawned(const CallBase &CB, bool *hidden) {
   std::vector<Functions> r;
-  // Binds the argument of the functions f may be, and adds them to run.
-  auto entries = [&](const Pts &f, const Pts &arg, Functions &run) {
-    for (Cell c : f) {
-      const Function *E = function(c.obj);
-      if (hidden && (E ? E->isDeclaration() && !Externals::noEffect(E->getName()) : Objs[c.obj].kind == Object::Unknown)) *hidden = true;
-      if (!E) continue;
-      run.insert(E);
-      if (E->arg_size()) add(E->getArg(0), arg);
-    }
-  };
   for (const Function *F : targets(CB)) {
     StringRef N = F->getName();
     if (!F->isDeclaration() || external(CB, *F).kind != External::StartsThread) continue;
-    if (N == "pthread_create" || N == "thrd_create") {
-      unsigned a = N == "pthread_create" ? 2 : 1; // the entry, then its argument
-      Functions es;
-      entries(pts(CB.getArgOperand(a)), pts(CB.getArgOperand(a + 1)), es);
-      for (const Function *E : es) {
-        r.push_back({E});
-        changed |= insert(ThreadRets, Ret.lookup(E));
-      }
+    if (N != "pthread_create" && N != "thrd_create") {
+      for (Functions &run : stdThreadEntries(CB, hidden)) r.push_back(std::move(run));
       continue;
     }
-    // std::thread runs the virtual _M_run of the state its unique_ptr
-    // argument owns, then deletes the state. So every function of the
-    // state's vtable is taken as an entry. libstdc++ allocates the state in
-    // the function that calls _M_start_thread. Pointers merged in shared
-    // helpers (unique_ptr<_State>) may offer other states too. The states
-    // allocated in that function are then the ones it passes.
-    Pts states;
-    for (Cell u : pts(CB.getArgOperand(1))) merge(states, load(u, 8));
-    Pts here;
-    for (Cell s : states)
-      if (auto *A = dyn_cast_or_null<Instruction>(Objs[s.obj].v); A && A->getFunction() == CB.getFunction())
-        here.insert(s);
-    for (Cell s : here.empty() ? states : here) {
-      Functions run;
-      for (Cell vp : load(s, 8)) entries(load({vp.obj, AnyOffset}, 8), {s}, run);
-      if (!run.empty()) r.push_back(run);
+    unsigned a = N == "pthread_create" ? 2 : 1; // the entry, then its argument
+    Functions es;
+    addEntries(pts(CB.getArgOperand(a)), pts(CB.getArgOperand(a + 1)), es, hidden);
+    for (const Function *E : es) {
+      r.push_back({E});
+      changed |= insert(ThreadRets, Ret.lookup(E));
     }
   }
   return r;
@@ -461,29 +471,36 @@ void PointsTo::initGlobal(int o, const Constant *C, int64_t off) {
   store({o, off}, DL.getTypeStoreSize(C->getType()), constPts(C));
 }
 
-void PointsTo::solve() {
+void PointsTo::initGlobals() {
   for (GlobalVariable &G : M.globals()) {
     int o = obj(Object::Global, &G);
     if (G.hasInitializer()) initGlobal(o, G.getInitializer(), 0);
     else if (!Externals::opaqueVariable(G.getName()))
       escape({{o, 0}}, "external variable " + G.getName().str());
   }
+}
+
+void PointsTo::solve() {
+  initGlobals();
   size_t insts = 0;
   for (const Function &F : M) insts += F.getInstructionCount();
-  for (bool first = true; first || changed || !settled; first = false) {
-    if (!first && !changed) settled = true;
-    changed = false;
-    for (const Function &F : M)
-      for (const Instruction &I : instructions(F)) step(I);
-    spreadEscapes();
-    // Imprecision feeds on itself (one function's pointers merged for all
-    // its callers): past this the analysis would cost more than it saves.
-    size_t cells = 0;
-    for (auto &[v, p] : P) cells += p.size();
-    if (cells > 20 * insts + 100000) {
-      giveUp("the program is too large for the pointer analysis");
-      return;
-    }
+  // Twice to a fixpoint: once settled, integers without pointees become unknown.
+  for (bool last : {false, true}) {
+    settled = last;
+    do {
+      changed = false;
+      for (const Function &F : M)
+        for (const Instruction &I : instructions(F)) step(I);
+      spreadEscapes();
+      // Imprecision feeds on itself (one function's pointers merged for all
+      // its callers): past this the analysis would cost more than it saves.
+      size_t cells = 0;
+      for (auto &[v, p] : P) cells += p.size();
+      if (cells > 20 * insts + 100000) {
+        giveUp("the program is too large for the pointer analysis");
+        return;
+      }
+    } while (changed);
   }
   for (Object &o : Objs)
     if (o.kind == Object::Stack) o.shared = o.copied || !o.escaped.empty() || PointerMayBeCaptured(o.v, true);

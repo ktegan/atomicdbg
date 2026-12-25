@@ -14,8 +14,8 @@ public:
   bool mayBeShared(const llvm::Value *P) const;
 
 private:
-  // Thread-locals whose address may reach another thread: any defined in
-  // another translation unit, or whose address is captured here.
+  // Thread-locals whose address may reach another thread: those other
+  // translation units can name, and those whose address is captured here.
   std::set<const llvm::GlobalVariable *> SharedTLS;
 };
 

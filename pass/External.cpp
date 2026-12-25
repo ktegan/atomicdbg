@@ -12,24 +12,24 @@ using namespace llvm;
 
 namespace adbg {
 
-bool named(StringRef N, std::initializer_list<const char *> L) {
+bool isOneOf(StringRef N, std::initializer_list<const char *> L) {
   return is_contained(L, N);
 }
 
 static bool isFree(StringRef N) { return N == "free" || N.starts_with("_ZdlPv") || N.starts_with("_ZdaPv"); }
 
-// The functions Externals::classify gives a kind of its own are not listed.
-// Those __cxa_atexit registers run at process exit, after the tests.
+// Functions with a kind of their own in Externals::library are not listed.
+// __cxa_atexit is: what it registers runs at process exit, after the tests.
 bool Externals::noEffect(StringRef N) {
   return N.starts_with("__adbg_") || isFree(N) || (N.starts_with("_ZSt") && N.contains("__throw_")) ||
-         named(N, {"putchar", "abort", "_exit", "__assert_fail", "_ZSt9terminatev",
-                   "_ZSt21__glibcxx_assert_failPKciS0_S0_", "_ZNSt6thread6_StateD2Ev",
-                   "_ZNSt13__future_base12_Result_baseD2Ev", "_ZNSt6thread6detachEv", "pthread_self",
-                   "pthread_equal", "pthread_key_delete", "thrd_current", "thrd_equal", "thrd_exit", "thrd_detach",
-                   "thrd_yield", "tss_delete", "sched_yield", "usleep", "sleep", "rand", "__cxa_rethrow",
-                   "__cxa_free_exception", "__cxa_get_exception_ptr", "__cxa_current_exception_type",
-                   "__cxa_pure_virtual", "__cxa_deleted_virtual", "__cxa_bad_cast", "__cxa_bad_typeid",
-                   "__cxa_throw_bad_array_new_length", "__cxa_call_terminate", "__cxa_atexit"});
+         isOneOf(N, {"putchar", "abort", "_exit", "__assert_fail", "_ZSt9terminatev",
+                     "_ZSt21__glibcxx_assert_failPKciS0_S0_", "_ZNSt6thread6_StateD2Ev",
+                     "_ZNSt13__future_base12_Result_baseD2Ev", "_ZNSt6thread6detachEv", "pthread_self",
+                     "pthread_equal", "pthread_key_delete", "thrd_current", "thrd_equal", "thrd_exit", "thrd_detach",
+                     "thrd_yield", "tss_delete", "sched_yield", "usleep", "sleep", "rand", "__cxa_rethrow",
+                     "__cxa_free_exception", "__cxa_get_exception_ptr", "__cxa_current_exception_type",
+                     "__cxa_pure_virtual", "__cxa_deleted_virtual", "__cxa_bad_cast", "__cxa_bad_typeid",
+                     "__cxa_throw_bad_array_new_length", "__cxa_call_terminate", "__cxa_atexit"});
 }
 
 // Vtables of libstdc++ classes whose virtual functions have no effect here or
@@ -40,11 +40,11 @@ bool Externals::noEffect(StringRef N) {
 // thread_locals. Only __once_proxy (PointsTo::runs) and the caller read them.
 bool Externals::opaqueVariable(StringRef N) {
   return N.starts_with("_ZTVN10__cxxabiv1") || N.starts_with("_ZTI") || N.starts_with("_ZTS") ||
-         named(N, {"_ZTVNSt6thread6_StateE", "_ZTVNSt13__future_base12_Result_baseE", "_ZSt15__once_callable",
-                   "_ZSt11__once_call", "_ZTVSt9exception", "_ZTVSt9bad_alloc", "_ZTVSt20bad_array_new_length",
-                   "_ZTVSt11logic_error", "_ZTVSt12length_error", "_ZTVSt12out_of_range",
-                   "_ZTVSt16invalid_argument", "_ZTVSt12future_error", "_ZTVSt13runtime_error",
-                   "_ZTVSt11range_error", "_ZTVSt14overflow_error", "_ZTVSt12system_error"});
+         isOneOf(N, {"_ZTVNSt6thread6_StateE", "_ZTVNSt13__future_base12_Result_baseE", "_ZSt15__once_callable",
+                     "_ZSt11__once_call", "_ZTVSt9exception", "_ZTVSt9bad_alloc", "_ZTVSt20bad_array_new_length",
+                     "_ZTVSt11logic_error", "_ZTVSt12length_error", "_ZTVSt12out_of_range",
+                     "_ZTVSt16invalid_argument", "_ZTVSt12future_error", "_ZTVSt13runtime_error",
+                     "_ZTVSt11range_error", "_ZTVSt14overflow_error", "_ZTVSt12system_error"});
 }
 
 // Destructors of the standard exceptions of opaqueVariable: they
@@ -61,18 +61,14 @@ bool Externals::errorDtor(StringRef N) {
 namespace {
 
 bool allocates(StringRef N) {
-  return N.starts_with("_Znwm") || N.starts_with("_Znam") || named(N, {"malloc", "calloc", "aligned_alloc"});
+  return N.starts_with("_Znwm") || N.starts_with("_Znam") || isOneOf(N, {"malloc", "calloc", "aligned_alloc"});
 }
 bool startsThread(StringRef N) {
   return N == "pthread_create" || N == "thrd_create" || N.starts_with("_ZNSt6thread15_M_start_thread");
 }
-bool joinsThread(StringRef N) { return named(N, {"pthread_join", "thrd_join", "_ZNSt6thread4joinEv"}); }
+bool joinsThread(StringRef N) { return isOneOf(N, {"pthread_join", "thrd_join", "_ZNSt6thread4joinEv"}); }
 bool runsOnce(StringRef N) { return N == "pthread_once" || N == "call_once"; }
 
-// The format's position for printf and fprintf; -1 for puts and fputs.
-int printsFormat(StringRef N) {
-  return N == "printf" ? 0 : N == "fprintf" ? 1 : N == "puts" || N == "fputs" ? -1 : -2;
-}
 // The FILE argument of fputs and fprintf, as a bit: the library's own object.
 uint64_t streamArg(StringRef N) { return N == "fputs" ? 2 : N == "fprintf" ? 1 : 0; }
 // The number of a syscall() call: the host's, which the tests are built for.
@@ -107,11 +103,11 @@ bool futexReads(const CallBase &CB, StringRef N) {
 // Only read what their pointer arguments point to: puts, fputs, and printf
 // and fprintf with a constant format without %n.
 bool readsArgs(const CallBase &CB, StringRef N) {
-  int f = printsFormat(N);
-  if (f == -1) return true;
-  if (f < 0 || (unsigned)f >= CB.arg_size()) return false;
+  if (N == "puts" || N == "fputs") return true;
+  if (N != "printf" && N != "fprintf") return false;
+  unsigned format = N == "fprintf"; // the argument with the format
   StringRef S;
-  if (!getConstantStringInfo(CB.getArgOperand(f), S)) return false;
+  if (format >= CB.arg_size() || !getConstantStringInfo(CB.getArgOperand(format), S)) return false;
   for (size_t i = S.find('%'); i != StringRef::npos; i = S.find('%', i + 1)) {
     i = S.find_first_of("diouxXeEfFgGaAcspnm%", i + 1); // the conversion
     if (i == StringRef::npos || S[i] == 'n') return false;
@@ -122,23 +118,23 @@ bool readsArgs(const CallBase &CB, StringRef N) {
 // exception_ptr and the exception's reference count; the last release runs
 // the exception's destructor (throwDtors).
 bool exceptionPtr(StringRef N) {
-  return named(N, {"_ZSt17current_exceptionv", "_ZNSt15__exception_ptr13exception_ptrC1EPv",
-                   "_ZNSt15__exception_ptr13exception_ptrC2EPv", "_ZNSt15__exception_ptr13exception_ptr9_M_addrefEv",
-                   "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv",
-                   "_ZSt17rethrow_exceptionNSt15__exception_ptr13exception_ptrE", "__cxa_init_primary_exception"});
+  return isOneOf(N, {"_ZSt17current_exceptionv", "_ZNSt15__exception_ptr13exception_ptrC1EPv",
+                     "_ZNSt15__exception_ptr13exception_ptrC2EPv", "_ZNSt15__exception_ptr13exception_ptr9_M_addrefEv",
+                     "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv",
+                     "_ZSt17rethrow_exceptionNSt15__exception_ptr13exception_ptrE", "__cxa_init_primary_exception"});
 }
 // libstdc++'s error categories: static objects whose virtual functions only
 // read their arguments and return library data (strings, categories).
 bool category(StringRef N) {
-  return named(N, {"_ZNSt3_V215system_categoryEv", "_ZNSt3_V216generic_categoryEv", "_ZSt15system_categoryv",
-                   "_ZSt16generic_categoryv", "_ZSt15future_categoryv", "_ZSt17iostream_categoryv"});
+  return isOneOf(N, {"_ZNSt3_V215system_categoryEv", "_ZNSt3_V216generic_categoryEv", "_ZSt15system_categoryv",
+                     "_ZSt16generic_categoryv", "_ZSt15future_categoryv", "_ZSt17iostream_categoryv"});
 }
 // Copy constructors of std::logic_error and std::runtime_error: the vtable
 // pointer and a reference-counted string, whose count is the library's. The
 // copy's vtable is libstdc++'s (what() and the destructor: no effect here).
 bool copiesError(StringRef N) {
-  return named(N, {"_ZNSt11logic_errorC1ERKS_", "_ZNSt11logic_errorC2ERKS_", "_ZNSt13runtime_errorC1ERKS_",
-                   "_ZNSt13runtime_errorC2ERKS_"});
+  return isOneOf(N, {"_ZNSt11logic_errorC1ERKS_", "_ZNSt11logic_errorC2ERKS_", "_ZNSt13runtime_errorC1ERKS_",
+                     "_ZNSt13runtime_errorC2ERKS_"});
 }
 // Constructors of those exceptions from a message: a const char *, or a
 // std::string of the C++11 or the old ABI. They read the message, and write
@@ -257,14 +253,14 @@ void Externals::intrinsic(External &X, const CallBase &CB, const Function &F) {
   case Intrinsic::memcpy:
   case Intrinsic::memmove:
   case Intrinsic::memcpy_inline: // the pass replaces these
-    X.seen = true;
+    X.visible = true;
     X.kind = External::Copies;
     X.copies = {{0, 1}}, X.length = 2;
     X.writes = 1, X.reads = 2;
     return;
   case Intrinsic::memset:
   case Intrinsic::memset_inline: // writes bytes, no pointers
-    X.seen = true;
+    X.visible = true;
     X.kind = External::None;
     X.writes = 1;
     return;
@@ -295,7 +291,7 @@ void Externals::intrinsic(External &X, const CallBase &CB, const Function &F) {
   }
   setEffects(X, CB, ME);
   // The kinds with a meaning of their own concern the caller's stack frame.
-  X.seen = X.kind != External::Unknown || (X.effectsKnown && !X.reads && !X.writes);
+  X.visible = X.kind != External::Unknown || (X.effectsKnown && !X.reads && !X.writes);
   if (X.kind == External::Unknown && X.effectsKnown && !X.writes) X.kind = External::None;
 }
 
@@ -307,7 +303,7 @@ void Externals::library(External &X, const CallBase &CB, const Function &F) {
 
   X.accesses = stringAccesses(N);
   X.replaced = locks(N) || synchronizes(N) || futexCall(CB, N) || startsThread(N) || joinsThread(N);
-  X.seen = !X.accesses.empty() || noEffect(N) || X.replaced || exceptionPtr(N) || category(N);
+  X.visible = !X.accesses.empty() || noEffect(N) || X.replaced || exceptionPtr(N) || category(N);
   X.frees = isFree(N) || N == "realloc";
 
   if (exceptionPtr(N)) X.exception = true, X.reads = X.writes = all;
@@ -341,7 +337,7 @@ void Externals::library(External &X, const CallBase &CB, const Function &F) {
     X.kind = External::Copies;
     X.copies = C, X.length = 0;
     X.reads = X.writes = all;
-    X.seen = true; // the pass replaces them
+    X.visible = true; // the pass replaces them
   } else if ((N == "__cxa_throw" || N == "__cxa_init_primary_exception") && n == 3) X.kind = External::Throws;
   else if (N == "_ZNSt13__future_base12_Result_baseC2Ev") X.kind = External::MakesResultBase, X.writes = 1;
   else if (N == "_ZSt17current_exceptionv" && n == 1) X.kind = External::CurrentException;
@@ -359,7 +355,7 @@ void Externals::library(External &X, const CallBase &CB, const Function &F) {
   }
   // The other kinds concern the library's own objects, or functions that the
   // runtime replaces.
-  X.seen |= X.kind != External::Unknown && X.kind != External::None && X.kind != External::Copies;
+  X.visible |= X.kind != External::Unknown && X.kind != External::None && X.kind != External::Copies;
 }
 
 // The text of inline assembly without comments, as statements.
@@ -395,14 +391,14 @@ External Externals::inlineAsm(const CallBase &CB) {
     // A locked instruction is a full fence. It may work on a dummy at the top
     // of the stack.
     bool dummy = locked && !pointers && S.contains("sp)");
-    bool fence = named(S, {"mfence", "dmb ish", "dmb sy"});
+    bool fence = isOneOf(S, {"mfence", "dmb ish", "dmb sy"});
     if (locked || fence) X.sync = External::Fence;
     else if (S == "sfence" && !X.sync) X.sync = External::StoreFence;
-    if (fence || dummy || !memory || named(S, {"sfence", "lfence", "pause", "yield", "nop", "rep", "rep nop"})) continue;
+    if (fence || dummy || !memory || isOneOf(S, {"sfence", "lfence", "pause", "yield", "nop", "rep", "rep nop"})) continue;
     X.effectsKnown = false;
     X.kind = External::Unknown;
   }
-  X.seen = X.effectsKnown;
+  X.visible = X.effectsKnown;
   return X;
 }
 

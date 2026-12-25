@@ -10,7 +10,7 @@
 
 namespace adbg {
 
-// Whether the function is in a system header.
+// Whether S is in a system header.
 bool inSystemHeader(const llvm::DIScope &S);
 
 // The source name of a stack slot, or "" for compiler temporaries. Needs

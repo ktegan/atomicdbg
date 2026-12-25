@@ -24,15 +24,35 @@ std::string variableName(const AllocaInst &A) {
   return N.str();
 }
 
+struct NamedField { StructType *type; uint64_t index; };
+
+// The struct field that G computes the address of, if G has a name for it.
+static std::optional<NamedField> namedField(const GetElementPtrInst &G) {
+  auto *ST = dyn_cast<StructType>(G.getSourceElementType());
+  auto *Idx = G.getNumIndices() == 2 ? dyn_cast<ConstantInt>(G.getOperand(2)) : nullptr;
+  if (!ST || !Idx || !G.hasName() || G.getName().contains('.')) return {};
+  return NamedField{ST, Idx->getZExtValue()};
+}
+
+// The only store to A, or null.
+static const StoreInst *onlyStore(const AllocaInst &A) {
+  const StoreInst *Only = nullptr;
+  for (const User *U : A.users())
+    if (auto *S = dyn_cast<StoreInst>(U); S && S->getPointerOperand() == &A) {
+      if (Only) return nullptr;
+      Only = S;
+    }
+  return Only;
+}
+
 // LLVM makes value names unique per function ("mWritePos3"). The shortest
 // name given to any GEP of the same field is the source name.
 SourceNames::SourceNames(Module &M) : DL(M.getDataLayout()) {
   for (Function &F : M)
     for (Instruction &I : instructions(F))
       if (auto *G = dyn_cast<GetElementPtrInst>(&I))
-        if (auto *Idx = G->getNumIndices() == 2 ? dyn_cast<ConstantInt>(G->getOperand(2)) : nullptr;
-            Idx && isa<StructType>(G->getSourceElementType()) && G->hasName() && !G->getName().contains('.')) {
-          StringRef &N = FieldNames[{G->getSourceElementType(), Idx->getZExtValue()}];
+        if (auto F = namedField(*G)) {
+          StringRef &N = FieldNames[{F->type, F->index}];
           if (N.empty() || G->getName().size() < N.size()) N = G->getName();
         }
 }
@@ -63,26 +83,18 @@ static bool insideAtomic(const GetElementPtrInst &G, const StructType &ST) {
 std::optional<SourceNames::Field> SourceNames::field(const Instruction &I, Value *P, const DominatorTree &DT) const {
   for (int depth = 0; depth < 16; ++depth) {
     if (auto *G = dyn_cast<GetElementPtrInst>(P)) {
-      auto *ST = dyn_cast<StructType>(G->getSourceElementType());
-      auto *Idx = G->getNumIndices() == 2 ? dyn_cast<ConstantInt>(G->getOperand(2)) : nullptr;
-      if (ST && Idx && G->hasName() && !G->getName().contains('.') && DT.dominates(G, &I) && !insideAtomic(*G, *ST)) {
-        std::string N = FieldNames.lookup({ST, Idx->getZExtValue()}).str();
+      if (auto F = namedField(*G); F && DT.dominates(G, &I) && !insideAtomic(*G, *F->type)) {
+        std::string N = FieldNames.lookup({F->type, F->index}).str();
         if (auto *A = dyn_cast<AllocaInst>(G->getPointerOperand()))
           if (std::string V = variableName(*A); !V.empty()) N = V + "." + N;
-        Type *FT = ST->getElementType(Idx->getZExtValue());
-        return Field{G, DL.getTypeAllocSize(FT), N};
+        return Field{G, DL.getTypeAllocSize(F->type->getElementType(F->index)), N};
       }
       P = G->getPointerOperand();
     } else if (auto *L = dyn_cast<LoadInst>(P)) {
       auto *A = dyn_cast<AllocaInst>(L->getPointerOperand());
-      StoreInst *Only = nullptr;
-      for (User *U : A ? A->users() : L->users()) {
-        auto *S = dyn_cast<StoreInst>(U);
-        if (!A || (S && S->getPointerOperand() == A && Only)) return {};
-        if (S && S->getPointerOperand() == A) Only = S;
-      }
-      if (!Only) return {};
-      P = Only->getValueOperand();
+      const StoreInst *S = A ? onlyStore(*A) : nullptr;
+      if (!S) return {};
+      P = const_cast<Value *>(S->getValueOperand());
     } else {
       return {};
     }
