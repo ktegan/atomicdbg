@@ -23,6 +23,10 @@ struct Site {
   unsigned offset = 0, length = 0;
   bool implicit = false;           // no order is written: seq_cst
   bool editable = false;           // the order is written here by name: at offset, with length
+  // Offsets in the file, or -1 if there is none. A macro has none.
+  int begin = -1, end = -1;        // the operation
+  int before = -1, after = -1;     // where a statement can go that runs right before or after its statement
+  bool hasValue = false;           // the operation is no void expression
 };
 
 struct CollectOptions {

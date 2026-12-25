@@ -482,6 +482,28 @@ def binary_takes_a_program():
     return ok, out + out2
 
 
+def strengthen_cases():
+    # {test: the changed lines}, None if there is nothing to change. adbg check then confirms the changed file.
+    f = FIX / "strengthen" / "cases.cpp"
+    fence = "std::atomic_thread_fence(std::memory_order_%s)"
+    want = {"publish": ["flag.store(1, memory_order_release);", "if (flag.load(memory_order_acquire)) ADBG_ASSERT(data.load(RLX) == 1);"],
+            "seqlock": [fence % "release" + ";", f"}} while (({fence % 'acquire'}, seq.load(memory_order_relaxed)) != s);"],
+            "one_statement": [fence % "release" + ";", f"int x = a.load(RLX), s = ({fence % 'acquire'}, seq.load(memory_order_relaxed));"],
+            "macro_orders": [fence % "release" + ";", fence % "acquire" + ";"],
+            "exchanges": ["both([&] { x.exchange(1, memory_order_seq_cst); r = y.load(memory_order_seq_cst); },",
+                          "[&] { y.exchange(1, memory_order_seq_cst); s = x.load(memory_order_seq_cst); });"],
+            "correct": None, "store_buffering": None}
+    bad = []
+    for test, lines in want.items():
+        rc, out = adbg("strengthen", f, "--test", test)
+        m = re.search(r"^strengthened sources: (.*)$", out, re.M)
+        old = f.read_text().splitlines()
+        changed = [l.strip() for l in pathlib.Path(m[1], f.name).read_text().splitlines() if l not in old] if m else None
+        if changed != lines or rc != (test == "store_buffering"): bad.append(f"{test}: {changed}\n{out}")
+        elif m and adbg("check", pathlib.Path(m[1], f.name), "--test", test, "--model", "aarch64")[0]: bad.append(f"{test}: the result fails")
+    return not bad, "\n".join(bad)
+
+
 def uninstrumented_warning():
     # The relaxed publish runs in code built without the pass: adbg must say so.
     d = FIX / "extlib"
@@ -1242,7 +1264,7 @@ ADBG_TEST(second_block) { { int n = 1; std::thread t([&] { n = 2; }); t.join(); 
         return re.findall(r"data race on (\S+):", out) == ["data", "value", "n"], out
 
 
-CASES = [binary_tests, binary_checks_the_compiled_order, binary_takes_a_program, analysis_hidden_flow, unusual_calls, source_names,
+CASES = [strengthen_cases, binary_tests, binary_checks_the_compiled_order, binary_takes_a_program, analysis_hidden_flow, unusual_calls, source_names,
          weaken_same_test_name, weaken_keeps_edits, random_has_no_bound, max_execs_with_time, observe_same_name,
          checkpoint_keeps_the_clock, json_is_utf8, wrong_arguments, stress_unusual_ends, stress_ends_with_adbg,
          analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,

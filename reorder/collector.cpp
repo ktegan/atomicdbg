@@ -2,6 +2,7 @@
 
 #include "locations.h"
 
+#include "clang/AST/ParentMapContext.h"
 #include "clang/Analysis/CFG.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Lex/Lexer.h"
@@ -360,12 +361,62 @@ private:
     if (o.kind == Kind::Store) o.acq = false;
   }
 
+  // The offset of a place in the file that the site is in, or -1.
+  int offsetIn(const Site &s, SourceLocation L) {
+    return L.isFileID() && SM.getFilename(L) == s.file ? (int)SM.getFileOffset(L) : -1;
+  }
+
+  // Whether S runs calls or atomic operations outside of the operation Op.
+  static bool runsMore(const Stmt *S, const Expr *Op) {
+    if (!S || S == Op) return false;
+    if (isa<CallExpr, AtomicExpr>(S)) return true;
+    if (auto *New = dyn_cast<CXXConstructExpr>(S); New && !New->getConstructor()->isTrivial()) return true;
+    return llvm::any_of(S->children(), [&](const Stmt *C) { return runsMore(C, Op); });
+  }
+
+  // Sets where the operation is, and where statements can go around it.
+  void setPlace(Site &s, const Expr *Call) {
+    auto past = [&](SourceLocation L) { return L.isFileID() ? Lexer::getLocForEndOfToken(L, 0, SM, Ctx.getLangOpts()) : L; };
+    s.begin = offsetIn(s, Call->getBeginLoc());
+    s.end = offsetIn(s, past(Call->getEndLoc()));
+    if (s.begin < 0 || s.end < 0) s.begin = s.end = -1;
+    s.hasValue = !Call->getType()->isVoidType();
+    // Up to the statement in a block. It must run the operation exactly once, and nothing that the new statement
+    // would have to go between.
+    const Stmt *Condition = nullptr;
+    DynTypedNode N = DynTypedNode::create(*static_cast<const Stmt *>(Call));
+    while (s.begin >= 0) {
+      auto Parents = Ctx.getParents(N);
+      if (Parents.size() != 1) return;
+      const DynTypedNode P = Parents[0];
+      const Stmt *Child = N.get<Stmt>();
+      if (P.get<CompoundStmt>()) {
+        if (!Child || runsMore(Condition ? Condition : Child, Call)) return;
+        s.before = offsetIn(s, Child->getBeginLoc());
+        if (isa<Expr>(Child))
+          s.after = offsetIn(s, Lexer::findLocationAfterToken(Child->getEndLoc(), tok::semi, SM, Ctx.getLangOpts(), false));
+        else if (isa<DeclStmt>(Child)) s.after = offsetIn(s, past(Child->getEndLoc()));
+        return;
+      }
+      if (auto *If = P.get<IfStmt>()) {
+        if (If->getCond() != Child || If->isConstexpr() || If->hasInitStorage()) return;
+        Condition = Child;
+      } else if (auto *B = P.get<BinaryOperator>()) {
+        if (B->isCommaOp() || (B->isLogicalOp() && B->getLHS() != Child)) return;
+      } else if (auto *St = P.get<Stmt>()) {
+        if (isa<AbstractConditionalOperator, LambdaExpr>(St) || !(isa<Expr>(St) || isa<DeclStmt>(St) || isa<ReturnStmt>(St))) return;
+      } else if (!P.get<VarDecl>()) return;
+      N = P;
+    }
+  }
+
   // Sites in inlined bodies are recorded when that function itself is analysed.
   void recordSite(Site s, const Expr *Call) {
     if (Stack.size() != 1) return;
     SourceLocation L = SM.getExpansionLoc(Call->getExprLoc());
     s.callLine = SM.getExpansionLineNumber(L);
     s.callCol = SM.getExpansionColumnNumber(L);
+    setPlace(s, Call);
     Sites.push_back(std::move(s));
   }
 

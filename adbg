@@ -4,6 +4,7 @@
   adbg check   FILE...   build an instrumented test binary and explore it
   adbg reorder FILE      show which operations may be reordered within each function
   adbg weaken  FILE...   find the weakest memory orders for which the tests still pass
+  adbg strengthen FILE...  find changes that cost nothing on x86 and make the tests pass on weaker hardware
   adbg explain FILE...   explain a failing execution by the C++ rules, and what would forbid it
   adbg stress  FILE...   run the tests natively, optimized, many times on this machine
   adbg binary  FILE...   check the compiled machine code of the tests, on all x86 executions
@@ -16,6 +17,7 @@ import argparse, json, os, pathlib, signal, subprocess, sys, tempfile
 
 from driver import runner
 from driver.binary import binary
+from driver.strengthen import strengthen
 from driver.stress import stress
 from driver.toolchain import BUILD, ROOT, Compiler, build_tool, compile_test, reorder_command
 from driver.weaken import weaken
@@ -159,6 +161,14 @@ def main():
     p.add_argument("--write", action="store_true",
                    help="apply the result to the sources, except changes that make no difference on this machine")
     add_test_options(p)
+    add_compile_options(p)
+
+    p = command("strengthen", strengthen, "find changes that cost nothing on x86 and make the tests pass on weaker hardware")
+    p.add_argument("files", nargs="+", help="test file(s)")
+    p.add_argument("--target", action="append", help="file to change (default: the test files)")
+    p.add_argument("--write", action="store_true", help="apply the result to the sources")
+    add_test_options(p)
+    p.set_defaults(model="aarch64")
     add_compile_options(p)
 
     p = command("explain", cmd_explain, "explain a failing execution (or a report from check --json)")

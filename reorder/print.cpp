@@ -128,6 +128,7 @@ llvm::json::Value sitesJson(const std::vector<Site> &sites) {
     a.push_back(llvm::json::Object{{"file", s.file}, {"line", s.line}, {"offset", (int64_t)s.offset},
                                    {"length", (int64_t)s.length}, {"kind", name(s.kind)}, {"order", s.order}, {"prefix", s.prefix},
                                    {"implicit", s.implicit}, {"editable", s.editable}, {"text", s.text},
-                                   {"call_line", s.callLine}, {"call_col", s.callCol}});
+                                   {"call_line", s.callLine}, {"call_col", s.callCol}, {"begin", s.begin}, {"end", s.end},
+                                   {"before", s.before}, {"after", s.after}, {"has_value", s.hasValue}});
   return llvm::json::Object{{"sites", std::move(a)}};
 }

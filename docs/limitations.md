@@ -194,6 +194,19 @@ as a non-aggregate, `struct D : B { char c; };`). Copying the base part of such
 an object then counts as an access to that member, and may be reported as a
 race on it.
 
+## `adbg strengthen`
+- It runs on x86-64 only, and knows only what is free there.
+- **The result is one set of changes** from which no single change can go. Other
+  sets may work too, and may be nicer to read.
+- **Where a fence can go.** It tries an acquire fence before each load, and a
+  release fence after each store. If the order comes from a macro, constant or
+  parameter, it also tries the other side. An operation whose value is used
+  inside a larger expression gets no fence after it. Operations in macros get
+  none.
+- **A free change can still slow the code down a little.** It can keep the
+  compiler from moving other operations. The command prints how the compiled
+  code changes.
+
 ## `adbg reorder`
 - **Locations** are identified by declaration: the variable and member path,
   with `p->f` and `(*p).f` the same. Different pointers are assumed not to

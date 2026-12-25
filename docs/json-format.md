@@ -114,4 +114,7 @@ Fields of each entry in `ops[]`:
 
 `adbg-reorder --sites FILE -- ARGS` prints `{"sites": [...]}` instead. It lists
 each `memory_order` argument with `{file, line, offset, length, kind, order,
-implicit, text}`. `adbg weaken` uses it to rewrite orders.
+implicit, text}`. `begin` and `end` are the operation's offsets in the file.
+`before` and `after` are where a statement can go that runs right before or
+after it. They are -1 if there is no such place, as in the condition of a loop.
+`adbg weaken` and `adbg strengthen` use this to change the sources.

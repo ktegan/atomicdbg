@@ -6,17 +6,26 @@ from driver.toolchain import CC, CXX, ROOT, Compiler, is_c, is_source, usage
 
 
 def binary(args):
-    try:
-        import capstone, unicorn
-    except ImportError as e:
-        sys.exit(f"adbg: adbg binary needs the Python packages unicorn and capstone: pip install unicorn capstone  ({e})")
-    if platform.machine() != "x86_64" or sys.platform != "linux": sys.exit("adbg: adbg binary needs Linux on x86-64")
+    if why := unavailable(): sys.exit(f"adbg: {why}")
     if args.time <= 0: usage("--time must be positive")
     with tempfile.TemporaryDirectory() as tmp:
         program = os.path.realpath(args.files[0])
-        if len(args.files) > 1 or is_source(program) or not is_program(program): program = build(args, tmp)
+        if len(args.files) > 1 or is_source(program) or not is_program(program): program = build(args.files, Compiler.of(args), args.opt, tmp)
         elif args.cxxflags or args.define or args.include: usage("compiler flags have no effect on a finished program")
-        return check(program, args)
+        results = run_tests(program, args.test, args.time)
+    if args.results:
+        with open(args.results, "a") as f: f.writelines(json.dumps(r) + "\n" for r in results)
+    return 0 if all(r["result"] == "pass" for r in results) else 1
+
+
+def unavailable():
+    """Why adbg binary cannot run here, or ""."""
+    if platform.machine() != "x86_64" or sys.platform != "linux": return "adbg binary needs Linux on x86-64"
+    try:
+        import capstone, unicorn
+    except ImportError as e:
+        return f"adbg binary needs the Python packages unicorn and capstone: pip install unicorn capstone  ({e})"
+    return ""
 
 
 def is_program(file):
@@ -24,42 +33,42 @@ def is_program(file):
     return head[:4] == b"\x7fELF" and head[16] in (2, 3) and not re.search(r"\.so(\.|$)", file)
 
 
-def build(args, tmp):
+def build(files, compiler, opt, tmp):
     """Builds the tests with the user's compiler and flags. Only -g is added, which does not change the code."""
-    compiler, commands, inputs = Compiler.of(args), {}, []
-    for i, f in enumerate(pathlib.Path(f).resolve() for f in args.files):
+    commands, inputs = {}, []
+    for i, f in enumerate(pathlib.Path(f).resolve() for f in files):
         inputs.append(f"{tmp}/{i}.o" if is_source(f) else str(f))
-        if is_source(f): commands[inputs[-1]] = compiler.command(f, args.opt, "-g", "-pthread", "-DADBG_STRESS")
+        if is_source(f): commands[inputs[-1]] = compiler.command(f, opt, "-g", "-pthread", "-DADBG_STRESS")
     start, program = f"{tmp}/start.o", f"{tmp}/test"
     commands[start] = [CC, "-O1", str(ROOT / "runtime/binary.c")]
     for out, command in commands.items():
         if subprocess.run([*command, "-c", "-o", out]).returncode: sys.exit("adbg: compilation failed")
-    if subprocess.run([CXX, args.opt, "-g", "-pthread", *inputs, start, *args.cxxflags, "-o", program]).returncode: sys.exit("adbg: link failed")
-    print("built with: " + " ".join([CC if all(map(is_c, args.files)) else CXX, args.opt, *(f"-D{d}" for d in args.define), *args.cxxflags]))
+    if subprocess.run([CXX, opt, "-g", "-pthread", *inputs, start, *compiler.cxxflags, "-o", program]).returncode: sys.exit("adbg: link failed")
+    print("built with: " + " ".join([CC if all(map(is_c, files)) else CXX, opt, *(f"-D{d}" for d in compiler.define), *compiler.cxxflags]))
     return program
 
 
-def check(program, args):
+def run_tests(program, only, limit):
+    """Checks the program's tests, or one of them, for `limit` seconds each. Prints and returns their results."""
     from binary.process import NoVerdict
     data = pathlib.Path(program).read_bytes()
     made_by = subprocess.run(["readelf", "-p", ".comment", program], capture_output=True, text=True).stdout
     made_by = ", ".join(dict.fromkeys(re.findall(r"\]\s+(.*)", made_by))) or "unknown"
     print(f"program: sha256 {hashlib.sha256(data).hexdigest()[:16]}, compilers: {made_by}", flush=True)
     listed = subprocess.run([program, "--list"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    tests = [t for t in listed.stdout.split() if args.test in (None, t)]
-    if listed.returncode or b"adbg_binary_start" not in data: sys.exit("adbg: this program is not linked with runtime/binary.c")
-    if not tests: usage(f"no test {args.test}" if args.test else "no tests")
-    ok = True
+    if listed.returncode or b"adbg_binary_start" not in data:
+        sys.exit("adbg: this program is not linked with runtime/binary.c, or is stripped")
+    tests = [t for t in listed.stdout.split() if only in (None, t)]
+    if not tests: usage(f"no test {only}" if only else "no tests")
+    results = []
     for test in tests:
         try:
-            result = run_test(program, test, args.time)
+            result = run_test(program, test, limit)
         except NoVerdict as e:
             print(f"INCOMPLETE  {test}  nothing was checked: {e}", flush=True)
             result = {"result": "incomplete", "message": str(e), "complete": False, "outcomes": []}
-        ok &= result["result"] == "pass"
-        if args.results:
-            with open(args.results, "a") as f: f.write(json.dumps({"test": test, **result}) + "\n")
-    return 0 if ok else 1
+        results.append({"test": test, **result})
+    return results
 
 
 def run_test(program, test, limit):
