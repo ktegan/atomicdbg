@@ -309,3 +309,48 @@ from clang's CFG. The bodies of called functions are inlined.
 - In a loop, it also compares operations across iterations, including an
   operation with itself.
 - It does not compare operations in different branches.
+
+## Compiled programs (`binary/`)
+
+`adbg binary` follows Xavier: Abhijith Ananth Bharadwaj,
+[Explicit-State Model Checking of Concurrent x86-64 Assembly](https://www.ssrg.ece.vt.edu/theses/Bharadwaj_AA_T_2020.pdf),
+MSc thesis, Virginia Tech, 2020. These ideas are from it:
+- The compiled program is emulated, one instruction at a time.
+- Each thread has a store buffer that holds bytes. "The oldest store reaches
+  memory" is a step of its own, which the search schedules.
+- Only loads, those steps, and instructions that empty the buffer need a
+  scheduling choice, and only if they touch shared memory.
+- Functions that start and join threads, and futex calls, are replaced by
+  models.
+
+These parts differ from Xavier:
+- **Start.** The program runs natively up to the test, and stops itself there.
+  Its memory is then copied into the emulator. So dynamic libraries and
+  constructors need no model.
+- **Library code.** Mutexes, condition variables and semaphores are not
+  modelled. glibc's own code runs, down to its futex calls.
+- **Repeated states.** Xavier reduces the search by the order of dependent
+  steps. `adbg binary` instead explores each state once: the registers,
+  buffers, memory and freed blocks. That also makes loops finite, and finds
+  livelocks: states from which no execution ends.
+- **Shared memory.** A word is shared if one thread writes it, another uses it,
+  and no thread start or join orders the two. The search begins with no shared
+  words. When it finds a new one, it begins again.
+
+The store buffers are those of x86-TSO (Owens, Sarkar and Sewell,
+[A better x86 memory model](https://www.cl.cam.ac.uk/~pes20/weakmemory/x86tso-paper.tphols.pdf), 2009):
+- Stores reach memory in program order. A load takes each byte from the
+  thread's newest buffered store to it, or else from memory.
+- `LOCK` instructions, `XCHG` with memory, `MFENCE` and system calls wait until
+  the buffer is empty.
+- An access that crosses an 8-byte boundary is split there. The parts of a load
+  may be read in any order.
+
+| file | what it does |
+|---|---|
+| `runtime/binary.c` | the main program, which stops itself before the test |
+| `binary/process.py` | copies the stopped process, and reads its symbols |
+| `binary/emulator.py` | runs instructions in Unicorn, and reports their memory accesses |
+| `binary/models.py` | threads, the heap and system calls |
+| `binary/search.py` | the store buffers and the search |
+| `driver/binary.py` | builds the tests, and prints the results |

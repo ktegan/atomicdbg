@@ -96,6 +96,8 @@ rule.
 | check | tests | result |
 |---|---|---|
 | `compiler_diff.py` (clang -O2 assembly on herd7's models), RMW corpus | 2033 × aarch64, riscv, x86 | 0 states outside atomicdbg's |
+| `binary_diff.py` (`adbg binary` against herd7's x86 model) | 1043 assembly tests of up to 6 edges and 4 threads, 6434 outcomes | all equal |
+| `binary_diff.py` on the main and RMW corpora, GCC and clang, `-O0` and `-O2` | 500 tests × 4 builds | 0 outcomes outside `--model x86` |
 | `compiler_diff.py`, main corpus | 4768 × aarch64 (v8.0 and v8.1 LSE), riscv, x86; 4745–4748 compiled and run per target | 0 states outside atomicdbg's |
 | `hw_run.py` (litmus7 on this x86 machine), main corpus | 4749 tests, 5374M iterations | 0 states outside atomicdbg's; 2645 allowed states not seen |
 | `hw_run.py`, generated part of the main corpus, at 0205558 | 4699 tests, 5182M iterations | 0 states outside atomicdbg's; 3042 allowed states not seen |

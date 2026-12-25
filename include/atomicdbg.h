@@ -3,8 +3,9 @@
 // Production code may include this header. Without -DATOMICDBG the macros do
 // nothing and do not evaluate their arguments, and ADBG_TEST defines an unused
 // function.
-// With -DADBG_STRESS (adbg stress) they register tests, and record assertions
-// and outcomes for native runs (runtime/stress.c).
+// With -DADBG_STRESS (adbg stress and adbg binary) they register tests, and
+// record assertions and outcomes (runtime/stress.c, runtime/binary.c). A racy
+// scope then does nothing, so that the compiler sees the code as in production.
 #pragma once
 
 #define ADBG_STR2(x) #x
@@ -73,38 +74,40 @@ template <class T> long long observed(T v) { return (long long)v; }
 long long observed(float) = delete;
 long long observed(double) = delete;
 long long observed(long double) = delete;
+} // namespace adbg
+#endif
+#else
+#define ADBG_TEST(name) __attribute__((unused)) static void name(void)
+#define ADBG_ASSERT(...) ((void)0)
+#define ADBG_REACHABLE(cond, name) ((void)0)
+#define ADBG_OBSERVE(name, value) ((void)0)
+#endif
 
+#ifdef __cplusplus
+namespace adbg {
 // ADBG_RACY_SCOPE(); marks the rest of the enclosing block as a RacyScope.
 // Accesses made while a RacyScope is alive are deliberate races, such as a
 // seqlock's payload copy. They are modelled as relaxed atomic accesses of
 // aligned units (--granule bytes, default 8), like P1478
 // atomic_load_per_byte_memcpy. Stale and torn values are then explored, not
 // reported as undefined behaviour.
+#ifdef ATOMICDBG
 struct RacyScope {
   RacyScope() { __adbg_racy(1); }
   ~RacyScope() { __adbg_racy(0); }
   RacyScope(const RacyScope &) = delete;
   RacyScope &operator=(const RacyScope &) = delete;
 };
-} // namespace adbg
 #else
+struct [[maybe_unused]] RacyScope {};
+#endif
+} // namespace adbg
+#elif defined(ATOMICDBG)
 __attribute__((unused)) static void __adbg_racy_leave(int *unused) { __adbg_racy(*unused); }
 #define ADBG_RACY_SCOPE() \
   __attribute__((cleanup(__adbg_racy_leave))) int ADBG_CAT(adbg_racy_, __LINE__) = (__adbg_racy(1), 0)
-#endif
-
-#else
-#ifdef __cplusplus
-namespace adbg {
-struct [[maybe_unused]] RacyScope {};
-} // namespace adbg
 #else
 #define ADBG_RACY_SCOPE() ((void)0)
-#endif
-#define ADBG_TEST(name) __attribute__((unused)) static void name(void)
-#define ADBG_ASSERT(...) ((void)0)
-#define ADBG_REACHABLE(cond, name) ((void)0)
-#define ADBG_OBSERVE(name, value) ((void)0)
 #endif
 
 #define ADBG_CAT2(a, b) a##b

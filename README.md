@@ -54,6 +54,7 @@ PASS  publish  2 executions (exhaustive up to 2 preemptions)
 | [`adbg weaken`](#adbg-weaken) | Finds weaker memory orders for which the tests still pass, and shows what each saves on this machine |
 | [`adbg reorder`](#adbg-reorder) | Shows which memory operations of a function may be reordered, without running it |
 | [`adbg stress`](#adbg-stress) | Runs the tests natively many times. It can show a bug, but not that there is none |
+| [`adbg binary`](#adbg-binary) | Checks the machine code that your compiler made of the tests, on every execution that x86 allows |
 
 All of them print text. `check` and `reorder` also write JSON
 ([formats](docs/json-format.md)), and `ui/render.py` turns that into an HTML
@@ -232,6 +233,34 @@ It builds the tests with optimization and without instrumentation, and runs
 them on this machine. It prints how often each outcome came up. `--tsan` adds
 ThreadSanitizer.
 
+## `adbg binary`
+
+```sh
+pip install unicorn capstone      # in a virtual environment, if your system asks for one
+./adbg binary examples/spsc_test.cpp
+ADBG_CXX=g++ ./adbg binary examples/spsc_test.cpp --opt=-O3 --cxxflags -flto
+```
+
+`adbg check --model x86` asks whether the source is correct with any compiler.
+`adbg binary` asks whether the finished program is correct on x86. It builds
+the tests with your compiler, linker and flags, and emulates the machine code
+with a store buffer per thread. A pass says "every execution on x86": loops and
+preemptions have no limit. The verdict holds for that program only. Another
+compiler, or another flag, may give another one.
+
+It can also check a program that you built yourself. Compile the tests with
+`-DADBG_STRESS -Iinclude`, link `runtime/binary.c`, and do not strip it:
+
+```sh
+./adbg binary ./my-tests
+```
+
+It needs Linux on x86-64. A test that does something it does not model, such as
+reading the clock, gets no verdict
+([limitations](docs/limitations.md#adbg-binary)). The design follows
+[Xavier](docs/how-it-works.md#compiled-programs-binary), a model checker for
+x86-64 programs.
+
 ## Limits
 
 - **A pass holds within the limits on its line**, such as 2 preemptions. Raise
@@ -259,6 +288,9 @@ atomicdbg is checked against independent references:
 - **Real hardware:** litmus7 runs the tests. atomicdbg must allow every outcome
   that the machine shows.
 - **GenMC**, on programs with loops.
+- **Machine code:** `adbg binary` must find exactly the outcomes of herd7's
+  x86 model, on about 1,000 assembly tests. For C++ tests built by GCC and
+  clang, `--model x86` must allow every outcome it finds.
 - **The standard's text:** a separate program checks every explored execution
   against rules written from it. It shares no code with the runtime.
 
@@ -270,8 +302,12 @@ atomicdbg is checked against independent references:
 An LLVM pass replaces every atomic, fence and shared plain access in the test
 with a call into a runtime. The runtime runs one thread at a time. It chooses
 which thread goes next and which write each load reads, and searches all
-choices depth-first. [How it works](docs/how-it-works.md) has the details.
+choices depth-first. `adbg binary` is separate: it emulates the compiled
+program. [How it works](docs/how-it-works.md) has the details.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). `adbg binary` uses
+[Unicorn](https://www.unicorn-engine.org) (GPL-2) and
+[Capstone](https://www.capstone-engine.org) (BSD). They are not part of
+atomicdbg, and you install them yourself.

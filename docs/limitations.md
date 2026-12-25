@@ -214,3 +214,26 @@ race on it.
   inlined is missed.
 - **Racy scopes** are treated as relaxed atomics, as in the runtime. A scope
   around a call covers the callee.
+
+## `adbg binary`
+- **The verdict holds for one program file.** The output has its hash and the
+  compilers that made it. The C library is this machine's. It is told that the
+  processor has no AVX, so it may choose other string functions than usual.
+- **No verdict.** The test is not checked, and the output says why, if it uses
+  AVX or x87 instructions, non-temporal stores, the clock, `pthread_exit`,
+  thread-specific data, or a system call other than plain futex waits and
+  wakes, sleeps and `write`. More than 32 threads give no verdict either.
+- **Data races are not reported.** Machine code does not show which accesses
+  are atomic. Use `adbg check` for them. A race that this compiler makes
+  harmful is found if an assertion notices it.
+- **Memory is not reused.** `malloc` never returns the same address twice. So
+  every use of freed memory is found, but an ABA problem that needs a reused
+  block is not.
+- **Timeouts** may expire at any moment, and sleeps take no time.
+- **Unaligned and 16-byte accesses** are split into 8-byte parts. Some
+  processors do more at once, so a failure that needs a torn SSE access may be
+  impossible on yours.
+- **Loops that count** without a limit have no end of new states. The search
+  then stops at `--time` (60 seconds for each test by default), and a pass says
+  "not exhaustive".
+- **States are compared by a 128-bit hash.**

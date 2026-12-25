@@ -8,6 +8,8 @@ answers a different question:
 | `herd_diff.py` | does atomicdbg find exactly the outcomes the model allows? | herd7 with `cat/rc11-cpp20.cat` (`--model rc11`) or `cat/cpp20-promising.cat` (`--model c++`) |
 | `herd_diff.py --arch A` | does the hardware model allow anything atomicdbg forbids? | herd7's aarch64 / x86 / riscv models, on the test compiled with the standard mappings (`mappings.py`) |
 | `compiler_diff.py --arch A` | does the code a real compiler emits allow anything atomicdbg forbids? | herd7's hardware models, on clang -O2's assembly for each thread |
+| `binary_diff.py` | does `adbg binary` find exactly the outcomes that x86 allows? | herd7's x86-TSO model, on assembly tests from diy7 |
+| `binary_diff.py DIR` | does a program built by GCC or clang ever show an outcome that `--model x86` forbids? | `adbg binary`, on C11 tests at `-O0` and `-O2` |
 | `bounds.py` | does `--model c++` lie between two published models? | the C++20 axioms (herd7, `cat/cpp20.cat`) above, IMM (GenMC `--imm`) below |
 | `check_graphs.py` | is every explored execution consistent? | `axioms.py`, written from [intro.races] and [atomics.order] |
 | `genmc_diff.py` | do verdicts on programs with loops agree? | GenMC (RC11, loops unbounded) |

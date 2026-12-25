@@ -424,6 +424,63 @@ ADBG_TEST(exits) {
         return rc == 0 and "PASS  exits  2000 runs" in out, out
 
 
+def binary_works():
+    """Whether adbg binary can run here: "", or the reason why not."""
+    if platform.machine() != "x86_64": return "adbg binary needs x86-64"
+    r = subprocess.run([sys.executable, "-c", "import capstone, unicorn"], capture_output=True)
+    return "the Python packages unicorn and capstone are not installed" if r.returncode else ""
+
+
+def run_binary(source, *args, env=None):
+    """({test: result}, output) of adbg binary."""
+    with tempfile.TemporaryDirectory(dir=TMP.name) as tmp:
+        rc, out = adbg("binary", source, "--results", f"{tmp}/r", *args, env=env)
+        found = pathlib.Path(tmp, "r")
+        return {r["test"]: r for r in map(json.loads, found.read_text().splitlines())} if found.exists() else {}, out
+
+
+def binary_tests():
+    # Each test in tests/binary/basic.cpp passes, over every execution, unless a comment expects otherwise.
+    if why := binary_works(): return True, f"  not checked: {why}"
+    source = ROOT / "tests" / "binary" / "basic.cpp"
+    text = source.read_text()
+    expected = lambda word: dict(re.findall(rf"^// {word} (\w+): (.*)$", text, re.M))
+    fails, no_verdict, outcomes = expected("expect"), expected("no verdict"), expected("outcomes")
+    found, out = run_binary(source)
+    bad = [] if found else [out]
+    for test in re.findall(r"ADBG_TEST\((\w+)\)", text):
+        r = found.get(test, {"result": "missing", "message": "", "complete": False, "outcomes": []})
+        want = "fail" if test in fails else "incomplete" if test in no_verdict else "pass"
+        ok = r["result"] == want and {**fails, **no_verdict}.get(test, "") in r["message"] and r["complete"] == (want == "pass")
+        if test in outcomes: ok &= sorted(o["r"] for o in r["outcomes"]) == sorted(map(int, outcomes[test].split()))
+        if not ok: bad.append(f"{test}: {r}")
+    if "never on x86" in out: bad.append(out)  # ADBG_REACHABLE
+    return not bad, "\n".join(bad)
+
+
+def binary_checks_the_compiled_order():
+    # GCC moves the plain store past the flag at -O2, and not at -O0. The source is the same.
+    if (why := binary_works()) or not shutil.which("g++"): return True, f"  not checked: {why or 'no g++'}"
+    source = ROOT / "tests" / "binary" / "compiled.cpp"
+    results = [run_binary(source, f"--opt={opt}", env={"ADBG_CXX": "g++"}) for opt in ("-O0", "-O2")]
+    return [r.get("plain_flag", {}).get("result") for r, _ in results] == ["pass", "fail"], "\n".join(out for _, out in results)
+
+
+def binary_takes_a_program():
+    # A program that the user built, also a static one. Without its symbols it gets no verdict.
+    if why := binary_works(): return True, f"  not checked: {why}"
+    with tempfile.TemporaryDirectory(dir=TMP.name) as tmp:
+        program, stripped = f"{tmp}/program", f"{tmp}/stripped"
+        subprocess.run([CC, "-c", ROOT / "runtime" / "binary.c", "-o", f"{tmp}/main.o"], check=True)
+        subprocess.run([CXX, "-std=c++20", "-O2", "-static", "-DADBG_STRESS", "-I", ROOT / "include", ROOT / "tests" / "binary" / "basic.cpp",
+                        f"{tmp}/main.o", "-o", program], check=True)
+        subprocess.run(["strip", program, "-o", stripped], check=True)
+        good, out = run_binary(program, "--test", "store_buffering")
+        none, out2 = run_binary(stripped, "--test", "store_buffering")
+    ok = good.get("store_buffering", {}).get("complete") and none.get("store_buffering", {}).get("result") != "pass"
+    return ok, out + out2
+
+
 def uninstrumented_warning():
     # The relaxed publish runs in code built without the pass: adbg must say so.
     d = FIX / "extlib"
@@ -1184,7 +1241,7 @@ ADBG_TEST(second_block) { { int n = 1; std::thread t([&] { n = 2; }); t.join(); 
         return re.findall(r"data race on (\S+):", out) == ["data", "value", "n"], out
 
 
-CASES = [analysis_hidden_flow, unusual_calls, source_names,
+CASES = [binary_tests, binary_checks_the_compiled_order, binary_takes_a_program, analysis_hidden_flow, unusual_calls, source_names,
          weaken_same_test_name, weaken_keeps_edits, random_has_no_bound, max_execs_with_time, observe_same_name,
          checkpoint_keeps_the_clock, json_is_utf8, wrong_arguments, stress_unusual_ends, stress_ends_with_adbg,
          analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
