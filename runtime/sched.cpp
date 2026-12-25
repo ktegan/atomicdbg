@@ -101,7 +101,7 @@ static int alternatives(Alt (&alts)[kMaxThreads]) {
 }
 
 // Only spinning threads remain: lets each go round again. It is a livelock once
-// pure spinners have reread all their locations and nothing changed. With a
+// pure spinners have repeated all their reads and nothing changed. With a
 // thread stopped at a failure, the others run only to keep the promises.
 // Spinners that change something then get kMaxContinued rounds.
 static void idleRound() {
@@ -254,7 +254,6 @@ bool spuriousWake(const void *obj) {
 void retryMaySucceed() {
   idleRounds = 0;
   self->spin.idle.clear();
-  self->spin.last.clear();
 }
 
 // If the change only restored the writer's earlier state, such as a guard

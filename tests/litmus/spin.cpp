@@ -1,7 +1,9 @@
 // What counts as a spin loop, and as one that repeats itself.
 #include "atomicdbg.h"
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <pthread.h>
 #include <thread>
 #include <vector>
@@ -77,13 +79,31 @@ ADBG_TEST(stack_filled) {
 }
 
 // After a spurious failure the loop reads more before it tries the CAS again.
-// expect rereads_before_the_retry: pass
+// expect rereads_before_the_retry: exhaustive
 // args rereads_before_the_retry: --spurious 3 --bound -1
 ADBG_TEST(rereads_before_the_retry) {
   atomic<int> head{0}, other[4] = {};
   int e = 0;
   while (!head.compare_exchange_weak(e, 1))
     for (auto &o : other) (void)o.load(), (void)o.load();
+}
+
+// The same after a spurious wakeup.
+// expect rereads_before_the_wait: exhaustive
+// args rereads_before_the_wait: --spurious 3 --bound -1
+ADBG_TEST(rereads_before_the_wait) {
+  atomic<int> other[4] = {};
+  mutex m;
+  condition_variable c;
+  bool ready = false;
+  thread t([&] { lock_guard g(m); ready = true; c.notify_one(); });
+  unique_lock l(m);
+  while (!ready) {
+    for (auto &o : other) (void)o.load(), (void)o.load();
+    c.wait(l);
+  }
+  l.unlock();
+  t.join();
 }
 
 // A loop that does not try the CAS again still counts as spinning.

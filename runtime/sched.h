@@ -41,8 +41,7 @@ bool othersFinished(); // all threads but the first have ended
 
 // Whether the current wait on obj returns spuriously: up to --spurious times in a row.
 bool spuriousWake(const void *obj);
-// An operation failed spuriously and is tried again: that is progress. The
-// reads before the retry do not count as repeated.
+// An operation failed spuriously and is tried again: that is progress.
 void retryMaySucceed();
 // Something changed that spinning threads may be waiting for. a: address of
 // the atomic write that changed it, if any. restorer: the writing thread, if

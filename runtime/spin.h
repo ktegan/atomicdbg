@@ -55,8 +55,8 @@ struct Spin {
   };
   std::unordered_map<const void *, Retry> spurious; // by weak CAS site or object waited on
 
-  uintptr_t addr = 0;          // location of the last pure spin read
-  std::vector<uintptr_t> idle; // locations spun on in idle rounds since the last progress
+  uint64_t place = 0;          // of the last pure spin read, a key of last
+  std::vector<uint64_t> idle;  // places spun on in idle rounds since the last progress
   int continued = 0;           // times in a row it was continued while spinning
   int freeReads = 0;           // spin reads left before it yields again
   uintptr_t writing = 0;       // location it spins on although it changes something on every pass
@@ -71,7 +71,7 @@ struct Spin {
     spinning = again && (!wrote || passes >= kWritePasses);
     if (spinning) {
       // Pure only without stale reads in between: after one, the loop still has newer values to see.
-      if (!wrote && r.at.locals == now.locals && r.nstale == nstale) kind = Pure, addr = a;
+      if (!wrote && r.at.locals == now.locals && r.nstale == nstale) kind = Pure, place = key(a, src);
       else if (freeReads > 0) --freeReads;
       else kind = Yield;
     }
@@ -103,11 +103,11 @@ struct Spin {
     earlier[nearlier++ % std::size(earlier)] = now.writes;
     return restored;
   }
-  // An idle round lets the thread go round again. Returns whether it spun on
-  // a location it had not spun on since the last progress.
+  // An idle round lets the thread go round again. Returns whether it spun at
+  // a place where it had not spun since the last progress.
   bool idleRound() {
-    bool fresh = kind == Pure && std::find(idle.begin(), idle.end(), addr) == idle.end();
-    if (fresh) idle.push_back(addr);
+    bool fresh = kind == Pure && std::find(idle.begin(), idle.end(), place) == idle.end();
+    if (fresh) idle.push_back(place);
     kind = None;
     return fresh;
   }
@@ -124,7 +124,7 @@ struct Spin {
   // The budgets left, which the thread's events do not show.
   uint64_t hash() const {
     uint64_t h = writing;
-    for (uintptr_t a : idle) h += mix(a, 3);
+    for (uint64_t p : idle) h += mix(p, 3);
     for (auto &[a, n] : stale)
       if (n) h += mix(a, n);
     for (auto &[k, r] : last)

@@ -17,7 +17,7 @@ The last run of each check:
 | `analysis_fuzz.py`, generated programs | e281cf0 | 2026-12-25 | 412 of 422 tests compared, no difference; 10 reached the limit on executions. 1,359 more at 1f6183f |
 | `analysis_fuzz.py`, planted bugs | e281cf0 | 2026-12-25 | all 9 caught |
 | `reorder_rules.py` | e281cf0 | 2026-12-24 | 9,728 pairs, none wrong: 5,522 ordered, 3,211 seen out of order, 323 not ordered but never seen out of order |
-| `sampled.py`, four models | af294cb | 2026-12-24 | 496 of 600 programs compared, `--random` finds nothing that the search misses; 98 searches were not exhaustive and 6 programs fail |
+| `sampled.py`, four models | 623b1d7 | 2026-12-25 | 250 of 320 programs compared, `--random` finds nothing that the search misses; 70 searches were not exhaustive. 496 of 600 more at af294cb |
 | `bounds.py` | 63767f7 | 2026-12-22 | no problem |
 | `hw_run.py`, generated part of the main corpus | 0205558 | 2026-12-21 | no state outside atomicdbg's |
 | `compiler_diff.py` | | 2026-12-16 | no state outside atomicdbg's |
