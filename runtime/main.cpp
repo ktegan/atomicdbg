@@ -27,12 +27,12 @@ static void fixLayout(int argc, char **argv) {
   for (int i = 1; i < argc; ++i) ck |= !strcmp(argv[i], "--checkpoint");
   int pers = personality(0xffffffff);
   const char *e = getenv("GLIBC_TUNABLES");
-  if (!e || !strstr(e, kNoTcache) || (ck && pers != -1 && !(pers & ADDR_NO_RANDOMIZE))) {
-    if (!e || !strstr(e, kNoTcache))
-      setenv("GLIBC_TUNABLES", (e && *e ? std::string(e) + ":" + kNoTcache : std::string(kNoTcache)).c_str(), 1);
-    if (ck && pers != -1) personality(pers | ADDR_NO_RANDOMIZE);
-    execv("/proc/self/exe", argv); // if it fails, run as it is
-  }
+  bool tcache = !e || !strstr(e, kNoTcache);
+  bool randomized = ck && pers != -1 && !(pers & ADDR_NO_RANDOMIZE);
+  if (!tcache && !randomized) return;
+  if (tcache) setenv("GLIBC_TUNABLES", (e && *e ? std::string(e) + ":" + kNoTcache : std::string(kNoTcache)).c_str(), 1);
+  if (randomized) personality(pers | ADDR_NO_RANDOMIZE);
+  execv("/proc/self/exe", argv); // if it fails, run as it is
 }
 
 int main(int argc, char **argv) {

@@ -18,9 +18,10 @@ uint32_t choose(uint32_t n, ChoiceKind kind) {
   if (i >= kMaxChoices) cutOff(CapChoices, "too many choices in one execution");
   Choice &c = S->choices[i];
   auto replayed = [i] { return i < S->prefixLen; };
-  // Later runs differ here if this choice is new, or replayed with alternatives left.
+  // A later run may differ here: leave a snapshot for it to start from.
   if (S->mode == Mode::Search && (!replayed() || c.idx + 1 < c.count)) leaveSnapshot(i);
-  if (replayed()) { // not as above in a run that starts from the snapshot
+  // Asked again: in a run that starts from the snapshot, prefixLen has changed.
+  if (replayed()) {
     idx = c.idx;
     if (c.count != n || c.kind != kind) {
       S->nondeterministic = true;

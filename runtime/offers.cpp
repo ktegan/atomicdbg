@@ -11,7 +11,7 @@ namespace adbg {
 struct Held { Loc *L; uint64_t v; int tid; };
 static std::vector<Held> heldVals;
 
-static bool takesPromises(const Loc &L) { return L.size <= (int)kMaxPromised; }
+static bool takesPromises(const Loc &L) { return L.size <= (int)kMaxPromisedBytes; }
 
 void noteValue(Loc &L, uint64_t v, int tid) {
   if (!O.cxx || runningAlone() || !takesPromises(L)) return;

@@ -15,6 +15,13 @@ void nameObject(uintptr_t a, uint64_t n, const char *name);
 std::pair<uintptr_t, uintptr_t> namedObject(uintptr_t a);
 // "symbol", "symbol+offset", or the address in hex.
 std::string symbolize(uintptr_t a);
+
+// A source place as the compiler pass writes it: "dir/file.cpp:12:5". A string
+// without two colons is all file.
+struct Src { std::string file; int line = 0, col = 0; };
+Src parseSrc(const char *s);
+// The path without its directories.
+std::string base(const std::string &path);
 // "dir/file.cpp:12:5" -> "file.cpp:12"
 std::string shortSrc(const char *src);
 

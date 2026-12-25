@@ -27,13 +27,8 @@ void initHbQuery() {
 
 static bool matches(const SourcePlace &h, const char *src) {
   if (h.line < 0 || !src) return false;
-  std::string s = src;
-  auto c2 = s.rfind(':');
-  if (c2 == std::string::npos) return false;
-  auto c1 = s.rfind(':', c2 - 1);
-  if (c1 == std::string::npos) return false;
-  if (atoi(s.c_str() + c1 + 1) != h.line) return false;
-  std::string f = s.substr(0, c1);
+  const auto [f, line, col] = parseSrc(src);
+  if (f == src || line != h.line) return false;
   // It names whole trailing path components: b.h matches dir/b.h, not ab.h.
   size_t n = h.file.size();
   return h.file.empty() || f == h.file ||

@@ -92,12 +92,12 @@ static int alternatives(Alt (&alts)[kMaxThreads]) {
   // A spinning thread yields. One that changes something may also go on.
   for (int i = 0; i < nthreads; ++i)
     if (mayRun(i) && T[i]->st == Runnable && T[i]->spin.kind == Spin::Yield && affordable(T[i]->spin.continued)) alts[n++] = {i, Alt::Spinner, true};
-  int before = n;
-  // A wait with a deadline may time out: for free if no thread can run.
-  bool free = !ready;
+  int nBeforeTimeouts = n;
+  // A wait with a deadline may time out: for free if no thread is ready.
   for (int i = 0; i < nthreads; ++i)
-    if (mayRun(i) && T[i]->st == Blocked && T[i]->wait.timed && (free || affordable(T[i]->timeouts))) alts[n++] = {i, Alt::Timeout, !free};
-  return ready || n > before ? n : 0;
+    if (mayRun(i) && T[i]->st == Blocked && T[i]->wait.timed && (!ready || affordable(T[i]->timeouts))) alts[n++] = {i, Alt::Timeout, ready};
+  // Only spinners are left: they go round again for free instead (idleRound).
+  return ready || n > nBeforeTimeouts ? n : 0;
 }
 
 // Only spinning threads remain: lets each go round again. It is a livelock once
@@ -119,9 +119,11 @@ static void idleRound() {
   if (!any || (pure && !fresh && ++idleRounds > kIdleRounds)) stuck();
 }
 
-// Discards the execution if its state was explored before. Looks once per new
-// event: without one it is the state recorded at the previous scheduling point
-// of this execution, or of the one whose choices it replays.
+// Discards the execution if its state was explored before. Only events change
+// the state, so it looks once per event: a second look would find this
+// execution's own record. It skips the replayed choices for the same reason:
+// earlier runs recorded those states. checkedTo skips what this execution
+// recorded before it stopped for a certification.
 static void checkState() {
   if (S->nevents == S->checkedAt) return;
   S->checkedAt = S->nevents;

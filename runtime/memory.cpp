@@ -66,17 +66,17 @@ uint64_t toVal(const void *p, uint64_t n) {
   std::string b((const char *)p, n);
   v = std::hash<std::string>()(b) | 1; // the same in every execution; 0 marks an empty slot in the shared table
   auto [it, fresh] = Blobs.try_emplace(v, b);
-  WideVal *w = n <= kMaxPromised ? wideSlot(v) : nullptr;
+  WideVal *w = n <= kMaxPromisedBytes ? wideSlot(v) : nullptr;
   if ((!fresh && it->second != b) || (w && w->key && memcmp(w->bytes, p, n)))
     fail(StError, nullptr, "hash collision between %lu-byte atomic values", (unsigned long)n);
   if (w && !w->key) memcpy(w->bytes, p, n), w->key = v;
-  if (!w && n <= kMaxPromised && O.cxx) S->capped |= CapWide;
+  if (!w && n <= kMaxPromisedBytes && O.cxx) S->capped |= CapWide;
   return v;
 }
 
 bool promisable(uint64_t v, uint64_t n) {
   if (n <= 8) return true;
-  WideVal *w = n <= kMaxPromised ? wideSlot(v) : nullptr;
+  WideVal *w = n <= kMaxPromisedBytes ? wideSlot(v) : nullptr;
   return w && w->key == v;
 }
 

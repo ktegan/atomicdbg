@@ -69,7 +69,8 @@ struct Start { int rtid; Thread::Point at; uint32_t mask; };
 // one earlier only if it could promise that store too (see EarlyStore).
 static const CertEntry &certified(const Promise &p, const Start &from, uint64_t lin) {
   const Loc &L = *p.L;
-  uint64_t key = mix(mix(mix(from.at.h, lin), from.rtid | (uint64_t)from.at.nev << 8 | (uint64_t)from.mask << 40), mix(mix(L.addr, L.size), p.val)) | 1;
+  uint64_t start = mix(mix(from.at.h, lin), from.rtid | (uint64_t)from.at.nev << 8 | (uint64_t)from.mask << 40);
+  uint64_t key = mix(start, mix(mix(L.addr, L.size), p.val)) | 1; // key 0 marks a free entry
   if (const CertEntry *c = findCert(key)) return *c;
   uint64_t like = mix(mix(L.addr, p.val), lin);
   for (uint32_t i = 0; i < S->nevents; ++i)
@@ -83,8 +84,8 @@ static const CertEntry &certified(const Promise &p, const Start &from, uint64_t 
   end(StCert, "a promise needs certification");
 }
 
-// Certifies p for thread u, from p's first read. If u was started after that
-// read, its ancestor that existed runs until it starts it.
+// Certifies p for thread u, from p's first read. If u did not exist yet, the
+// ancestor of u that did runs instead, until it starts u.
 static void certifyFor(Promise &p, int u) {
   const Reader &r = p.rd[0];
   int k = u;

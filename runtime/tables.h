@@ -25,7 +25,7 @@ void noteReach(const char *name, const char *src, bool hit);
 // The ADBG_OBSERVE values of an execution.
 void addOutcome(const Outcome &a);
 
-// The bytes of a value of 9 to kMaxPromised bytes, by its hash v (see toVal).
+// The bytes of a value of 9 to kMaxPromisedBytes bytes, by its hash v (see toVal).
 // The slot is free if its key is 0. Null: the table is full.
 WideVal *wideSlot(uint64_t v);
 

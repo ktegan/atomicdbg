@@ -169,7 +169,7 @@ void searchParallel(const Test &t, Search &r) {
       saveCheckpoint(t, r);
       continue;
     }
-    if (!nextRound(r)) { r.complete = true; return; }
+    if (!nextRound(r)) { r.boundComplete = true; return; }
     work().addWholeTree();
   }
 }

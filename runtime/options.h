@@ -29,7 +29,7 @@ struct Options {
   int promiseEvents = 0;     // --model c++: events an execution may run while a promise is open (0: any)
   bool promiseAnalysis = true; // --model c++: no promises at reads the analysis clears
   bool failIfNotSafe = false;  // --model c++: fail at a read the analysis does not cover
-  int spurious = 1;          // times in a row a compare_exchange_weak may fail spuriously
+  int spurious = 1;          // times in a row a weak CAS may fail, or a condition variable or futex wait may wake, spuriously
   int timeSec = 0;           // > 0: raise the preemption bound from 0 until this budget is spent
   int racyGranule = 8;       // bytes per independently-torn unit in racy scopes
   int timeoutSec = 10;
@@ -37,7 +37,7 @@ struct Options {
   std::string json;          // write JSON report here
   std::string results;       // append each test's result here, one JSON object per line
   std::string graphs;        // append each kept execution's graph here, one JSON object per line
-  std::string coverage;      // write source lines of executed atomic operations here
+  std::string coverage;      // append the source places of executed atomic operations here
   std::string test;          // only run this test
   int ntests = 0;            // tests this run checks
   bool quiet = false;

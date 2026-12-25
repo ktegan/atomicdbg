@@ -22,7 +22,7 @@ struct TestResult {
   std::string output;              // of a failure: what the execution printed
 
   // The bound of the verdict: the last one completed, or the one that failed.
-  int bound() const { return search.failed || search.done < 0 ? search.bound : search.done; }
+  int bound() const { return search.failed || search.doneBound < 0 ? search.bound : search.doneBound; }
 };
 
 void printResult(const TestResult &r);

@@ -74,7 +74,7 @@ struct Thread {
   // Happens-before.
   VC vc;
   VC pendAcq;             // clocks from relaxed reads, joined by an acquire fence
-  int pendRelEv = -1;
+  int pendRelEv = -1;     // the release that the last of those reads saw, for the trace
   VC fenceRel;            // clock at the last release fence, zero before one
   int fenceRelEv = -1;
   uint32_t clock() const { return vc.c[id]; }
@@ -110,8 +110,9 @@ struct Thread {
   // dep.c[j], through sb and rf from writes already made.
   VC dep;
   int lastInput = -1; // last event that may have brought in other threads' values (a read, lock, join...)
-  int clearedEv = -1; // first read the promise analysis cleared, or join of a thread with one: no other
-                      // thread reads what this thread writes later
+  // The first read that the promise analysis cleared, or join of a thread with
+  // one. No other thread reads what this thread writes after it.
+  int clearedEv = -1;
   // The start of an operation. Certifications replay to there.
   struct Point { uint32_t nch = 0, nev = 0; uint64_t h = 0; } op; // choices made, own events, hash of the choices
   bool branched = false; // made a choice since it was last certified (see recertify)

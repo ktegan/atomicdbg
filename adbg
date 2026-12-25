@@ -138,7 +138,7 @@ def main():
     p.add_argument("--results", metavar="FILE", help="append each test's result to FILE, one JSON object per line")
     p.add_argument("--graphs", metavar="FILE",
                    help="append each execution's graph to FILE, one JSON object per line (see validate/check_graphs.py)")
-    p.add_argument("--quiet", action="store_true", help="print no outcomes")
+    p.add_argument("--quiet", action="store_true", help="print no outcomes, and no trace of a failure")
     p.add_argument("--stats", action="store_true", help="count runs: executions, discarded runs by reason, certification runs")
     add_compile_options(p)
 

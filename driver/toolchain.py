@@ -101,17 +101,8 @@ def linked_files(flags):
     return [f for f in [*flags, *libs] if os.path.isfile(f)]
 
 
-def compile_test(files, compiler, opt, out_dir):
-    """Compiles test sources with instrumentation, and links them with the runtime. Returns the binary's path.
-    Other inputs (objects, libraries) are linked as they are.
-    The binary is reused while the commands, the files they read and the tool are unchanged."""
-    commands, inputs = {}, []
-    for f in files:
-        if is_source(f): commands[f] = compiler.command(f, "-g", opt, "-fno-discard-value-names", "-DATOMICDBG")
-        else:
-            inputs.append(f)
-            print(f"adbg: warning: {pathlib.Path(f).name} is not compiled by adbg, so it is uninstrumented: "
-                  "its atomics and memory accesses are invisible to the checker", file=sys.stderr)
+def cache_key(files, commands, inputs, compiler):
+    """Hash of all that a test binary depends on: the commands, the files they read, and the tool."""
     overlay = compiler.overlay.contents if compiler.overlay else {}
     mutant = os.environ.get("ADBG_ANALYSIS_MUTANT", "")  # a planted analysis bug (pass/Mutant.h)
     h = hashlib.sha1(repr((CXX, CC, [str(f) for f in files], mutant)).encode())
@@ -122,12 +113,12 @@ def compile_test(files, compiler, opt, out_dir):
             h.update(d.encode() + b"\0" + hashlib.sha1(overlay.get(os.path.abspath(d)) or pathlib.Path(d).read_bytes()).digest())
     for f in [PLUGIN, RUNTIME, *inputs, *linked_files(compiler.cxxflags)]:
         h.update(hashlib.sha1(pathlib.Path(f).read_bytes()).digest() if os.path.exists(f) else b"")
-    exe = out_dir / f"test-{h.hexdigest()[:12]}"
-    if exe.exists():
-        os.utime(exe)
-        return exe
-    evict(out_dir)
-    tmp = out_dir / f"{exe.name}.{os.getpid()}"
+    return h.hexdigest()[:12]
+
+
+def build_test(exe, files, commands, compiler):
+    """Compiles the sources with instrumentation, and links all files with the runtime."""
+    tmp = exe.with_name(f"{exe.name}.{os.getpid()}")
     objects = {f: f"{tmp}.{i}.o" for i, f in enumerate(commands)}
     build = lambda cmd: subprocess.run(cmd, capture_output=True, text=True)
     try:
@@ -144,6 +135,24 @@ def compile_test(files, compiler, opt, out_dir):
         os.replace(tmp, exe)  # atomic: concurrent runs never see a partial binary
     finally:
         for o in objects.values(): pathlib.Path(o).unlink(missing_ok=True)
+
+
+def compile_test(files, compiler, opt, out_dir):
+    """Makes the test binary for some sources. Returns its path.
+    Other inputs (objects, libraries) are linked as they are.
+    The binary is reused while the commands, the files they read and the tool are unchanged."""
+    commands, inputs = {}, []
+    for f in files:
+        if is_source(f): commands[f] = compiler.command(f, "-g", opt, "-fno-discard-value-names", "-DATOMICDBG")
+        else:
+            inputs.append(f)
+            print(f"adbg: warning: {pathlib.Path(f).name} is not compiled by adbg, so it is uninstrumented: "
+                  "its atomics and memory accesses are invisible to the checker", file=sys.stderr)
+    exe = out_dir / f"test-{cache_key(files, commands, inputs, compiler)}"
+    if exe.exists(): os.utime(exe)
+    else:
+        evict(out_dir)
+        build_test(exe, files, commands, compiler)
     return exe
 
 

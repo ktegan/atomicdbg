@@ -154,7 +154,7 @@ void end(Status st, const char *msg, const char *src) {
   // The report code below must not reach the runtime's interposed functions
   // (its function-local statics would run the scheduler).
   g_active = false;
-  if (!O.graphs.empty() && st != StDiscarded && st != StBound && st != StCert && S->mode != Mode::Certify) writeGraph();
+  if (!O.graphs.empty() && st != StDiscarded && st != StCutOff && st != StCert && S->mode != Mode::Certify) writeGraph();
   fflush(stdout);
   fflush(stderr);
   leave(st == StOk ? 0 : 1);
@@ -174,7 +174,7 @@ void discard(const char *why) { end(StDiscarded, why); }
 void cutOff(Cap limit, const char *fmt, ...) {
   S->capped |= limit;
   FORMAT(msg, fmt)
-  end(StBound, msg);
+  end(StCutOff, msg);
 }
 
 // Ends the execution with failure f, or drops it if --ignore says so.
@@ -277,7 +277,9 @@ static void onSignal(int sig) {
   }
   S->status = sig == SIGALRM ? StHang : StSignal;
   if (sig == SIGALRM)
-    snprintf(S->msg, sizeof S->msg, "execution did not finish within the timeout, after %lu operations (a thread may loop forever, or spin on a plain, non-atomic variable, or wait in a system call that is not modelled, such as read)", (unsigned long)S->steps);
+    snprintf(S->msg, sizeof S->msg, 
+             "execution did not finish within the timeout, after %lu operations (a thread may loop forever, or spin on a plain, "
+             "non-atomic variable, or wait in a system call that is not modelled, such as read)", (unsigned long)S->steps);
   else snprintf(S->msg, sizeof S->msg, "%s", strsignal(sig));
   S->failSrc = self ? self->lastSrc : nullptr;
   leave(1);

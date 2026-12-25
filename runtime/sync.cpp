@@ -1,4 +1,4 @@
-// Interposed locks, condition variables, semaphores, call_once and clocks.
+// Interposed locks, condition variables, semaphores and call_once.
 #include "access.h"
 #include "atomics.h"
 #include "choice.h"
@@ -11,11 +11,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdarg>
-#include <poll.h>
 #include <semaphore.h>
-#include <sys/select.h>
-#include <sys/time.h>
-#include <unistd.h>
 #include <unordered_map>
 
 namespace adbg {
@@ -77,10 +73,11 @@ static Released release(Obj o, uint64_t value = 0, bool shared = false) {
 // How long a call waits: not at all, until a time on a clock, or for ever.
 struct Patience {
   bool tryOnly = false;
-  const timespec *until = nullptr;
+  const timespec *deadline = nullptr;
   clockid_t clock = CLOCK_REALTIME;
 };
 constexpr Patience kForever, kTry{true};
+static Patience until(const timespec *abs, clockid_t clk = CLOCK_REALTIME) { return {false, abs, clk}; }
 
 // The current thread looks at o and learns how many are available.
 static void noteLook(Obj o, uint64_t available) {
@@ -89,14 +86,14 @@ static void noteLook(Obj o, uint64_t available) {
 
 // Whether a wait can use p's time and clock.
 static bool valid(const Patience &p) {
-  return !p.until || ((uint64_t)p.until->tv_nsec < 1000000000 && (p.clock == CLOCK_REALTIME || p.clock == CLOCK_MONOTONIC));
+  return !p.deadline || ((uint64_t)p.deadline->tv_nsec < 1000000000 && (p.clock == CLOCK_REALTIME || p.clock == CLOCK_MONOTONIC));
 }
 
 // o is taken: waits for a change. Returns 0, EBUSY, ETIMEDOUT or EINVAL.
 static int waitFor(Obj o, const Patience &p) {
   if (!valid(p)) return EINVAL;
   if (!p.tryOnly) {
-    bool timeout = blockUntil({.kind = WLock, .obj = o.p, .what = o.what, .clock = p.clock}, p.until);
+    bool timeout = blockUntil({.kind = WLock, .obj = o.p, .what = o.what, .clock = p.clock}, p.deadline);
     touch(o.p);
     if (!timeout) return 0;
   }
@@ -105,11 +102,11 @@ static int waitFor(Obj o, const Patience &p) {
 }
 
 // The object at p is created or destroyed: a plain write.
-static void renew(const void *p) { access((uintptr_t)p, 1, PlainWrite, self->lastSrc); }
+static void createOrDestroy(const void *p) { access((uintptr_t)p, 1, PlainWrite, self->lastSrc); }
 static void destroy(const void *p) {
   for (WaitKind k : {WLock, WCond})
     for (Thread *t : waiters(k, p)) undefined(p, "destroys an object that T%d waits for", t->id);
-  renew(p);
+  createOrDestroy(p);
 }
 
 // ---------------------------------------------------------------- mutexes and spin locks
@@ -124,12 +121,13 @@ static int kindOf(const pthread_mutex_t *m) {
   return m->__data.__kind & 3;
 }
 
-static int relock(const void *m, int kind, const Patience &p) {
+// Locks m, or waits for it as p says. Not a scheduling point itself.
+static int takeMutex(const void *m, int kind, const Patience &p) {
   Mutex &M = mutexes[m];
   if (M.owner == self->id && kind == PTHREAD_MUTEX_RECURSIVE_NP) { ++M.count; return 0; }
   while (M.owner != -1) {
     if (M.owner == self->id && !p.tryOnly && kind == PTHREAD_MUTEX_ERRORCHECK_NP) return EDEADLK;
-    if (M.owner == self->id && !p.tryOnly && !p.until)
+    if (M.owner == self->id && !p.tryOnly && !p.deadline)
       fail(StDeadlock, self->lastSrc, "T%d locks mutex %s it already holds", self->id, symbolize((uintptr_t)m).c_str());
     if (int e = waitFor(mutexObj(m), p)) return e;
   }
@@ -142,7 +140,7 @@ static int relock(const void *m, int kind, const Patience &p) {
 static int mutexLock(const void *m, int kind, const Patience &p = kForever) {
   sched();
   touch(m);
-  return relock(m, kind, p);
+  return takeMutex(m, kind, p);
 }
 
 // The current thread must hold m. The owner is unknown if something not
@@ -179,7 +177,7 @@ static int spinUnlock(const void *l) {
 }
 
 static void createMutex(const void *m) {
-  renew(m);
+  createOrDestroy(m);
   mutexes.erase(m);
 }
 static void destroyMutex(const void *m) {
@@ -359,10 +357,10 @@ static int condWait(pthread_cond_t *c, pthread_mutex_t *m, const Patience &p = k
   int ev = logEv({.kind = EvWait, .addr = (uintptr_t)c, .src = src});
   bool spurious = spuriousWake(c);
   if (spurious) sched(); // others may take the mutex first
-  bool timeout = !spurious && blockUntil({.kind = WCond, .obj = c, .mutex = m, .clock = p.clock}, p.until);
+  bool timeout = !spurious && blockUntil({.kind = WCond, .obj = c, .mutex = m, .clock = p.clock}, p.deadline);
   S->events[ev].old = timeout;
   touch(m);
-  relock(m, kindOf(m), kForever);
+  takeMutex(m, kindOf(m), kForever);
   return timeout ? ETIMEDOUT : 0;
 }
 
@@ -386,15 +384,6 @@ void forgetLocks(uintptr_t a, uint64_t n) {
   forget(semaphores);
 }
 
-// ---------------------------------------------------------------- sleeping
-// The thread waits until the virtual clock reaches the time.
-static int sleepUntil(clockid_t c, const timespec &t) {
-  sched();
-  blockUntil({.kind = WSleep, .clock = c}, &t);
-  return 0;
-}
-static int sleepFor(const timespec &d) { return sleepUntil(CLOCK_MONOTONIC, toTimespec(clockNow(CLOCK_MONOTONIC) + ns(d))); }
-
 } // namespace adbg
 
 using namespace adbg;
@@ -412,9 +401,9 @@ extern "C" {
 INTERPOSE(pthread_mutex_lock, (pthread_mutex_t *m), (m), mutexLock(m, kindOf(m)))
 INTERPOSE(pthread_mutex_trylock, (pthread_mutex_t *m), (m), mutexLock(m, kindOf(m), kTry))
 INTERPOSE(pthread_mutex_timedlock, (pthread_mutex_t *m, const timespec *abs), (m, abs),
-          mutexLock(m, kindOf(m), {false, abs}))
+          mutexLock(m, kindOf(m), until(abs)))
 INTERPOSE(pthread_mutex_clocklock, (pthread_mutex_t *m, clockid_t clk, const timespec *abs), (m, clk, abs),
-          mutexLock(m, kindOf(m), {false, abs, clk}))
+          mutexLock(m, kindOf(m), until(abs, clk)))
 INTERPOSE(pthread_mutex_unlock, (pthread_mutex_t *m), (m), mutexUnlock(m))
 
 INTERPOSE(pthread_spin_lock, (pthread_spinlock_t *l), (l), mutexLock((const void *)l, PTHREAD_MUTEX_NORMAL))
@@ -433,9 +422,9 @@ INTERPOSE_ALSO(pthread_mutex_destroy, (pthread_mutex_t *m), (m), REAL, destroyMu
 INTERPOSE_ALSO(pthread_spin_init, (pthread_spinlock_t *l, int shared), (l, shared), REAL, createMutex((const void *)l))
 INTERPOSE_ALSO(pthread_spin_destroy, (pthread_spinlock_t *l), (l), REAL, destroyMutex((const void *)l))
 INTERPOSE_ALSO(pthread_rwlock_init, (pthread_rwlock_t *l, const pthread_rwlockattr_t *a), (l, a), REAL,
-               (renew(l), rwLocks.erase(l)))
+               (createOrDestroy(l), rwLocks.erase(l)))
 INTERPOSE_ALSO(pthread_rwlock_destroy, (pthread_rwlock_t *l), (l), REAL, destroyRwLock(l))
-INTERPOSE_ALSO(pthread_cond_init, (pthread_cond_t *c, const pthread_condattr_t *a), (c, a), REAL_COND, renew(c))
+INTERPOSE_ALSO(pthread_cond_init, (pthread_cond_t *c, const pthread_condattr_t *a), (c, a), REAL_COND, createOrDestroy(c))
 INTERPOSE_ALSO(pthread_cond_destroy, (pthread_cond_t *c), (c), REAL_COND, destroy(c))
 INTERPOSE_ALSO(sem_destroy, (sem_t *s), (s), REAL, (destroy(s), semaphores.erase(s)))
 #undef INTERPOSE_ALSO
@@ -444,12 +433,12 @@ INTERPOSE(pthread_rwlock_rdlock, (pthread_rwlock_t *l), (l), rwLock(l, false))
 INTERPOSE(pthread_rwlock_wrlock, (pthread_rwlock_t *l), (l), rwLock(l, true))
 INTERPOSE(pthread_rwlock_tryrdlock, (pthread_rwlock_t *l), (l), rwLock(l, false, kTry))
 INTERPOSE(pthread_rwlock_trywrlock, (pthread_rwlock_t *l), (l), rwLock(l, true, kTry))
-INTERPOSE(pthread_rwlock_timedrdlock, (pthread_rwlock_t *l, const timespec *abs), (l, abs), rwLock(l, false, {false, abs}))
-INTERPOSE(pthread_rwlock_timedwrlock, (pthread_rwlock_t *l, const timespec *abs), (l, abs), rwLock(l, true, {false, abs}))
+INTERPOSE(pthread_rwlock_timedrdlock, (pthread_rwlock_t *l, const timespec *abs), (l, abs), rwLock(l, false, until(abs)))
+INTERPOSE(pthread_rwlock_timedwrlock, (pthread_rwlock_t *l, const timespec *abs), (l, abs), rwLock(l, true, until(abs)))
 INTERPOSE(pthread_rwlock_clockrdlock, (pthread_rwlock_t *l, clockid_t clk, const timespec *abs), (l, clk, abs),
-          rwLock(l, false, {false, abs, clk}))
+          rwLock(l, false, until(abs, clk)))
 INTERPOSE(pthread_rwlock_clockwrlock, (pthread_rwlock_t *l, clockid_t clk, const timespec *abs), (l, clk, abs),
-          rwLock(l, true, {false, abs, clk}))
+          rwLock(l, true, until(abs, clk)))
 INTERPOSE(pthread_rwlock_unlock, (pthread_rwlock_t *l), (l), rwUnlock(l))
 
 INTERPOSE(pthread_once, (pthread_once_t *o, void (*fn)()), (o, fn), runOnce(o, fn))
@@ -457,20 +446,20 @@ INTERPOSE(pthread_once, (pthread_once_t *o, void (*fn)()), (o, fn), runOnce(o, f
 INTERPOSE(sem_post, (sem_t *s), (s), semPost(s))
 INTERPOSE(sem_wait, (sem_t *s), (s), semWait(s))
 INTERPOSE(sem_trywait, (sem_t *s), (s), semWait(s, kTry))
-INTERPOSE(sem_timedwait, (sem_t *s, const timespec *abs), (s, abs), semWait(s, {false, abs}))
-INTERPOSE(sem_clockwait, (sem_t *s, clockid_t clk, const timespec *abs), (s, clk, abs), semWait(s, {false, abs, clk}))
+INTERPOSE(sem_timedwait, (sem_t *s, const timespec *abs), (s, abs), semWait(s, until(abs)))
+INTERPOSE(sem_clockwait, (sem_t *s, clockid_t clk, const timespec *abs), (s, clk, abs), semWait(s, until(abs, clk)))
 INTERPOSE(sem_getvalue, (sem_t *s, int *v), (s, v), semGetValue(s, v))
 int sem_init(sem_t *s, int pshared, unsigned v) {
   int r = REAL(sem_init)(s, pshared, v);
   if (interposed() && r == 0) {
-    renew(s);
+    createOrDestroy(s);
     semaphores[s] = {v, {}};
   }
   return r;
 }
 
 INTERPOSE(pthread_cond_clockwait, (pthread_cond_t *c, pthread_mutex_t *m, clockid_t clk, const timespec *abs), (c, m, clk, abs),
-          condWait(c, m, {false, abs, clk}))
+          condWait(c, m, until(abs, clk)))
 #undef INTERPOSE
 
 int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
@@ -479,7 +468,7 @@ int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
 }
 int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const timespec *abs) {
   if (!interposed()) return REAL_COND(pthread_cond_timedwait)(c, m, abs);
-  return condWait(c, m, {false, abs, c->__data.__wrefs & 2 ? CLOCK_MONOTONIC : CLOCK_REALTIME});
+  return condWait(c, m, until(abs, c->__data.__wrefs & 2 ? CLOCK_MONOTONIC : CLOCK_REALTIME));
 }
 int pthread_cond_signal(pthread_cond_t *c) {
   if (!interposed()) return REAL_COND(pthread_cond_signal)(c);
@@ -505,58 +494,6 @@ void __cxa_guard_release(int64_t *g) {
 void __cxa_guard_abort(int64_t *g) {
   if (!interposed()) return REAL(__cxa_guard_abort)(g);
   onceEnds(g, Once::NotRun);
-}
-
-int clock_gettime(clockid_t c, timespec *ts) {
-  if (!interposed() || c < 0 || c >= kClocks || c == CLOCK_PROCESS_CPUTIME_ID || c == CLOCK_THREAD_CPUTIME_ID)
-    return REAL(clock_gettime)(c, ts);
-  *ts = toTimespec(readClock(c));
-  return 0;
-}
-
-int gettimeofday(timeval *tv, void *tz) {
-  if (!interposed()) return REAL(gettimeofday)(tv, tz);
-  timespec ts = toTimespec(readClock(CLOCK_REALTIME));
-  *tv = {ts.tv_sec, ts.tv_nsec / 1000};
-  return 0;
-}
-time_t time(time_t *t) {
-  if (!interposed()) return REAL(time)(t);
-  time_t now = toTimespec(readClock(CLOCK_REALTIME)).tv_sec;
-  if (t) *t = now;
-  return now;
-}
-int timespec_get(timespec *ts, int base) {
-  if (!interposed() || base != TIME_UTC) return REAL(timespec_get)(ts, base);
-  *ts = toTimespec(readClock(CLOCK_REALTIME));
-  return base;
-}
-
-int nanosleep(const timespec *d, timespec *rem) {
-  if (!interposed() || d->tv_sec < 0 || (uint64_t)d->tv_nsec > 999999999) return REAL(nanosleep)(d, rem);
-  return sleepFor(*d);
-}
-int clock_nanosleep(clockid_t c, int flags, const timespec *t, timespec *rem) {
-  if (!interposed() || t->tv_sec < 0 || (uint64_t)t->tv_nsec > 999999999) return REAL(clock_nanosleep)(c, flags, t, rem);
-  return flags & TIMER_ABSTIME ? sleepUntil(c, *t) : sleepFor(*t);
-}
-int usleep(useconds_t us) {
-  if (!interposed()) return REAL(usleep)(us);
-  return sleepFor(toTimespec(us * 1000ll));
-}
-unsigned sleep(unsigned s) {
-  if (!interposed()) return REAL(sleep)(s);
-  return sleepFor({(time_t)s, 0});
-}
-
-// Sleeps, if they wait for no file. Else they run as they are.
-int select(int n, fd_set *r, fd_set *w, fd_set *e, timeval *tv) {
-  if (!interposed() || r || w || e || !tv || tv->tv_sec < 0 || tv->tv_usec < 0) return REAL(select)(n, r, w, e, tv);
-  return sleepFor({tv->tv_sec, tv->tv_usec * 1000});
-}
-int poll(pollfd *fds, nfds_t n, int ms) {
-  if (!interposed() || n || ms < 0) return REAL(poll)(fds, n, ms);
-  return sleepFor(toTimespec(ms * 1000000ll));
 }
 
 #define UNSUPPORTED(name, params, ...) \

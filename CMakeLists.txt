@@ -25,9 +25,9 @@ add_library(adbg_rt STATIC
   runtime/choice.cpp runtime/entry.cpp runtime/execution.cpp runtime/explore.cpp runtime/futex.cpp runtime/graph.cpp
   runtime/hb.cpp runtime/heap.cpp runtime/main.cpp
   runtime/memory.cpp runtime/offers.cpp runtime/options.cpp runtime/order.cpp runtime/parallel.cpp runtime/promise.cpp
-  runtime/report.cpp runtime/run.cpp runtime/sched.cpp runtime/search.cpp runtime/snapshot.cpp
+  runtime/raw.cpp runtime/report.cpp runtime/run.cpp runtime/sched.cpp runtime/search.cpp runtime/snapshot.cpp
   runtime/switch.cpp runtime/symbols.cpp runtime/sync.cpp runtime/tables.cpp
-  runtime/threads.cpp runtime/work.cpp)
+  runtime/threads.cpp runtime/time.cpp runtime/work.cpp)
 target_include_directories(adbg_rt PRIVATE include)
 target_compile_options(adbg_rt PRIVATE -Wall -Wextra -Wno-unused-parameter)
 

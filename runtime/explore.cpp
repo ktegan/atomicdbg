@@ -18,9 +18,9 @@ static void searchBounds(const Test &t, Search &r) {
   if (!O.checkpoint.empty()) openCheckpoint(t, r);
   for (;; ++r.bound) {
     search(t, r);
-    if (r.failed || !r.complete) return;
-    r.done = r.bound;
-    r.cutByBound = S->boundHit && r.done >= 0;
+    if (r.failed || !r.boundComplete) return;
+    r.doneBound = r.bound;
+    r.cutByBound = S->boundHit && r.doneBound >= 0;
     if (!r.cutByBound || !rising) return;
   }
 }
@@ -53,17 +53,19 @@ static std::vector<Limit> limitsHit(const Search &s) {
   std::vector<Limit> l;
   auto add = [&](bool hit, const char *kind, const std::string &what) { if (hit) l.push_back({kind, what}); };
   auto n = [](long v) { return std::to_string(v); };
-  add(s.cutByBound, "bound", n(s.done) + " preemptions");
+  add(s.cutByBound, "bound", n(s.doneBound) + " preemptions");
   add(S->capped & CapSteps, "max-steps", n(O.maxSteps) + " operations per execution (--max-steps)");
   add(S->capped & CapEvents, "events", n(kMaxEvents) + " events per execution");
   add(S->capped & CapChoices, "choices", n(kMaxChoices) + " choices per execution");
   add(S->capped & CapStale, "stale-repeat", n(O.staleRepeat) + " stale reads in a row (--stale-repeat)");
   add(S->capped & CapSpurious, "spurious", n(O.spurious) + " spurious CAS failures or wakeups in a row (--spurious)");
   add(S->capped & CapSpin, "spin", n(kMaxContinued) + " continued spin loop iterations");
-  add(S->capped & CapOffers, "offers", n(kMaxOfferVals) + " values per location and " + n(kMaxRounds) + " rounds for later writes (--model " + O.model + ")");
+  add(S->capped & CapOffers, "offers", n(kMaxOfferVals) + " values per location and " +
+      n(kMaxRounds) + " rounds for later writes (--model " + O.model + ")");
   add(S->capped & CapPromise, "promise-events", n(O.promiseEvents) + " events with a later write's value unwritten (--promise-events)");
   add(S->capped & CapCert, "certification", n(kCertRuns) + " executions per certification (--model " + O.model + ")");
-  add(S->capped & CapUnpromised, "unpromised", "some loads that never read later writes (of atomics over 16 bytes, of mixed sizes, or of parts of a --granule unit)");
+  add(S->capped & CapUnpromised, "unpromised",
+      "some loads that never read later writes (of atomics over 16 bytes, of mixed sizes, or of parts of a --granule unit)");
   add(S->capped & CapUnconfirmed, "unconfirmed", "executions that crashed or timed out before a later write's value was written");
   add(S->capped & CapWide, "wide-values", n(kMaxWide) + " values of 9 to 16 bytes that a load may read before they are written");
   add(S->capped & CapReuse, "heap-reuse", "glibc's choice of the freed memory that an allocation gets");
@@ -82,7 +84,7 @@ static std::string extent(const TestResult &r) {
     for (const Limit &l : r.limits) how += (how.empty() ? "exhaustive up to " : ", ") + l.what;
   else if (s.deadline) how = "--time ran out, not exhaustive";
   else how = "stopped at --max-execs, not exhaustive; " + std::to_string(s.n.discarded) + " other runs discarded as already explored or invalid";
-  if (s.deadline && s.done >= 0) how += "; --time ran out at " + std::to_string(s.done + 1);
+  if (s.deadline && s.doneBound >= 0) how += "; --time ran out at " + std::to_string(s.doneBound + 1);
   return how;
 }
 
@@ -103,9 +105,10 @@ bool checkTest(const Test &t) {
   TestResult r{.test = t.name, .search = s, .limits = {}, .how = {}, .output = {}};
   if (s.failed) r.output = runOutput();
   else {
-    r.complete = s.done != Search::kNone;
+    r.complete = s.doneBound != Search::kNone;
     r.exhaustive = r.complete && !s.cutByBound && !S->capped && !s.n.cutOff;
-    if (s.n.cutOff == s.n.execs) setResult(StBound);
+    // Every execution was cut off, or there was none.
+    if (s.n.cutOff == s.n.execs) setResult(StCutOff);
     else if (allReached(r)) {
       setResult(StOk);
       S->msg[0] = 0;

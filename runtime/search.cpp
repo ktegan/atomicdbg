@@ -99,29 +99,27 @@ static bool searchCertification(const Test &t, bool early, CertEntry &e, Witness
   return true;
 }
 
-// Decides the certification that the last execution stopped for (see
-// certify.h): replays the choices before the promise's first read, then
-// searches the writing thread's own choices. The next run is then the stopped
-// execution again. The states it recorded do not count as explored. It may have
-// stopped before the end of its prefix: another worker, or a full table, may
-// have had the result.
-static void certify(const Test &t, Counts &n) {
-  const CertReq q = S->certReq;
-  const uint32_t prefix = std::max(S->prefixLen, S->nchoices);
-  static Choice saved[kMaxChoices];
-  std::copy(S->choices + q.n0, S->choices + prefix, saved);
-  S->checkedTo = std::max(S->checkedTo, S->checkedAt);
-  // Runs for a certification add nothing to these.
-  const Mode mode = S->mode;
-  const uint16_t capped = S->capped;
-  const bool boundHit = S->boundHit, nondeterministic = S->nondeterministic;
-  const uint64_t hbChecks = S->hbChecks;
+// What the runs for a certification must not change.
+struct SearchState {
+  Mode mode = S->mode;
+  uint16_t capped = S->capped;
+  bool boundHit = S->boundHit, nondeterministic = S->nondeterministic;
+  uint64_t hbChecks = S->hbChecks;
 
+  void restore() const {
+    S->mode = mode;
+    S->capped = capped;
+    S->boundHit = boundHit;
+    S->nondeterministic = nondeterministic;
+    S->hbChecks = hbChecks;
+  }
+};
+
+// Runs the certification S->certReq. tooMany: whether kCertRuns stopped it.
+static CertEntry runCertification(const Test &t, Counts &n, bool &tooMany) {
+  const CertReq &q = S->certReq;
   CertEntry e{q.key, CertFails, 0, {}};
-  bool tooMany = false;
-  S->mode = Mode::Certify;
-  S->earlySkipped = false;
-  ++n.certifications;
+  tooMany = false;
   Witness &wit = witnesses[q.like % std::size(witnesses)];
   if (wit.like == q.like) {
     std::copy(wit.c, wit.c + wit.n, S->choices + q.n0);
@@ -138,15 +136,34 @@ static void certify(const Test &t, Counts &n) {
     if (e.res == CertFails && S->earlySkipped) tooMany = searchCertification(t, true, e, wit, n);
   }
   if (e.res == CertFails && e.nsets) e.res = tooMany ? CertHolds : CertHoldsIfEarly;
-  // Without the older results, replays ask for them again, in order from the start.
+  return e;
+}
+
+// Decides the certification that the last execution stopped for (see
+// certify.h). Then restores S, so that the next run is that execution again.
+static void certify(const Test &t, Counts &n) {
+  const uint32_t n0 = S->certReq.n0;
+  // It may have stopped inside its prefix: another worker may have had the
+  // result, or a full table lost it.
+  const uint32_t prefix = std::max(S->prefixLen, S->nchoices);
+  static Choice saved[kMaxChoices];
+  std::copy(S->choices + n0, S->choices + prefix, saved);
+  // The states it recorded so far do not count as explored when it runs again.
+  S->checkedTo = std::max(S->checkedTo, S->checkedAt);
+  const SearchState before;
+
+  S->mode = Mode::Certify;
+  S->earlySkipped = false;
+  ++n.certifications;
+  bool tooMany;
+  const CertEntry e = runCertification(t, n, tooMany);
+  // The table was full and lost its older results. Later runs need them again,
+  // so they must start from the beginning, not from a snapshot.
   if (!addCert(e)) dropSnapshots(0);
 
-  S->mode = mode;
-  S->capped = capped | (tooMany && e.res == CertFails ? CapCert : 0);
-  S->boundHit = boundHit;
-  S->nondeterministic = nondeterministic;
-  S->hbChecks = hbChecks;
-  std::copy(saved, saved + (prefix - q.n0), S->choices + q.n0);
+  before.restore();
+  if (tooMany && e.res == CertFails) S->capped |= CapCert;
+  std::copy(saved, saved + (prefix - n0), S->choices + n0);
   S->prefixLen = prefix;
 }
 
@@ -162,11 +179,11 @@ bool runChoices(const Test &t, Counts &n) {
     ++n.discarded;
     if (O.stats) n.addReason(S->msg);
   }
-  if (S->status == StBound) {
+  if (S->status == StCutOff) {
     ++n.cutOff;
     snprintf(n.cutOffBy, sizeof n.cutOffBy, "%s", S->msg);
   }
-  return !counts || S->status == StOk || S->status == StBound;
+  return !counts || S->status == StOk || S->status == StCutOff;
 }
 
 static void sample(const Test &t, Search &r) {
@@ -183,7 +200,7 @@ static void searchAlone(const Test &t, Search &r) {
     if (!runChoices(t, r.n)) { r.failed = true; return; }
     if (int i = lastOpenChoice(); i >= 0) takeNextChoice(i);
     else if (nextRound(r)) S->prefixLen = 0;
-    else { r.complete = true; return; }
+    else { r.boundComplete = true; return; }
     if (r.outOfBudget(r.n.runs())) return;
   }
 }
@@ -195,7 +212,7 @@ void search(const Test &t, Search &r) {
     S->bound = r.bound;
     S->mode = O.randomRuns ? Mode::Sample : Mode::Search;
     r.rounds = 0;
-    r.complete = false;
+    r.boundComplete = false;
   }
   if (O.randomRuns) sample(t, r);
   else if (O.jobs > 1 || !O.checkpoint.empty()) searchParallel(t, r);

@@ -4,10 +4,8 @@
 #include "raw.h"
 
 #include <atomic>
-#include <climits>
 #include <csignal>
 #include <cstdlib>
-#include <linux/futex.h>
 #include <sys/auxv.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -81,18 +79,6 @@ const bool oneKernelThread = getauxval(AT_HWCAP2) & 2 && !getenv("ADBG_KERNEL_TH
 void adbgSwitch(void **, void *) {}
 void adbgPark(void **, int *) {}
 #endif
-
-long rawCall(long nr, long a, long b, long c, long d) { return REAL(syscall)(nr, a, b, c, d, 0L, 0L); }
-
-void waitWhile(int *f, int v) {
-  while (__atomic_load_n(f, __ATOMIC_ACQUIRE) == v) rawCall(SYS_futex, (long)f, FUTEX_WAIT, v);
-}
-
-// Wakes all waiters: a copy just killed may still wait on the slot of the one that is meant.
-void setFlag(int *f, int v) {
-  __atomic_store_n(f, v, __ATOMIC_RELEASE);
-  rawCall(SYS_futex, (long)f, FUTEX_WAKE, INT_MAX);
-}
 
 static int turn; // id of the running thread, if each has its kernel thread
 

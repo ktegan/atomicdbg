@@ -97,14 +97,28 @@ std::string symbolize(uintptr_t a) {
   return buf;
 }
 
-// "dir/file.cpp:12:5" -> "file.cpp:12"
+Src parseSrc(const char *s) {
+  Src r;
+  if (!s) return r;
+  std::string str = s;
+  auto c2 = str.rfind(':');
+  auto c1 = c2 == std::string::npos || c2 == 0 ? std::string::npos : str.rfind(':', c2 - 1);
+  if (c1 == std::string::npos) { r.file = str; return r; }
+  r.file = str.substr(0, c1);
+  r.line = atoi(str.c_str() + c1 + 1);
+  r.col = atoi(str.c_str() + c2 + 1);
+  return r;
+}
+
+std::string base(const std::string &f) {
+  auto p = f.rfind('/');
+  return p == std::string::npos ? f : f.substr(p + 1);
+}
+
 std::string shortSrc(const char *src) {
   if (!src) return "?";
-  std::string s = src;
-  auto c = s.rfind(':');
-  if (c != std::string::npos && s.rfind(':', c - 1) != std::string::npos) s.resize(c);
-  auto sl = s.rfind('/');
-  return sl == std::string::npos ? s : s.substr(sl + 1);
+  Src s = parseSrc(src);
+  return s.file == src ? base(s.file) : base(s.file) + ":" + std::to_string(s.line);
 }
 
 } // namespace adbg

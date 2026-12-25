@@ -1,6 +1,7 @@
 // Memory shared by the explorer and the executions it forks. Everything here must stay
 // trivially copyable: it lies in a shared mapping, and checkpoints write it to a file.
 #pragma once
+#include "certification.h"
 #include "event.h"
 #include "options.h"
 
@@ -13,27 +14,28 @@ constexpr uint32_t kMaxOutcomes = 4096;
 
 // Limits that cut off some choice of the search. The result line names them.
 enum Cap : uint16_t {
-  CapStale = 1,        // --stale-repeat
-  CapSpurious = 2,     // --spurious
-  CapSpin = 4,         // iterations of a spin loop
-  CapOffers = 8,       // values offered per location, or rounds of offers
-  CapCert = 16,        // executions per certification
-  CapPromise = 32,     // --promise-events
-  CapUnpromised = 64,  // values that an earlier read cannot be offered: see noteUnpromised
-  CapUnconfirmed = 128, // crashed or timed out while a promise was open
-  CapReuse = 1024,     // which freed heap block an allocation gets
-  CapWide = 2048,      // values in TestOut::wide
-  CapMixed = 512,       // older values for loads that overlap atomics of other sizes
-  CapUnseen = 256,      // a call that the runtime does not see into: see TestOut::unseen
-  CapSteps = 4096,     // --max-steps
-  CapEvents = 8192,    // kMaxEvents
-  CapChoices = 16384   // kMaxChoices
+  CapStale = 1 << 0,       // --stale-repeat
+  CapSpurious = 1 << 1,    // --spurious
+  CapSpin = 1 << 2,        // iterations of a spin loop
+  CapOffers = 1 << 3,      // values offered per location, or rounds of offers
+  CapCert = 1 << 4,        // executions per certification
+  CapPromise = 1 << 5,     // --promise-events
+  CapUnpromised = 1 << 6,  // values that an earlier read cannot be offered: see noteUnpromised
+  CapUnconfirmed = 1 << 7, // crashed or timed out while a promise was open
+  CapReuse = 1 << 8,       // which freed heap block an allocation gets
+  CapWide = 1 << 9,        // values in TestOut::wide
+  CapMixed = 1 << 10,      // older values for loads that overlap atomics of other sizes
+  CapUnseen = 1 << 11,     // a call that the runtime does not see into: see TestOut::unseen
+  CapSteps = 1 << 12,      // --max-steps
+  CapEvents = 1 << 13,     // kMaxEvents
+  CapChoices = 1 << 14     // kMaxChoices
 };
+
 // How an execution ended. StAssert to StHang are failures of the test, which
 // --ignore can match. report.cpp names them in this order.
 enum Status : int32_t {
   StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang,
-  StBound,     // cut off by one of the limits that cutOff() takes
+  StCutOff,    // stopped by a limit: --max-steps, or the room for events or choices
   StError,     // misuse, something not supported, or a bug in atomicdbg
   StDiscarded, // does not count: found before, not allowed by the model, or ignored
   StCert       // stopped for a certification (Shared::certReq)
@@ -82,37 +84,14 @@ struct OfferSet {
   uint64_t vals[kMaxOfferVals];
   uint32_t tids[kMaxOfferVals]; // mask of threads that wrote each value
 };
-// A location with loads that take promised values, and the threads that could
-// still write it at one of them.
+// A location that some load could read a promised value from. tids: mask of
+// the threads that could still write it then.
 struct Asked { uint64_t addr; uint32_t size, tids; };
 
 // --model c++: the bytes of offered values of 9 to 16 bytes, by their hash
 // (toVal). An execution may read such a value before anything writes it.
-constexpr uint32_t kMaxWide = 4096, kMaxPromised = 16;
-struct WideVal { uint64_t key; uint8_t bytes[kMaxPromised]; }; // key 0: empty
-
-// --model c++: a certification the explorer is to run (see certify.h). The run
-// replays n0 choices. Thread rtid then stops at its event nev, unless it is in
-// mask. Only the threads in mask and those they spawn run on. It succeeds if
-// the thread with lineage lin writes val at addr.
-struct CertReq {
-  uint64_t key;  // in Shared::certs
-  uint64_t like; // equal for certifications that will likely go the same way (see Witness)
-  uint32_t n0, nev;
-  int32_t rtid;
-  uint32_t mask;
-  uint64_t lin, addr, val;
-  uint32_t size;
-};
-// A store placed before another thread's older store, `next` (a write id). In
-// some future memory that place is taken, unless the thread promised this
-// store too. So the thread must really make it.
-struct EarlyStore { uint64_t addr, val; uint32_t size, next; };
-constexpr uint32_t kMaxEarly = 2, kMaxEarlySets = 2;
-struct EarlySet { uint32_t n; EarlyStore s[kMaxEarly]; }; // n > kMaxEarly: did not fit
-constexpr uint32_t kMaxCerts = 1 << 16;
-enum CertResult : uint8_t { CertNone, CertFails, CertHolds, CertHoldsIfEarly }; // IfEarly: if the thread makes one of the sets
-struct CertEntry { uint64_t key; CertResult res; uint8_t nsets; EarlySet sets[kMaxEarlySets]; };
+constexpr uint32_t kMaxWide = 4096, kMaxPromisedBytes = 16;
+struct WideVal { uint64_t key; uint8_t bytes[kMaxPromisedBytes]; }; // key 0: empty
 
 // --model c++: an atomic read executed, with the promise analysis's verdict
 // bits (ReadBits).
@@ -169,21 +148,23 @@ struct TestOut {
 struct Snap { int pid; uint32_t depth, nevents, slot; };
 constexpr uint32_t kMaxSnaps = 64;
 
-// ExecOut is reset before each execution, TestOut before each test. The
-// explorer writes the rest, except what the comments say.
+// ExecOut is reset before each execution, TestOut before each test.
 struct Shared : ExecOut, TestOut {
-  // Set by the explorer: choices to replay (the first prefixLen), or a seed.
-  uint32_t prefixLen;
+  // What the explorer tells a run.
+  uint32_t prefixLen;  // how many of the choices to replay
   Mode mode;
-  int bound;         // preemption bound of the search, -1: none
-  uint64_t seed;
-  int explorer;      // its process id
-  uint32_t checkedTo; // for a run resumed after a certification: checkedAt when it stopped, else 0
-  bool boundHit;     // the preemption bound cut off some schedule of this search
-  CertReq certReq;   // StCert: what is to be certified. Mode::Certify: what this execution certifies
-  bool certEarly;    // the certification may make early stores
-  bool earlySkipped; // an execution without them could have made one
+  int bound;           // preemption bound of the search, -1: none
+  uint64_t seed;       // for --random
+  int explorer;        // its process id
+  uint32_t checkedTo;  // for a run resumed after a certification: checkedAt when it stopped, else 0
+  bool certEarly;      // the certification may make early stores
 
+  // What runs tell the explorer.
+  bool boundHit;       // the preemption bound cut off some schedule of this search
+  CertReq certReq;     // StCert: what is to be certified. Mode::Certify: what this execution certifies
+  bool earlySkipped;   // an execution without early stores could have made one
+
+  // Snapshots: see snapshot.cpp.
   Snap snaps[kMaxSnaps]; // of the current path, shallowest first
   uint32_t nsnaps;
   int go[kMaxSnaps];     // by Snap::slot, what the copy is to do: Go*
@@ -191,6 +172,7 @@ struct Shared : ExecOut, TestOut {
   int dead[kMaxSnaps];   // copies an execution killed, for the explorer to wait for
   uint32_t ndead;
 
+  // The execution. The next run replays its first prefixLen choices.
   Event events[kMaxEvents];
   LocInfo locs[kMaxLocs];
   Choice choices[kMaxChoices];

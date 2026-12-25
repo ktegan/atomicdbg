@@ -1,6 +1,6 @@
 #include "run.h"
 
-#include "interpose.h"
+#include "raw.h"
 #include "snapshot.h"
 
 #include <cerrno>
@@ -26,17 +26,20 @@ constexpr size_t kRunDepth = 1 << 20; // room for the explorer's own frames
 static int outFd = -1; // the output of the current execution
 static int endPipe[2] = {-1, -1}; // see reportEnd
 
-void initRuns(void *mainFrame) {
-  // 64 KB aligned: the same for command lines of slightly different length.
-  stackBase = (char *)(((uintptr_t)mainFrame - kRunDepth) & ~(uintptr_t)0xffff);
+static void openChannels() {
   outFd = memfd_create("adbg-output", 0);
   if (pipe2(endPipe, O_NONBLOCK) != 0) endPipe[0] = endPipe[1] = -1;
 }
 
+void initRuns(void *mainFrame) {
+  // 64 KB aligned: the same for command lines of slightly different length.
+  stackBase = (char *)(((uintptr_t)mainFrame - kRunDepth) & ~(uintptr_t)0xffff);
+  openChannels();
+}
+
 void initWorkerRuns() {
   for (int fd : {outFd, endPipe[0], endPipe[1]}) close(fd);
-  outFd = memfd_create("adbg-output", 0);
-  if (pipe2(endPipe, O_NONBLOCK) != 0) endPipe[0] = endPipe[1] = -1;
+  openChannels();
 }
 
 const void *runStack() { return stackBase; }
@@ -54,8 +57,8 @@ void setRunOutput(const char *text, size_t n) {
 }
 
 void reportEnd() {
-  pid_t me = (pid_t)REAL(syscall)(SYS_getpid);
-  if (endPipe[1] >= 0) REAL(syscall)(SYS_write, endPipe[1], &me, sizeof me);
+  pid_t me = (pid_t)rawCall(SYS_getpid);
+  if (endPipe[1] >= 0) rawCall(SYS_write, endPipe[1], (long)&me, sizeof me);
 }
 
 // Whether child pid has reported its end. Reports of other children (one
@@ -85,11 +88,10 @@ static End await(pid_t pid) {
   return n == 0 ? End::Stuck : done ? End::Reported : End::Exited;
 }
 
-// The child died or hung where its own handlers cannot help. With promises
-// open, for example, a stray write through a promised pointer can wreck its
-// stack. Such a failure would count only once the promises are kept, and they
-// cannot be.
-static void unexpectedEnd() {
+// The child died or hung where its own handlers cannot help. If promises are
+// open, the execution does not count: they can no longer be kept. A stray
+// write through a promised pointer can wreck the stack, for example.
+static void discardIfPromisesOpen() {
   if (!S->promisesOpen) return;
   S->status = StDiscarded;
   S->capped |= CapUnconfirmed;
@@ -124,13 +126,13 @@ void runOne(const Test &t) {
   if (end == End::Stuck) {
     S->status = StHang;
     snprintf(S->msg, sizeof S->msg, "execution did not finish within the timeout and was killed");
-    return unexpectedEnd();
+    return discardIfPromisesOpen();
   }
-  reported(pid);
+  reported(pid); // empties the pipe: a late report must not be taken for another child's
   if (S->status == StError && !S->msg[0]) {
     snprintf(S->msg, sizeof S->msg, "execution ended unexpectedly (%s)",
              WIFSIGNALED(ws) ? strsignal(WTERMSIG(ws)) : "exit without finishing the test");
-    unexpectedEnd();
+    discardIfPromisesOpen();
   }
 }
 

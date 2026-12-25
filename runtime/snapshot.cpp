@@ -37,19 +37,40 @@ static bool thinSnaps() {
   return true;
 }
 
+// What the execution has put in shared memory and in its output.
+struct Saved {
+  ExecOut out;
+  alignas(Event) char events[sizeof(Event) * kMaxEvents];
+  LocInfo locs[kMaxLocs];
+  char text[1 << 14];
+  long len;
+
+  // False if there is too much output.
+  bool save() {
+    len = rawCall(SYS_lseek, 1, 0, SEEK_END);
+    if (len < 0 || len > (long)sizeof text || rawCall(SYS_pread64, 1, (long)text, len, 0) != len) return false;
+    out = *S;
+    memcpy(events, S->events, S->nevents * sizeof(Event));
+    std::copy(S->locs, S->locs + S->nlocs, locs);
+    return true;
+  }
+  void restore() const {
+    static_cast<ExecOut &>(*S) = out;
+    memcpy(S->events, events, out.nevents * sizeof(Event));
+    std::copy(locs, locs + out.nlocs, S->locs);
+    rawCall(SYS_ftruncate, 1, 0);
+    rawCall(SYS_pwrite64, 1, (long)text, len, 0);
+    rawCall(SYS_lseek, 1, len, SEEK_SET);
+  }
+};
+// Bytes: ExecOut has nonzero defaults, so a Saved would take room in the binary.
+alignas(Saved) static char savedBytes[sizeof(Saved)];
+
 void leaveSnapshot(uint32_t depth) {
   if (!oneKernelThread) return;
-  // What the execution has put in shared memory and in its output.
-  static ExecOut out;
-  alignas(Event) static char events[sizeof(Event) * kMaxEvents]; // zeroed: takes no room in the binary
-  static LocInfo locs[kMaxLocs];
-  static char text[1 << 14];
+  Saved &saved = reinterpret_cast<Saved &>(savedBytes);
   if (S->nsnaps == kMaxSnaps && !thinSnaps()) return;
-  long len = rawCall(SYS_lseek, 1, 0, SEEK_END);
-  if (len < 0 || len > (long)sizeof text || rawCall(SYS_pread64, 1, (long)text, len, 0) != len) return;
-  out = *S;
-  memcpy(events, S->events, S->nevents * sizeof(Event));
-  std::copy(S->locs, S->locs + S->nlocs, locs);
+  if (!saved.save()) return;
   uint64_t used = 0;
   for (uint32_t i = 0; i < S->nsnaps; ++i) used |= 1ull << S->snaps[i].slot;
   uint32_t slot = __builtin_ctzll(~used);
@@ -62,7 +83,7 @@ void leaveSnapshot(uint32_t depth) {
     return (int)pid;
   };
   if (int pid = copy()) {
-    if (pid > 0) S->snaps[S->nsnaps++] = {pid, depth, out.nevents, slot};
+    if (pid > 0) S->snaps[S->nsnaps++] = {pid, depth, saved.out.nevents, slot};
     return;
   }
   for (;;) {
@@ -73,18 +94,13 @@ void leaveSnapshot(uint32_t depth) {
     if (!pid) break;
     setFlag(&S->runner, pid);
   }
-  static_cast<ExecOut &>(*S) = out;
-  memcpy(S->events, events, out.nevents * sizeof(Event));
-  std::copy(locs, locs + out.nlocs, S->locs);
-  rawCall(SYS_ftruncate, 1, 0);
-  rawCall(SYS_pwrite64, 1, (long)text, len, 0);
-  rawCall(SYS_lseek, 1, len, SEEK_SET);
+  saved.restore();
   alarm(O.timeoutSec);
 }
 
 // ---------------------------------------------------------------- in the explorer
-// Children that ended, or will at once, to wait for. Not on the heap (see
-// certify in search.cpp).
+// Children that ended, or will at once, to wait for. Not on the heap: see
+// runChoices in search.h.
 static pid_t exiting[64];
 static int nexiting;
 

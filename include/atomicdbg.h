@@ -1,8 +1,10 @@
 // atomicdbg user API.
 //
-// Production code may include this header; without -DATOMICDBG every macro
-// except ADBG_TEST is a no-op and does not evaluate its arguments. -DADBG_STRESS (adbg stress) registers tests
-// and records assertions and outcomes for native runs (runtime/stress.c).
+// Production code may include this header. Without -DATOMICDBG the macros do
+// nothing and do not evaluate their arguments, and ADBG_TEST defines an unused
+// function.
+// With -DADBG_STRESS (adbg stress) they register tests, and record assertions
+// and outcomes for native runs (runtime/stress.c).
 #pragma once
 
 #define ADBG_STR2(x) #x
@@ -63,15 +65,15 @@ void __adbg_observe(const char *name, long long value);
 #define ADBG_OBSERVE(name, value) __adbg_observe(name, (long long)(value))
 #endif
 
-// ADBG_RACY_SCOPE(); marks the rest of the enclosing block as an
-// adbg::RacyScope.
 #ifdef __cplusplus
 namespace adbg {
+// The value for ADBG_OBSERVE. Floating-point values would lose their fraction.
 template <class T> long long observed(T v) { return (long long)v; }
 long long observed(float) = delete;
 long long observed(double) = delete;
 long long observed(long double) = delete;
 
+// ADBG_RACY_SCOPE(); marks the rest of the enclosing block as a RacyScope.
 // Accesses made while a RacyScope is alive are deliberate races, such as a
 // seqlock's payload copy. They are modelled as relaxed atomic accesses of
 // aligned units (--granule bytes, default 8), like P1478

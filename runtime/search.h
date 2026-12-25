@@ -30,10 +30,10 @@ struct Search {
   Counts n;
   double deadline = 0;   // --time: when to stop, or 0
   int bound = -1;        // being searched; -1: none
-  int done = kNone;      // the largest bound searched completely
+  int doneBound = kNone; // the largest bound searched completely
   bool cutByBound = false; // that bound cut off some schedule
   int rounds = 0;        // --model c++: rounds of the current bound
-  bool complete = false; // the current bound is searched
+  bool boundComplete = false; // the current bound is searched
   bool failed = false;   // the last execution failed; its result is in S
   bool resumed = false;  // from a checkpoint, and not gone on yet
 

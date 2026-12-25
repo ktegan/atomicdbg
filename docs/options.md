@@ -108,7 +108,7 @@ samples all choices.
   independent check (`validate/check_graphs.py`). It includes every plain
   access. Fewer executions then count as equal, so the search may run more of
   them. It finds the same behaviours.
-- `--quiet`: does not print the outcomes.
+- `--quiet`: does not print the outcomes, or the trace of a failure.
 
 [JSON formats](json-format.md) describes the files.
 

@@ -32,26 +32,6 @@ static const char *kindName(int k) {
   return n[k];
 }
 
-struct Src { std::string file; int line = 0, col = 0; };
-
-static Src parseSrc(const char *s) {
-  Src r;
-  if (!s) return r;
-  std::string str = s;
-  auto c2 = str.rfind(':');
-  auto c1 = c2 == std::string::npos || c2 == 0 ? std::string::npos : str.rfind(':', c2 - 1);
-  if (c1 == std::string::npos) { r.file = str; return r; }
-  r.file = str.substr(0, c1);
-  r.line = atoi(str.c_str() + c1 + 1);
-  r.col = atoi(str.c_str() + c2 + 1);
-  return r;
-}
-
-static std::string base(const std::string &f) {
-  auto p = f.rfind('/');
-  return p == std::string::npos ? f : f.substr(p + 1);
-}
-
 static std::string sourceLine(const Src &s) {
   static std::map<std::string, std::vector<std::string>> cache;
   if (s.line <= 0) return "";
@@ -148,7 +128,7 @@ static void printFailure(const TestResult &r) {
     Src s = parseSrc(e.src);
     std::string op = eventText(e);
     if (j > i) op += "  x" + std::to_string(j - i + 1);
-    std::string where = e.src ? base(s.file) + ":" + std::to_string(s.line) : "";
+    std::string where = e.src ? shortSrc(e.src) : "";
     printf("  %5u  T%-2d  %-58s %-18s %s\n", i, e.tid, op.c_str(), where.c_str(),
            e.src ? sourceLine(s).substr(0, 70).c_str() : "");
     i = j;
@@ -216,13 +196,15 @@ static void printAnalysis() {
 }
 
 void printResult(const TestResult &r) {
-  if (S->status == StBound && !r.search.n.execs)
+  if (S->status == StCutOff && !r.search.n.execs)
     printf("INCOMPLETE  %s  all %lu runs were discarded; nothing was checked\n", r.test, (unsigned long)r.search.n.discarded);
-  else if (S->status == StBound)
-    printf("INCOMPLETE  %s  all %lu executions were cut off (%s); nothing was checked\n", r.test, (unsigned long)r.search.n.execs, r.search.n.cutOffBy);
-  if (S->status != StOk && S->status != StBound) {
+  else if (S->status == StCutOff)
+    printf("INCOMPLETE  %s  all %lu executions were cut off (%s); nothing was checked\n", r.test,
+           (unsigned long)r.search.n.execs, r.search.n.cutOffBy);
+  if (S->status != StOk && S->status != StCutOff) {
     printFailure(r);
-    if (S->capped & CapUnseen) printf("  note: the checker does not see what the %s does to shared memory, so this failure may be wrong\n", S->unseen);
+    if (S->capped & CapUnseen)
+      printf("  note: the checker does not see what the %s does to shared memory, so this failure may be wrong\n", S->unseen);
   }
   if (S->status != StOk) return;
   printPass(r);
@@ -294,10 +276,10 @@ static std::string resultJson(const TestResult &r) {
   auto n = [](auto v) { return std::to_string(v); };
   auto field = [](const char *name, const std::string &v) { return std::string("\"") + name + "\":" + v + ","; };
   // S->msg belongs to the last run, which only a failure ends the search with.
-  std::string message = S->status == StOk ? "" : S->status != StBound ? S->msg
+  std::string message = S->status == StOk ? "" : S->status != StCutOff ? S->msg
                         : r.search.n.execs ? r.search.n.cutOffBy : "all runs were discarded";
   std::string s = "\"tool\":\"atomicdbg\",\"kind\":\"check\",\"version\":1," + field("tests", n(O.ntests)) + field("test", jsonStr(r.test)) +
-                  field("result", S->status == StOk ? "\"pass\"" : S->status == StBound ? "\"incomplete\"" : "\"fail\"") +
+                  field("result", S->status == StOk ? "\"pass\"" : S->status == StCutOff ? "\"incomplete\"" : "\"fail\"") +
                   field("status", jsonStr(statusName(S->status))) + field("message", jsonStr(message)) +
                   field("model", jsonStr(O.model)) + field("base_model", jsonStr(O.baseModel));
   s += jsonList("ignored", O.ignore.size(), [&](size_t k) {
