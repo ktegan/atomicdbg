@@ -187,7 +187,7 @@ void cutOff(const char *fmt, ...) {
   std::string msg = f.msg;
   if (staleWaiterCount(f.st))
     msg += std::string("\n  libstdc++'s notify read a stale waiter count and skipped the wake: a lost wakeup "
-                       "in libstdc++ itself (see README); --ignore ") + kIgnoreNotify + " skips these executions";
+                       "in libstdc++ itself (see docs/limitations.md); --ignore ") + kIgnoreNotify + " skips these executions";
   end(f.st, msg.c_str(), f.src);
 }
 

@@ -1,255 +1,294 @@
 # How atomicdbg works
 
-The README has the commands and the limitations.
+The [README](../README.md) has the commands. [Limitations](limitations.md) has
+what the tool does not cover.
 
-- **Instrumentation** (`pass/`). An LLVM pass, loaded with
-  `-fpass-plugin`, replaces each of the following with a call into the
-  runtime:
-  - atomic loads, stores, RMWs and CAS operations, including libatomic's
-    calls for atomics larger than 8 bytes
-  - fences, including `_mm_mfence` and inline assembly with `mfence`,
-    `dmb ish` or a `lock` prefix (taken as seq_cst fences)
-  - memcpy, memset, strlen, strcmp, strcpy, strncpy, memcmp, memchr, strchr
-    and similar functions
-  - plain loads and stores that might reach shared memory, including
-    `thread_local` variables whose address escapes
+## Instrumentation (`pass/`)
 
-  `pass/External.cpp` lists what the calls that are not instrumented do. The
-  pass reports any other call that gets a pointer to memory other threads may
-  see. The runtime then checks whether another thread accesses the same object
-  with no happens-before order between the access and the call. If so, the
-  call may hide a race, and the result is not exhaustive.
+An LLVM pass, loaded with `-fpass-plugin`, replaces each of the following with
+a call into the runtime:
+- atomic loads, stores, RMWs and CAS operations, including libatomic's calls
+  for atomics larger than 8 bytes
+- fences, including `_mm_mfence` and inline assembly with `mfence`, `dmb ish`
+  or a `lock` prefix (taken as seq_cst fences)
+- memcpy, memset, strlen, strcmp, strcpy, strncpy, memcmp, memchr, strchr and
+  similar functions
+- plain loads and stores that might reach shared memory, including
+  `thread_local` variables whose address escapes
 
-  Stack slots whose address never escapes are skipped. Helper functions from
-  `<atomic>` are inlined first, so every event points at the user's source
-  line.
-- **Runtime** (`runtime/`). Threads run one at a time. Before each visible
-  operation, the scheduler chooses which thread runs next.
-  - **Loads:** each load may read any write that coherence and
-    happens-before allow. The runtime tracks this with vector clocks, release
-    sequences and fences. An RMW reads a write no other RMW has read and is
-    placed right after it in modification order.
-  - **Promise analysis** (`pass/PromiseAnalysis.cpp`): finds reads that never
-    need a promised value (see Load buffering). A read is cleared if no later
-    write can depend on it. That holds when, after the read, its thread
-    starts no thread and writes nothing that another thread reads.
-    - A points-to analysis of the whole program decides this for each read at
-      compile time.
-    - Some code it cannot follow: external functions it has no model of,
-      integers turned into pointers, inline assembly, and several
-      instrumented translation units. Reads there may still take promised
-      values. The PASS line counts them as "not covered", with the reason.
-    - It has models of threads, locks, allocation, the C++ exception ABI,
-      libatomic, and the C library functions whose effects LLVM describes.
-    - `--fail-if-not-safe` fails at the first read it does not cover. A pass
-      then means it covered every read.
-    - `--no-promise-analysis` turns it off.
-    - Each cleared read is checked at run time. The run fails with "the
-      promise analysis is wrong" if a later write of its thread is read by
-      another thread, or if its thread starts one.
-    - With a preemption bound, the analysis can change which executions are
-      found: reading a later write's value can save a preemption. Without a
-      bound, the executions found are the same.
-    - `validate/analysis_fuzz.py` compares results with and without it, on generated
-      programs and the litmus corpus. It also checks that planted bugs in the
-      analysis are caught.
+`pass/External.cpp` lists what the calls that are not instrumented do. The
+pass reports any other call that gets a pointer to memory other threads may
+see. The runtime then checks whether another thread accesses the same object
+with no happens-before order between the access and the call. If so, the call
+may hide a race, and the result is not exhaustive.
 
-    A seqlock reader's retry loop needs this analysis. Without it, guessed
-    values stay open until the writer finishes, and the search does not end.
-  - **Load buffering** (`--model c++`): a load, RMW or CAS may also read a
-    promised value, which some later write must then provide. An execution
-    with promises counts only if it meets three conditions:
-    - A later write keeps each promise. Which write does so is a choice.
-    - The keeping thread could have promised the value (certification, below).
-    - The whole execution passes the C++20 checks once every promise is kept:
-      coherence, RMW atomicity, and the seq_cst order.
+Stack slots whose address never escapes are skipped. Helper functions from
+`<atomic>` are inlined first, so every event points at the user's source line.
 
-    **Certification** is the rule of the promising semantics (Kang et al.,
-    POPL 2017). The thread that keeps the promise must be able to write the
-    value alone, together with the threads it starts.
-    - It must be able to do so from its state at the first read of the value,
-      and again after each later step.
-    - While it runs alone, it may read only writes already executed. Its
-      stores go after those of other threads. It may place one earlier only if
-      it really makes that store.
-    - This rules out values out of thin air. For example, it forbids load
-      buffering with a dependency on both sides (`r = x; y = r` against
-      `r = y; x = r`). Arm and POWER forbid that too. It allows load buffering
-      when one side's write does not depend on its read.
-    - The runtime replays the execution to the read and searches that thread's
-      own choices, up to 64 executions. The output says if that cut anything
-      off. The results are cached.
-    - Each new promise is checked at once, for every thread that may still
-      write. If none can keep the promise, the execution is dropped.
+## Runtime (`runtime/`)
 
-    Failures and `ADBG_REACHABLE` hits found while a promise is open count
-    only after the C++20 checks pass. A thread with a data race goes on.
-    Other failures stop the thread. A thread can follow a promised pointer to
-    memory that is not yet allocated, and then crash or hang. The runtime
-    drops such an execution if its signal handlers cannot recover, and the
-    result names this among its limits. A trace shows a promised read as
-    `(promised: a later write's value, not yet written)`.
+Threads run one at a time. Before each visible operation, the scheduler
+chooses which thread runs next.
 
-    A release never keeps a promise, as in the promising semantics. This
-    covers a release write, and a write after a release fence, when the
-    release comes after the first read. Arm, POWER and RISC-V keep the
-    thread's earlier reads before a release. So load buffering needs a
-    relaxed write on the cycle. The keeping write may still belong to the
-    release sequence of an earlier release. It then synchronizes with a
-    reader that acquires, but only if the release came before the acquire.
+### Loads
 
-    The rest is pruning:
-    - Promises are only for cycles, where the keeping write may depend on the
-      read through program order and reads-from. A lock or wait counts as
-      depending on everything before it. Any other later write needs no
-      promise: the search reaches the same execution by running the writer
-      first.
-    - The values offered come from earlier executions. A value is offered if
-      a thread wrote it after reading something, and another thread could
-      still write it. The search repeats while it finds new values, up to 8
-      rounds and 16 values per location.
-    - Accesses that happen after a promised read must respect the promised
-      write's place in modification order. A reread may read the promised
-      write itself or a later promised one. It may pass over at most
-      `--stale-repeat` open promises on the location.
-    - Promise reads count as stale reads for `--stale-repeat`.
-    - An execution is dropped once no thread that may still write a promised
-      value can depend on its read.
-  - **seq_cst:** executions are built without a total order S. After each
-    operation, the C++20 constraints on S (strongly happens-before,
-    coherence, fences) are checked for a cycle. A cycle means that no S
-    explains the execution, and it is dropped.
-  - **Multi-copy atomic** (`--model mca`): the compiler may reorder first,
-    and the hardware then shows each write to all other threads at once.
-    x86, AArch64 and RISC-V do this. POWER and 32-bit Arm do not, and
-    `--model c++` covers them.
+Each load may read any write that coherence and happens-before allow. The
+runtime tracks this with vector clocks, release sequences and fences. An RMW
+reads a write no other RMW has read and is placed right after it in
+modification order.
 
-    The compiler may move an operation as far as its memory order allows:
-    - not before an earlier acquire
-    - not after a later release
-    - not past a seq_cst operation, if it is one itself
-    - not past an operation on the same location
-    - not past a seq_cst fence
-    - an earlier read stays before an acquire fence and all that follows it
-    - a later write stays after a release fence and all that precedes it
+### Load buffering (`--model c++`)
 
-    The hardware may also reorder within a thread. For example, on x86 a
-    store may pass a later load. The compiler may make all these reorderings
-    too, so they need no rule of their own.
+A load, RMW or CAS may also read a promised value, which some later write must
+then provide. An execution with promises counts only if it meets three
+conditions:
+- A later write keeps each promise. Which write does so is a choice.
+- The keeping thread could have promised the value (certification, below).
+- The whole execution passes the C++20 checks once every promise is kept:
+  coherence, RMW atomicity, and the seq_cst order.
 
-    An execution counts only if one order of all operations fits:
-    - these constraints and happens-before
-    - reads-from between threads (a thread may read its own write early)
-    - modification order
-    - from-reads: a read comes before the writes after the one it read
+**Certification** is the rule of the promising semantics (Kang et al., POPL
+2017). The thread that keeps the promise must be able to write the value
+alone, together with the threads it starts.
+- It must be able to do so from its state at the first read of the value, and
+  again after each later step.
+- While it runs alone, it may read only writes already executed. Its stores go
+  after those of other threads. It may place one earlier only if it really
+  makes that store.
+- This rules out values out of thin air. For example, it forbids load
+  buffering with a dependency on both sides (`r = x; y = r` against
+  `r = y; x = r`). Arm and POWER forbid that too. It allows load buffering when one
+  side's write does not depend on its read.
+- The runtime replays the execution to the read and searches that thread's own
+  choices, up to 64 executions. The output says if that cut anything off. The
+  results are cached.
+- Each new promise is checked at once, for every thread that may still write.
+  If none can keep the promise, the execution is dropped.
 
-    An RMW is one point in that order if the hardware runs it as one
-    instruction, as with x86 locked instructions and RISC-V AMOs. Otherwise
-    it is a read and a separate later write, as in a load-exclusive and
-    store-exclusive pair. The model assumes such pairs for every RMW with
-    `aarch64` and `mca`, since compilers emit LDAXR/STLXR loops without LSE
-    atomics, and for compare-exchange with `riscv`. In a pair, acquire orders
-    what follows the read, and release orders what precedes the write. Later
-    stores may become visible before the write.
+Failures and `ADBG_REACHABLE` hits found while a promise is open count only
+after the C++20 checks pass. A thread with a data race goes on. Other failures
+stop the thread. A thread can follow a promised pointer to memory that is not
+yet allocated, and then crash or hang. The runtime drops such an execution if
+its signal handlers cannot recover, and the result names this among its
+limits. A trace shows a promised read as `(promised: a later write's value,
+not yet written)`.
 
-    The runtime makes this check after each read of an older write, each
-    write placed before a newer one, and each kept promise. One result is
-    that readers with acquire loads cannot disagree on the order of two
-    writes (IRIW).
-  - **Non-temporal stores** (`__builtin_nontemporal_store`, `_mm_stream_*`):
-    x86 orders a `MOVNT*` store only by `SFENCE`, `MFENCE` and locked
-    instructions. A thread's non-temporal store is performed at any later
-    point, up to its next RMW, seq_cst store or fence, `_mm_sfence`,
-    synchronisation call or end. It is also performed before the thread's next
-    access to the same bytes. A release store or fence does not publish it. `rc11`, `c++`,
-    `mca` and `x86` use these rules, as C++ gives the builtins no meaning
-    of its own (Rust's is stricter: only `_mm_sfence` orders them). The
-    other hardware models treat them as plain stores, which is how those
-    architectures order them. Non-temporal loads are plain loads.
-  - **Blocking:** pthread mutexes (also recursive and timed), rwlocks,
-    spinlocks, `pthread_once`, function-local statics, condition variables,
-    `sem_t`, C11 `mtx_t`, `cnd_t` and `call_once`, and futex calls
-    (`std::atomic::wait/notify`, `std::latch`, `std::barrier`,
-    `std::counting_semaphore`) block the thread in the scheduler. Lost
-    wakeups then show up as deadlocks. Condition variable and futex waits
-    may wake spuriously.
-    `pthread_mutex_trylock` and similar calls, and waits that time out, are
-    steps of the thread too. A `try_lock` never fails spuriously, which C++
-    allows it to. It is a failure to unlock
-    a mutex, or to wait on a condition variable with it, without holding it.
-  - **Time:** during a test, clocks show the time the run started plus a
-    virtual offset, the same in every execution. A wait with a deadline may
-    time out: for free when no other thread can run, otherwise at the cost
-    of a preemption. A timeout advances the clock to the deadline. Sleeping
-    is such a wait, so it takes no real time.
+A release never keeps a promise, as in the promising semantics. This covers a
+release write, and a write after a release fence, when the release comes after
+the first read. Arm, POWER and RISC-V keep the thread's earlier reads before a
+release. So load buffering needs a relaxed write on the cycle. The keeping
+write may still belong to the release sequence of an earlier release. It then
+synchronizes with a reader that acquires, but only if the release came before
+the acquire.
 
-    A thread that reads a clock twice with nothing in between, or in a spin
-    loop, may be waiting for a time. Each such reading advances the clock,
-    first by 1 ms, then by twice as much each time. So any deadline passes
-    within a few dozen passes. Reading a clock is not a scheduling point:
-    other threads do not run between it and the operation before.
-  - **Spinning:** a thread spins if it reads the newest value at the same
-    place again, and none of its own atomic writes in between changed a value
-    for good. A guard set and cleared around each poll changes nothing for
-    good. Such writes still let other threads run, since one may be waiting
-    for the value in between.
+The rest is pruning:
+- Promises are only for cycles, where the keeping write may depend on the read
+  through program order and reads-from. A lock or wait counts as depending on
+  everything before it. Any other later write needs no promise: the search
+  reaches the same execution by running the writer first.
+- The values offered come from earlier executions. A value is offered if a
+  thread wrote it after reading something, and another thread could still
+  write it. The search repeats while it finds new values, up to 8 rounds and
+  16 values per location.
+- Accesses that happen after a promised read must respect the promised write's
+  place in modification order. A reread may read the promised write itself or
+  a later promised one. It may pass over at most `--stale-repeat` open
+  promises on the location.
+- Promise reads count as stale reads for `--stale-repeat`.
+- An execution is dropped once no thread that may still write a promised value
+  can depend on its read.
 
-    It also spins from the fourth pass in a row on which it did change
-    something, such as a counter of its polls. Such a loop never makes a
-    livelock: if it runs forever, the execution ends at `--max-steps` or
-    `--timeout`.
+### Promise analysis (`pass/PromiseAnalysis.cpp`)
 
-    A spinning thread yields:
-    - If its stack, its `thread_local` variables and the other memory it
-      writes hold what they held before, running it again would only repeat
-      itself. It waits until another thread makes progress.
-    - Otherwise it may continue at the cost of a preemption. That pays for up
-      to 64 more spin reads while the other threads stall. With `--bound -1`
-      it may do so at most 8 times in a row.
+The analysis finds reads that never need a promised value. A read is cleared
+if no later write can depend on it. That holds when, after the read,
+its thread starts no thread and writes nothing that another thread reads.
+- A points-to analysis of the whole program decides this for each read at
+  compile time.
+- Some code it cannot follow: external functions it has no model of, integers
+  turned into pointers, inline assembly, and several instrumented translation
+  units. Reads there may still take promised values. The PASS line counts them
+  as "not covered", with the reason.
+- It has models of threads, locks, allocation, the C++ exception ABI,
+  libatomic, and the C library functions whose effects LLVM describes.
+- `--fail-if-not-safe` fails at the first read it does not cover. A pass then
+  means it covered every read.
+- `--no-promise-analysis` turns it off.
+- Each cleared read is checked at run time. The run fails with "the promise
+  analysis is wrong" if a later write of its thread is read by another thread,
+  or if its thread starts one.
+- With a preemption bound, the analysis can change which executions are found:
+  reading a later write's value can save a preemption. Without a bound, the
+  executions found are the same.
+- `validate/analysis_fuzz.py` compares results with and without it, on
+  generated programs and the litmus corpus. It also checks that planted bugs
+  in the analysis are caught.
 
-    Each call the test makes starts on a cleared stack (4 KB). Otherwise the
-    leftovers of earlier calls would make equal passes look different.
+A seqlock reader's retry loop needs this analysis. Without it, guessed values
+stay open until the writer finishes, and the search does not end.
 
-    The execution is a livelock when no thread can make progress and every
-    waiting thread has gone around its loop once more.
-  - **Search:** every scheduling and read-value choice is a branch in a
-    depth-first search. Each execution runs in a child process.
-    `--max-execs` counts discarded executions too.
-    - On x86-64, an execution leaves stopped copies of itself at its choices,
-      at most 64. A later one starts from the last copy on its path, so it
-      repeats little of what came before.
-    - Without a preemption bound, a thread's start, `pthread_create` and
-      `pthread_join` are not choices: their order against other threads'
-      steps changes nothing.
-  - **Pruning:** the search skips an interleaving if it reaches an execution
-    graph already explored with at least as many preemptions left.
-    - An execution graph is each thread's events, what each read read from,
-      and the modification order of each location. The result line counts
-      distinct complete graphs, as herd7 and GenMC do.
-    - Heap addresses depend on the order in which threads allocate. So a
-      graph names heap memory by the allocating thread, its count of
-      allocations, and the offset. Values that point into the heap are named
-      the same way.
-    - If an allocation gets memory that was freed before, the state records
-      whose block it was. The order of the frees is not recorded. It decides
-      which freed block a later allocation gets.
-    - The test runs with glibc's per-thread malloc cache off. That cache
-      returns blocks when an OS thread exits, and the search does not control
-      that moment. With it off, a run gives the same result each time.
-  - **Mixed sizes:** a load that overlaps atomic locations of other sizes
-    (as `std::shared_ptr` reads both counts at once) reads the newest value
-    of each. If it could have read an older one, that is a limit of the search. Atomic locations never written are dropped when a differently
-    sized access covers them.
-  - **Race detection:** plain accesses go through FastTrack-style race
-    detection.
-- **Static analysis** (`reorder/`). A clang tool builds a flow graph of the
-  memory operations in each function, from clang's CFG. The bodies of called
-  functions are inlined.
-  - It applies the one-directional barrier rules of acquire, release, seq_cst
-    and fences.
-  - It keeps operations on the same location in order. The exception is a
-    store followed by a load, which store forwarding can satisfy early.
-  - A pair is ordered only if it is ordered on every path.
-  - In a loop, it also compares operations across iterations, including an
-    operation with itself.
-  - It does not compare operations in different branches.
+### seq_cst
+
+Executions are built without a total order S. After each operation, the C++20
+constraints on S (strongly happens-before, coherence, fences) are checked for
+a cycle. A cycle means that no S explains the execution, and it is dropped.
+
+### Multi-copy atomic (`--model mca`)
+
+The compiler may reorder first, and the hardware then shows each write to all
+other threads at once. x86, AArch64 and RISC-V do this. POWER and 32-bit Arm
+do not, and `--model c++` covers them.
+
+The compiler may move an operation as far as its memory order allows:
+- not before an earlier acquire
+- not after a later release
+- not past a seq_cst operation, if it is one itself
+- not past an operation on the same location
+- not past a seq_cst fence
+- an earlier read stays before an acquire fence and all that follows it
+- a later write stays after a release fence and all that precedes it
+
+The hardware may also reorder within a thread. For example, on x86 a store may
+pass a later load. The compiler may make all these reorderings too, so they
+need no rule of their own.
+
+An execution counts only if one order of all operations fits:
+- these constraints and happens-before
+- reads-from between threads (a thread may read its own write early)
+- modification order
+- from-reads: a read comes before the writes after the one it read
+
+An RMW is one point in that order if the hardware runs it as one instruction,
+as with x86 locked instructions and RISC-V AMOs. Otherwise it is a read and a
+separate later write, as in a load-exclusive and store-exclusive pair. The
+model assumes such pairs for every RMW with `aarch64` and `mca`, since
+compilers emit LDAXR/STLXR loops without LSE atomics, and for compare-exchange
+with `riscv`. In a pair, acquire orders what follows the read, and release
+orders what precedes the write. Later stores may become visible before the
+write.
+
+The runtime makes this check after each read of an older write, each write
+placed before a newer one, and each kept promise. One result is that readers
+with acquire loads cannot disagree on the order of two writes (IRIW).
+
+### Non-temporal stores (`__builtin_nontemporal_store`, `_mm_stream_*`)
+
+x86 orders a `MOVNT*` store only by `SFENCE`, `MFENCE` and locked
+instructions. A thread's non-temporal store is performed at any later point,
+up to its next RMW, seq_cst store or fence, `_mm_sfence`, synchronisation call
+or end. It is also performed before the thread's next access to the same
+bytes. A release store or fence does not publish it. `rc11`, `c++`, `mca` and
+`x86` use these rules, as C++ gives the builtins no meaning of its own (Rust's
+is stricter: only `_mm_sfence` orders them). The other hardware models treat
+them as plain stores, which is how those architectures order them.
+Non-temporal loads are plain loads.
+
+### Blocking
+
+These calls block the thread in the scheduler, so lost wakeups show up as
+deadlocks:
+- pthread mutexes (also recursive and timed), rwlocks, spinlocks and
+  `pthread_once`
+- condition variables and `sem_t`
+- function-local statics
+- C11 `mtx_t`, `cnd_t` and `call_once`
+- futex calls, which `std::atomic::wait/notify`, `std::latch`, `std::barrier`
+  and `std::counting_semaphore` make
+
+Condition variable and futex waits may wake spuriously.
+`pthread_mutex_trylock` and similar calls, and waits that time out, are steps
+of the thread too. C++ allows a `try_lock` to fail spuriously; here it never
+does. Unlocking a mutex, or waiting on a condition variable with it, without
+holding it is a failure.
+
+### Time
+
+During a test, clocks show the time the run started plus a virtual offset, the
+same in every execution. A wait with a deadline may time out: for free when no
+other thread can run, otherwise at the cost of a preemption. A timeout
+advances the clock to the deadline. Sleeping is such a wait, so it takes no
+real time.
+
+A thread that reads a clock twice with nothing in between, or in a spin loop,
+may be waiting for a time. Each such reading advances the clock, first by 1
+ms, then by twice as much each time. So any deadline passes within a few dozen
+passes. Reading a clock is not a scheduling point: other threads do not run
+between it and the operation before.
+
+### Spinning
+
+A thread spins if it reads the newest value at the same place again, and none
+of its own atomic writes in between changed a value for good. A guard set and
+cleared around each poll changes nothing for good. Such writes still let other
+threads run, since one may be waiting for the value in between.
+
+It also spins from the fourth pass in a row on which it did change something,
+such as a counter of its polls. Such a loop never makes a livelock: if it runs
+forever, the execution ends at `--max-steps` or `--timeout`.
+
+A spinning thread yields:
+- If its stack, its `thread_local` variables and the other memory it writes
+  hold what they held before, running it again would only repeat itself. It
+  waits until another thread makes progress.
+- Otherwise it may continue at the cost of a preemption. That pays for up to
+  64 more spin reads while the other threads stall. With `--bound -1` it may
+  do so at most 8 times in a row.
+
+Each call the test makes starts on a cleared stack (4 KB). Otherwise the
+leftovers of earlier calls would make equal passes look different.
+
+The execution is a livelock when no thread can make progress and every waiting
+thread has gone around its loop once more.
+
+### Search
+
+Every scheduling and read-value choice is a branch in a depth-first search.
+Each execution runs in a child process. `--max-execs` counts discarded
+executions too.
+- On x86-64, an execution leaves stopped copies of itself at its choices, at
+  most 64. A later one starts from the last copy on its path, so it repeats
+  little of what came before.
+- Without a preemption bound, a thread's start, `pthread_create` and
+  `pthread_join` are not choices: their order against other threads' steps
+  changes nothing.
+
+### Pruning
+
+The search skips an interleaving if it reaches an execution graph already
+explored with at least as many preemptions left.
+- An execution graph is each thread's events, what each read read from, and
+  the modification order of each location. The result line counts distinct
+  complete graphs, as herd7 and GenMC do.
+- Heap addresses depend on the order in which threads allocate. So a graph
+  names heap memory by the allocating thread, its count of allocations, and
+  the offset. Values that point into the heap are named the same way.
+- If an allocation gets memory that was freed before, the state records whose
+  block it was. The order of the frees is not recorded. It decides which freed
+  block a later allocation gets.
+- The test runs with glibc's per-thread malloc cache off. That cache returns
+  blocks when an OS thread exits, and the search does not control that moment.
+  With it off, a run gives the same result each time.
+
+### Mixed sizes
+
+A load that overlaps atomic locations of other sizes (as `std::shared_ptr`
+reads both counts at once) reads the newest value of each. If it could have
+read an older one, that is a limit of the search. Atomic locations never
+written are dropped when a differently sized access covers them.
+
+### Race detection
+
+Plain accesses go through FastTrack-style race detection.
+
+## Static analysis (`reorder/`)
+
+A clang tool builds a flow graph of the memory operations in each function,
+from clang's CFG. The bodies of called functions are inlined.
+- It applies the one-directional barrier rules of acquire, release, seq_cst
+  and fences.
+- It keeps operations on the same location in order. The exception is a store
+  followed by a load, which store forwarding can satisfy early.
+- A pair is ordered only if it is ordered on every path.
+- In a loop, it also compares operations across iterations, including an
+  operation with itself.
+- It does not compare operations in different branches.

@@ -17,7 +17,6 @@ answers a different question:
 | `analysis_probes.py` | does the promise analysis ever clear a read that a later write depends on? | generated programs with a known dependency |
 | `sampled.py` | does the search skip an outcome or a failure of locks, semaphores, condition variables, futexes, timeouts, clocks, loops or accesses of two sizes? | random runs, which do not use what the search has seen |
 | `test_axioms.py` | does `axioms.py` reject executions that break each axiom? | hand-written executions |
-
 | `test_checks.py` | do the checks above recognize each kind of difference? | hand-written results |
 
 Each check exits with 0 only if it compared something, found no problem, and
