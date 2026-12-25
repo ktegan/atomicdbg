@@ -27,13 +27,15 @@ import collections, itertools, time
 from . import arm64, weak_models
 from .arm64 import RESULT, SP, STRONG
 from .clocks import at, before, bits, merged, passed, union
-from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS, STUB, Failure
+from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS, STUB, Failure, Step
 from .process import NoVerdict
 
 # data: bytes, or None if the memory is freed. thread: who writes. note: what a load-acquire that sees it learns: (hb, notes), or None.
 Write = collections.namedtuple("Write", "address size data thread note", defaults=(None,))
 # How a thread can end. mem: what it changed. view: that of all that it did. kids: threads that it did not join.
 End = collections.namedtuple("End", "result mem view clock kids log hb notes")
+# A step for the trace of a failure. moment: when it takes effect: (t, 0) if it is the write of time t, (t, 1) if later. kid: the thread that it starts or joins. end: how that ended.
+Event = collections.namedtuple("Event", "step moment kid end", defaults=(None, None))
 PRIVATE, ORDERED, RACY = 0, 1, 2  # memory that other threads: do not use at the same time; use, but never race on; race on
 
 MAX_WRITES = 200          # in the order of writes
@@ -41,6 +43,7 @@ MAX_AHEAD = 40            # writes that a thread makes, on its own, to show that
 VIEWS = "old_reads", "old_writes", "new_reads", "new_writes", "control", "release"  # those of a Thread
 PRIVATE_STEPS = 2000      # after so many, a thread stops at each load: it may spin on memory not yet known as shared
 MAX_PRIVATE = 20_000_000  # instructions without a stop
+TRACE_TIME = 60           # seconds to find the trace of a failure
 
 
 class Restart(Exception):
@@ -68,7 +71,8 @@ class Thread:
     promises: the times of its writes that it has not made yet. kids: {thread: the state in which it started}.
     wait: the time since when it sleeps in a futex call. mixed: it has joined a thread, and others still run.
     silent: the states in which it wrote what was already there, since its last other write.
-    alone: no other thread runs. start: the time from which the order of writes counts; `mem` has what was before."""
+    alone: no other thread runs. start: the time from which the order of writes counts; `mem` has what was before.
+    trace: its Events so far, while the search looks for the trace of a failure: (the earlier ones, the last)."""
 
     def __init__(self, id, pc, regs, mem, clock):
         self.id, self.pc, self.regs, self.views, self.mem, self.clock = id, pc, list(regs), [0] * len(regs), mem, clock
@@ -76,7 +80,7 @@ class Thread:
         self.coherence, self.forward, self.kids, self.monitor, self.promises, self.log = {}, {}, {}, None, frozenset(), ()
         self.old_reads = self.old_writes = self.new_reads = self.new_writes = self.control = self.release = 0
         self.alone, self.start, self.created, self.heap, self.key, self.stop = False, 0, 0, 0, None, None
-        self.wait, self.mixed, self.silent = None, False, frozenset()
+        self.wait, self.mixed, self.silent, self.trace = None, False, frozenset(), None
 
     def copy(self):
         new = Thread.__new__(Thread)
@@ -131,19 +135,21 @@ def of(process, start_time, limit):
     first = Thread(0, process.test, arm64.start(0, STACKS + STACK - 4096, STUB + end, process.tp), {}, (0,))
     first.alone = True
     models = {a: m for n, m in weak_models.FUNCTIONS.items() for a in process.symbols.get(n, [])}
-    return Search(emulator, models, [STUB + end], first.simplify(), start_time + limit, handles)
+    return Search(emulator, models, [STUB + end], first.simplify(), start_time + limit, handles, process)
 
 
 class Search:
     """emulator: arm64.Emulator. models: {address: what replaces the function there} (weak_models.py).
     ended: the addresses where a thread has ended. first: the first thread's state. handles: (pthread_t, thread pointer) of each thread.
-    sizes: of the allocated blocks."""
+    sizes: of the allocated blocks. process: gives names to addresses. here: (thread, address of its next instruction, its state) for the
+    threads that a failure is about."""
 
     arch = arm64
 
-    def __init__(self, emulator, models, ended, first, deadline, handles=()):
+    def __init__(self, emulator, models, ended, first, deadline, handles=(), process=None):
         self.emulator, self.models, self.ended, self.first, self.deadline = emulator, models, frozenset(ended), first, deadline
-        self.handles, self.sizes, self.starting = handles, {}, False
+        self.handles, self.sizes, self.starting, self.process = handles, {}, False, process
+        self.tracing, self.events, self.here, self.initial = False, [], [], first
         self.apart = False                                # in a segment()
         self.shared, self.racy = set(), set()             # addresses of bytes that are not PRIVATE, and that are RACY
         self.accesses = collections.defaultdict(set)      # {byte: {(thread, its clock, whether it writes)}}
@@ -222,10 +228,73 @@ class Search:
     def size(self):
         return f"{self.orders} orders of writes, {sum(r.size for r in self.results.values())} states"
 
-    def path(self):
-        return []
+    # ------------------------------------------------------------ the trace of a failure
+    def explain(self, writes):
+        """Runs the threads again for one order of writes and notes their steps. Sets `events` and `here` for the execution that fails.
+        Returns the failure, or None if it finds none."""
+        self.tracing, self.deadline = True, time.time() + TRACE_TIME
+        self.whole.update(self.parent)  # so that all threads count time in the same way
+        root = None
+        while not root:
+            self.known, self.results = {}, {}
+            try: root = self.alone(self.initial, writes)
+            except Restart: pass  # what the first thread did before it had company also tells which memory is shared
+            except OutOfTime: return None
+        if not root.failure and not root.stuck: return None
+        failure, self.executed, self.waits = root.failure, {}, []
+        self.follow(root, root.failed if failure else root.stuck_at, "failure" if failure else "stuck")
+        self.events = in_order(self.executed)
+        return failure or Failure(self.waiting_text())
 
-    here = ()
+    def follow(self, r, i, want, joined=False):
+        """Adds the steps of a thread up to node i of its graph, and those of the threads that it creates. want: "failure" or "stuck" if this
+        thread or one of those must get there. joined: its creator deals with the threads that it leaves behind."""
+        th = r.nodes[i][0]
+        events, trace = [], th.trace
+        while trace:
+            trace, event = trace
+            events.append(event)
+        self.executed[th.id] = events = events[::-1]
+        for e in events:
+            if e.end:
+                kid = self.alone(e.kid, r.order)
+                self.follow(kid, kid.ended[e.end], None, True)
+        if joined: return
+        if want == "failure" and th.stop is r.failure:
+            self.here.append((th.id, th.pc, th))
+            want = None
+        elif want == "stuck" and th.stop != "end":
+            self.here.append((th.id, th.pc, th))
+            self.waits.append(th)
+        for kid in th.kids.values():
+            if kid.new_reads >> r.count: continue
+            k = self.alone(kid, r.order)
+            if want == "failure" and k.failure is r.failure:
+                self.follow(k, k.failed, want)
+                want = None
+            elif want == "stuck" and k.stuck: self.follow(k, k.stuck_at, want)
+            else: self.follow(k, k.settled, None)
+
+    def waiting_text(self):
+        joining = lambda th: th.pc in self.models
+        if spinning := [f"T{th.id}" for th in self.waits if not joining(th) and not th.wait]: return f"livelock: {', '.join(spinning)} never ends"
+        where = lambda th: self.models[th.pc].name if joining(th) else f"a futex call on {self.name(th.regs[0])}"
+        return "deadlock: " + ", ".join(f"T{th.id} waits in {where(th)}" for th in self.waits)
+
+    def name(self, address):
+        return self.process.describe(address) if self.process else hex(address)
+
+    def path(self):
+        """The Steps up to the failure, in the order in which they take effect."""
+        return self.events
+
+    def callers(self, th):
+        """Addresses in the functions that called the code which th runs. They are what looks like a return address, so some may be wrong."""
+        words, sp = [th.regs[arm64.LR]], th.regs[SP] & ~7
+        for w in range(sp, min(sp + 1024, STACKS + (th.id + 1) * STACK), 8):
+            data = (th.notes.get(w) or th.mem.get(w) or (self.emulator.word(w),))[0]
+            words.append(int.from_bytes(data, "little"))
+        return [a - 1 for a in words if self.process.is_code(a)]
 
     # ------------------------------------------------------------ the order of writes
     def run(self):
@@ -253,6 +322,9 @@ class Search:
         self.starting = False
         if isinstance(th.stop, NoVerdict): raise th.stop
         if th.stop: return self.first
+        self.initial = self.first.copy()
+        self.initial.mem.update((w, (self.emulator.word(w), 0)) for w in th.mem)
+        self.initial.simplify()
         for w, (data, _) in th.mem.items(): self.emulator.words[w] = data
         th.mem = {}
         return th.simplify()
@@ -268,8 +340,9 @@ class Search:
             self.orders += 1
             r = self.alone(self.first, writes)
             self.check_races(r)
-            if r.failure: raise r.failure
-            if r.stuck: raise Failure(r.stuck)
+            if isinstance(r.failure, NoVerdict): raise r.failure
+            if r.failure or r.stuck:
+                raise self.explain(writes) or r.failure or Failure("deadlock or livelock")
             for end in r.ends:
                 for logs in itertools.product(*({e.log for e in self.alone(k, writes).ends} for k in end.kids)):
                     log = sum(logs, end.log)
@@ -366,7 +439,9 @@ class Alone:
     able: it can keep its own promises, whatever the threads do that it creates. starts: {key: the start of a thread that it creates}.
     loads: the RACY memory that it loads, in units of 4 bytes. accesses: {4 bytes: those to ORDERED memory, also of the threads that it
     creates: (thread, hb, whether it writes, address, size, whether it synchronizes)}. Only what comes after no write ahead of the order. ends: a list of End.
-    failure: a Failure or NoVerdict that it can reach, or None. stuck: a description, if it can wait for ever once no thread writes."""
+    failure: a Failure or NoVerdict that it can reach, or None. stuck: it can wait for ever once no thread writes.
+    nodes: its graph, kept only while the search looks for a trace. These are then nodes: failed, where it has the failure or has created a
+    thread that has it; stuck_at; ended, {End: node}; settled, one where it has kept its promises."""
 
     def __init__(self, search, first, order, run=True):
         self.search, self.emulator, self.order, self.count, self.t = search, search.emulator, order, len(order), first.id
@@ -406,7 +481,8 @@ class Alone:
                 for new, more, promises, spurious in self.steps(th, ahead):
                     self.next[at].append((add(new, ahead + more), promises, spurious))
             at += 1
-        self.size, self.nodes = len(nodes), nodes
+        self.size = len(nodes)
+        if search.tracing: self.nodes = nodes
         previous, real = [[] for _ in nodes], [[] for _ in nodes]  # real: without spurious wakeups
         for i, out in enumerate(self.next):
             for j, _, spurious in out:
@@ -432,7 +508,7 @@ class Alone:
         good = leading_to(settled, previous)
         self.ok = 0 in good
         self.able = self.ok or 0 in leading_to({i for i, (th, _) in enumerate(nodes) if not th.promises}, previous)
-        self.promises, self.ends, self.failure, self.stuck, self.starts = {}, {}, None, None, {}
+        self.promises, self.ends, self.failure, self.stuck, self.starts = {}, {}, None, False, {}
         if not self.ok: return
         writing, added = set(), set()
 
@@ -451,16 +527,19 @@ class Alone:
                 promise(k.promises.items())
                 self.loads |= k.loads
                 for unit, found in k.accesses.items(): self.accesses[unit] |= found
-                self.failure = worse(self.failure, k.failure)
         waits = {}  # {node: the thread that it wants to join}
         for i in sorted(settled):
             th, ahead = nodes[i]
             if ahead: continue
-            if th.stop == "end": self.ends[self.end(th, first)] = None
-            elif th.stop: self.failure = worse(self.failure, th.stop)
+            # A thread that it created fails only if this one has kept its promises too: it may have to join that thread first.
+            for failure in [th.stop if th.stop != "end" else None, *(k.failure for k in kids(th))]:
+                if failure and worse(self.failure, failure) is not self.failure: self.failure, self.failed = failure, i
+            if th.stop == "end": self.ends.setdefault(self.end(th, first), i)
+            elif th.stop: pass
             elif (model := search.models.get(th.pc)) and model.name == "pthread_join":
                 waits[i] = search.alone(th.kids[weak_models.joined(search, th, th.regs[0])], self.order)
-        self.ends = list(self.ends)
+        self.ended, self.ends = self.ends, list(self.ends)
+        self.settled = min((i for i in settled if not nodes[i][1]), default=0)
         moving = leading_to(writing | {i for i in settled if nodes[i][0].stop} | {i for i, k in waits.items() if not k.stuck}, real)
         for i in sorted(settled):
             th, ahead = nodes[i]
@@ -468,10 +547,9 @@ class Alone:
             others = kids(th)
             if any(not k.ends and not k.stuck for k in others): continue
             if i in waits: self.stuck = waits[i].stuck
-            elif th.stop == "end": self.stuck = next((k.stuck for k in others if k.stuck), None)
-            elif i not in moving:
-                asleep = not any(not spurious for _, _, spurious in self.next[i]) and self.emulator.instruction(th.pc).kind == "syscall"
-                self.stuck = f"deadlock: T{self.t} waits in a futex call on {{{th.regs[0]:#x}}}" if asleep else f"livelock: T{self.t} never ends"
+            elif th.stop == "end": self.stuck = any(k.stuck for k in others)
+            else: self.stuck = i not in moving
+            self.stuck_at = i
 
     def useful(self, th, ahead):
         """Whether th can still keep its promises, and add to them if it has made writes ahead of the order."""
@@ -507,6 +585,15 @@ class Alone:
         th.see(view)
         th.start, th.alone, th.mixed, th.silent, th.monitor = now, True, False, frozenset(), None
 
+    def note(self, th, what, pc, reads=(), writes=(), moment=None, kid=None, end=None):
+        """Adds a step to the trace of th, if the search looks for one. moment: when it takes effect, if not after all before."""
+        if not self.search.tracing: return
+        shared = lambda parts: tuple((a, d) for a, d in parts if a in self.search.shared)
+        shown = shared(reads), shared(writes)
+        if (reads or writes) and not any(shown): return
+        if moment is None: moment = th.everything().bit_length(), 1
+        th.trace = th.trace, Event(Step(th.id, what, pc, *shown), moment, kid, end)
+
     # ------------------------------------------------------------ running
     def proceed(self, th, ahead):
         """Runs th up to its next choice. Sets th.stop if there is none: "end" or a Failure or NoVerdict. It may change th."""
@@ -538,6 +625,10 @@ class Alone:
         """Runs th up to its next step that uses the order of writes. Returns (th, instructions, whether it paused in what may be a
         loop, its accesses to ORDERED memory). The result does not depend on the order, except that the times in views have other
         numbers. So it is kept with the times numbered from 1."""
+        if self.search.tracing:
+            self.trace, self.search.apart = [], True
+            try: return *self.run(th), self.trace
+            finally: self.trace, self.search.apart = None, False
         instruction = self.emulator.decoded.get(th.pc)
         if instruction and (instruction.exclusive or instruction.kind == "atomic") and th.pc not in self.search.models: return th, 0, False, ()
         used = union(th.views, union(getattr(th, name) for name in VIEWS))
@@ -614,6 +705,7 @@ class Alone:
                     v = ("R" in i.before and th.old_reads) | ("W" in i.before and th.old_writes)
                     if "R" in i.after: th.new_reads |= v
                     th.new_writes, th.pc = th.new_writes | v, i.next
+                    self.note(th, "fence", pc)
                 elif kind == "nothing": th.pc = i.next
                 elif kind == "isb": th.new_reads, th.pc = th.new_reads | th.control, i.next
                 elif kind in ("exclusive", "atomic"): break
@@ -791,6 +883,11 @@ class Alone:
             if choice not in out: out.append(choice)
         return out
 
+    def moment(self, th, address, n, view, times):
+        """When a load takes effect. view, times: as in choices(). It sees the last write before that."""
+        if times is None: return view.bit_length(), 1
+        return max(view.bit_length(), self.behind(th, address, n).bit_length(), times if type(times) is int else max(times)), 1
+
     def saw(self, th, i, address, n, view, times):
         """Updates th's views after a load."""
         if times is not None: th.coherence[address, n] = self.behind(th, address, n) | view
@@ -802,7 +899,9 @@ class Alone:
         if any(data is None for _, data, _, _ in chosen): raise Failure("use of freed memory")
         out, _, th.pc = self.emulator.run(i, th.regs, tuple((a, d) for a, d, _, _ in chosen))
         address_view = union(th.views[r] for r in i.address)
-        for a, d, view, times in chosen: self.saw(th, i, a, len(d), view, times)
+        for a, d, view, times in chosen:
+            self.note(th, "run", i.pc, ((a, d),), moment=self.moment(th, a, len(d), view, times))
+            self.saw(th, i, a, len(d), view, times)
         if i.exclusive: th.monitor = chosen[0][0], sum(len(c[1]) for c in chosen), chosen[0][3]
         whole = union(c[2] for c in chosen)
         if i.acquire:
@@ -843,6 +942,7 @@ class Alone:
         if not monitor or monitor[:2] != (address, i.size): return [(failed, (), ())]
         data = b"".join(((0 if r is None else th.regs[r]) & (1 << 8 * i.each) - 1).to_bytes(i.each, "little") for r in i.data)
         view = union(th.views[r] for r in i.data if r is not None)
+        self.note(failed, "fail", i.pc, writes=((address, data),))
         done = []
         for new, more, promises in self.write(th, ahead, i, address, data, union(th.views[r] for r in i.address), view, monitor[2], True):
             new.monitor, new.pc = None, i.next
@@ -858,7 +958,7 @@ class Alone:
         for _, old, view, times in self.choices(th, ahead, i, address, n):
             if old is None: raise Failure("use of freed memory")
             out, writes, next_pc = self.emulator.run(i, th.regs, ((address, old),))
-            new = th.copy()
+            new, moment = th.copy(), self.moment(th, address, n, view, times)
             self.saw(new, i, address, n, view, times)
             for r, x in out: new.regs[r], new.views[r] = x, view
             new.pc = next_pc
@@ -868,20 +968,21 @@ class Alone:
                     if i.acquire:
                         new.see(view)
                         self.learn(new, times, ahead)
+                    self.note(new, "run", i.pc, ((address, old),), moment=moment)
                     found.append((new, (), ()))
                     continue
             data = bytearray(old)
             for a, d in writes: data[a - address:a - address + len(d)] = d
-            for after, more, promises in self.write(new, ahead, i, address, bytes(data), address_view, data_view, times, False, th.old_reads):
+            for after, more, promises in self.write(new, ahead, i, address, bytes(data), address_view, data_view, times, False, th.old_reads, read=((address, old),)):
                 if i.acquire:
                     after.see(view | (after.old_writes if i.release else 0))
                     self.learn(after, times, ahead)
                 found.append((after, more, promises))
         return found
 
-    def write(self, th, ahead, i, address, data, address_view, data_view, seen=None, exclusive=False, old_reads=None, size=None):
+    def write(self, th, ahead, i, address, data, address_view, data_view, seen=None, exclusive=False, old_reads=None, size=None, read=()):
         """The ways to write: (state, new writes, promises). It may change th. data: None frees `size` bytes. seen: the times of the writes that the load of an atomic operation saw.
-        exclusive: the thread's own writes may come between. old_reads: the loads before an atomic operation."""
+        exclusive: the thread's own writes may come between. old_reads: the loads before an atomic operation. read: what it loaded."""
         n, last = size or len(data), (th.old_reads if old_reads is None else old_reads) | th.old_writes
         view = address_view | data_view
         low = view | th.control | th.new_writes | (last if i.release else 0)
@@ -890,6 +991,7 @@ class Alone:
             self.put(th, address, data, view, kind)
             th.old_writes, th.control = th.old_writes | low, th.control | address_view
             if i.release == STRONG: th.release |= low
+            self.note(th, "run", i.pc, read, ((address, data),), (low.bit_length(), 1))
             return [(th, (), ())]
         low |= self.behind(th, address, n)
         first = low.bit_length()
@@ -932,8 +1034,36 @@ class Alone:
             new.forward[address, n] = t, view, exclusive or i.kind == "atomic"
             new.promises = th.promises - {t}
             if i.release: new.hb = passed(th.id, th.hb)
+            if data is not None: self.note(new, "run", i.pc, read, ((address, data),), (t, 0))
             out.append((new, (write,) if t == now else (), ((write, low),) if t == now and first <= self.count else ()))
         return out
+
+
+def in_order(events):
+    """The Steps of all threads in the order in which they take effect. events: {thread: its Events in the order of the program}. A step that
+    takes effect before an earlier one of its thread gets that one as `over`."""
+    waiting = {}
+    for t, own in events.items():
+        moments, queue = {}, []
+        for e in own:
+            step, moment = e.step, max(e.moment, max((moments.get(a, (0, 0)) for a, _ in e.step.reads + e.step.writes), default=(0, 0)))
+            for a, _ in step.writes: moments[a] = moment
+            over = next((old.step for old, m in queue if m > moment and old.step.reads + old.step.writes), None)
+            queue.append((e._replace(step=step._replace(over=over)), moment))
+        waiting[t] = sorted(queue, key=lambda x: x[1])
+    starts, out, last = {e.kid.id for own in events.values() for e in own if e.kid and not e.end}, [], None
+
+    def ready(t):
+        event = waiting[t][0][0]
+        return t not in starts and not (event.end and waiting.get(event.kid.id))
+
+    while any(waiting.values()):
+        left = [t for t in waiting if waiting[t]]
+        last = min([t for t in left if ready(t)] or left, key=lambda t: (waiting[t][0][1], t != last, t))
+        event, _ = waiting[last].pop(0)
+        if event.kid and not event.end: starts.discard(event.kid.id)
+        out.append(event.step)
+    return out
 
 
 def worse(a, b):

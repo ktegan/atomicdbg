@@ -236,3 +236,13 @@ ADBG_TEST(streams) {
   ADBG_ASSERT(x == 1);
 }
 #endif
+
+// x is written after the join of `a`, so `a` never sees it.
+ADBG_TEST(written_after_join) {
+  atomic<int> x{0};
+  thread a([&] { ADBG_ASSERT(x.load(RLX) == 0); });
+  thread b([&] { x.load(RLX); });
+  a.join();
+  x.store(1, RLX);
+  b.join();
+}

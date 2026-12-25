@@ -7,7 +7,7 @@
   adbg strengthen FILE...  find changes that cost nothing on x86 and make the tests pass on weaker hardware
   adbg explain FILE...   explain a failing execution by the C++ rules, and what would forbid it
   adbg stress  FILE...   run the tests natively, optimized, many times on this machine
-  adbg binary  FILE...   check the compiled machine code of the tests, on all x86 executions
+  adbg binary  FILE...   check the compiled machine code of the tests, on all executions of x86 or ARM64
   adbg build             build the tool itself (done automatically when needed)
 
 The core commands print text and can write JSON (--json). Graphical views are
@@ -188,12 +188,13 @@ def main():
     p.add_argument("--tsan", action="store_true", help="build with ThreadSanitizer to report data races")
     add_compile_options(p)
 
-    p = command("binary", binary, "check the machine code of the tests, on all x86 executions")
+    p = command("binary", binary, "check the machine code of the tests, on all executions of the processor that it is for")
     p.add_argument("files", nargs="+", help="test file(s), or one program built with -DADBG_STRESS and linked with runtime/binary.c")
     p.add_argument("--test", help="run only this test")
     p.add_argument("--time", type=float, default=60, metavar="SEC", help="stop the search of a test after SEC seconds (default 60)")
     p.add_argument("--results", metavar="FILE", help="append each test's result to FILE, one JSON object per line")
     p.add_argument("--opt", default="-O2")
+    p.add_argument("--target", choices=["aarch64"], help="compile for ARM64 (with Clang) and check its executions")
     add_compile_options(p)
 
     command("build", lambda args: build_tool(), "build the tool")

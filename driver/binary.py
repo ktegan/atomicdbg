@@ -1,5 +1,5 @@
-"""adbg binary: checks the machine code of the tests, as the compiler and linker made it, on x86-TSO."""
-import hashlib, json, os, pathlib, platform, re, subprocess, sys, tempfile, time
+"""adbg binary: checks the machine code of the tests, as the compiler and linker made it, on x86-TSO or ARM64."""
+import hashlib, json, os, pathlib, platform, re, shutil, subprocess, sys, tempfile, time
 
 from driver import runner
 from driver.toolchain import CC, CXX, ROOT, Compiler, is_c, is_source, usage
@@ -12,8 +12,8 @@ def binary(args):
     if args.time <= 0: usage("--time must be positive")
     with tempfile.TemporaryDirectory() as tmp:
         program = os.path.realpath(args.files[0])
-        if len(args.files) > 1 or is_source(program) or not is_program(program): program = build(args.files, Compiler.of(args), args.opt, tmp)
-        elif args.cxxflags or args.define or args.include: usage("compiler flags have no effect on a finished program")
+        if len(args.files) > 1 or is_source(program) or not is_program(program): program = build(args.files, Compiler.of(args), args.opt, tmp, args.target)
+        elif args.cxxflags or args.define or args.include or args.target: usage("compiler flags have no effect on a finished program")
         results = run_tests(program, args.test, args.time)
     if args.results:
         with open(args.results, "a") as f: f.writelines(json.dumps(r) + "\n" for r in results)
@@ -22,7 +22,7 @@ def binary(args):
 
 def unavailable():
     """Why adbg binary cannot run here, or ""."""
-    if platform.machine() != "x86_64" or sys.platform != "linux": return "adbg binary needs Linux on x86-64"
+    if platform.machine() not in NAMES or sys.platform != "linux": return "adbg binary needs Linux on x86-64 or ARM64"
     try:
         import capstone, unicorn
     except ImportError as e:
@@ -35,29 +35,43 @@ def is_program(file):
     return head[:4] == b"\x7fELF" and head[16] in (2, 3) and not re.search(r"\.so(\.|$)", file)
 
 
-def build(files, compiler, opt, tmp):
+def cross(target):
+    """The flags with which Clang compiles, and those with which it links, for another processor. ADBG_SYSROOT: where that one's
+    libraries are, if not where the distribution installs them."""
+    if not target: return [], []
+    if "clang" not in pathlib.Path(CXX).name: usage(f"--target needs Clang. For GCC, set ADBG_CXX and ADBG_CC to a compiler for {target}")
+    root, name = os.environ.get("ADBG_SYSROOT"), pathlib.Path(CXX).name.replace("clang++", "lld")
+    flags = [f"--target={target}-linux-gnu", *([f"--sysroot={root}", f"--gcc-toolchain={root}/usr"] if root else [])]
+    return flags, [*flags, f"-fuse-ld={name if shutil.which(name) else 'lld'}"]
+
+
+def build(files, compiler, opt, tmp, target=None):
     """Builds the tests with the user's compiler and flags. Only -g is added, which does not change the code."""
-    commands, inputs = {}, []
+    commands, inputs, (compiling, linking) = {}, [], cross(target)
     for i, f in enumerate(pathlib.Path(f).resolve() for f in files):
         inputs.append(f"{tmp}/{i}.o" if is_source(f) else str(f))
-        if is_source(f): commands[inputs[-1]] = compiler.command(f, opt, "-g", "-pthread", "-DADBG_STRESS")
+        if is_source(f): commands[inputs[-1]] = compiler.command(f, *compiling, opt, "-g", "-pthread", "-DADBG_STRESS")
     start, program = f"{tmp}/start.o", f"{tmp}/test"
-    commands[start] = [CC, "-O1", str(ROOT / "runtime/binary.c")]
+    commands[start] = [CC, *compiling, "-O1", str(ROOT / "runtime/binary.c")]
     for out, command in commands.items():
         if subprocess.run([*command, "-c", "-o", out]).returncode: sys.exit("adbg: compilation failed")
-    if subprocess.run([CXX, opt, "-g", "-pthread", *inputs, start, *compiler.cxxflags, "-o", program]).returncode: sys.exit("adbg: link failed")
-    print("built with: " + " ".join([CC if all(map(is_c, files)) else CXX, opt, *(f"-D{d}" for d in compiler.define), *compiler.cxxflags]))
+    if subprocess.run([CXX, *linking, opt, "-g", "-pthread", *inputs, start, *compiler.cxxflags, "-o", program]).returncode: sys.exit("adbg: link failed")
+    print("built with: " + " ".join([CC if all(map(is_c, files)) else CXX, *([f"--target={target}"] if target else []), opt, *(f"-D{d}" for d in compiler.define), *compiler.cxxflags]))
     return program
 
 
 def run_tests(program, only, limit):
     """Checks the program's tests, or one of them, for `limit` seconds each. Prints and returns their results."""
-    from binary.process import NoVerdict, starter
+    from binary.process import NoVerdict, machine_of, starter
     data = pathlib.Path(program).read_bytes()
     made_by = subprocess.run(["readelf", "-p", ".comment", program], capture_output=True, text=True).stdout
     made_by = ", ".join(dict.fromkeys(re.findall(r"\]\s+(.*)", made_by))) or "unknown"
     print(f"program: sha256 {hashlib.sha256(data).hexdigest()[:16]}, compilers: {made_by}", flush=True)
-    listed = subprocess.run([*starter(program), program, "--list"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if (machine := machine_of(program)) not in ("x86_64", "aarch64"): sys.exit(f"adbg: programs for {NAMES.get(machine, machine)} are not supported")
+    try: command = starter(program)
+    except NoVerdict as e: sys.exit(f"adbg: {e}")
+    listed = subprocess.run([*command, program, "--list"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if command and listed.returncode: sys.exit(f"adbg: the program does not start: {listed.stderr.strip()}")
     if listed.returncode or b"adbg_binary_start" not in data:
         sys.exit("adbg: this program is not linked with runtime/binary.c, or is stripped")
     tests = [t for t in listed.stdout.split() if only in (None, t)]
@@ -109,24 +123,20 @@ def run_test(program, test, limit):
 
 def print_trace(process, steps, here):
     """Prints the steps that led to a failure, and where threads are then. here: {thread: its position, and its callers'}."""
-    from binary.layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS
-    from binary.models import FUNCTIONS
+    def access(a, d): return f"{process.describe(a)} = {int.from_bytes(d, 'little'):#x}"
 
-    def name(a):
-        for what, start, size in ("stack", STACKS, STACK), ("thread data", BLOCKS, BLOCK), ("heap", HEAPS, HEAP):
-            if start <= a < start + MAX_THREADS * size: return f"T{(a - start) // size}'s {what}+{(a - start) % size:#x}"
-        return process.name(a) or hex(a)
-
-    def access(a, d): return f"{name(a)} = {int.from_bytes(d, 'little'):#x}"
+    def brief(s): return f"its {'store to' if s.writes else 'load of'} {process.describe((s.writes or s.reads)[0][0])}"
 
     lines, out = process.lines({s.rip for s in steps} | {a for at in here.values() for a in at}), []
     for s in steps:
         if s.what == "store": text = "store  " + ", ".join(access(*w) for w in s.writes) + "  reaches memory"
+        elif s.what == "fail": text = "store  " + ", ".join(access(*w) for w in s.writes) + "  fails"
         elif s.what in ("wake", "timeout"): text = {"wake": "wakes up spuriously", "timeout": "times out"}[s.what]
         elif s.writes and s.reads: text = "rmw    " + ", ".join(access(*r) for r in s.reads) + "  ->  " + ", ".join(access(*w) for w in s.writes)
         elif s.reads: text = "load   " + ", ".join(access(*r) for r in s.reads)
         elif s.writes: text = "store  " + ", ".join(access(*w) for w in s.writes)
         else: text = "fence" if s.what == "run" else s.what
+        if s.over: text += f"  (before {brief(s.over)})"
         out.append(f"    T{s.thread}  {text:<62}  {os.path.basename(lines.get(s.rip, ''))}".rstrip())
     for t, addresses in here.items():
         own = [lines[a] for a in addresses if a in lines]

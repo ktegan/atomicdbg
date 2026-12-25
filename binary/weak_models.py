@@ -48,6 +48,8 @@ class Call:
 
     # What library.py needs
     @property
+    def pc(self): return self.th.pc
+    @property
     def thread(self): return self.th.id
     @property
     def heap(self): return self.th.heap
@@ -60,6 +62,7 @@ class Call:
             step = min(n, 8 - address % 8)
             _, d, view, times = self.pick(self.alone.choices(self.th, self.ahead + self.new, self, address, step))
             if d is None: raise Failure("use of freed memory")
+            self.alone.note(self.th, "run", self.pc, ((address, d),), moment=self.alone.moment(self.th, address, step, view, times))
             self.alone.saw(self.th, self, address, step, view, times)
             data, address, n = data + d, address + step, n - step
         return data
@@ -84,6 +87,7 @@ class Call:
         if kind == RACY: self.write(address, None, size)
         elif kind == ORDERED: self.alone.record(self.th, self.ahead + self.new, self, address, size, True)
         self.alone.drop(self.th, address, size, kind)
+        if kind != PRIVATE: self.alone.note(self.th, "free", self.pc)
 
     def string(self, address):
         out = b""
@@ -155,6 +159,7 @@ def pthread_create(c, out, attributes, function, argument, *_):
     kid.hb = th.hb + (0,) * (t + 1 - len(th.hb))
     kid.start = th.start
     th.kids[t], th.created, th.alone = kid.simplify(c.alone), th.created + 1, False
+    c.alone.note(th, "pthread_create", th.pc, kid=kid)
     return 0
 
 
@@ -181,6 +186,7 @@ def pthread_join(c, handle, result, *_):
                 if data[k] != start[k]: c.alone.put(th, w + k, data[k:k + 1], 0, PRIVATE)
     c.alone.take(th, (end.hb, end.notes))
     th.see(end.view)
+    c.alone.note(th, "pthread_join", th.pc, kid=kid, end=end)
     th.clock = merged(th.clock, end.clock)
     del th.kids[t]
     th.kids.update((k.id, k) for k in end.kids)
@@ -223,11 +229,13 @@ def futex(c, address, operation, value, timeout):
         if data is None: raise Failure("use of freed memory")
         alone.saw(c.th, c, address, 4, view, times)
         c.th.see(view)
+        alone.note(c.th, "futex wait", c.pc)
         if data != struct.pack("<I", value): return AGAIN
         # A wakeup without a reason is the same as no wait at all: nothing else can tell.
         what = c.pick(["sleep"] * (not c.th.alone) + ["wake"] + ["timeout"] * bool(timeout), always=True)
         if what != "sleep":
             c.spurious = what == "wake"
+            alone.note(c.th, what, c.pc)
             return 0 if what == "wake" else TIMED_OUT
         seen, waiting = c.pick(waiters(c, queue))
         c.write(queue, waiting + bytes([c.thread]), 8, seen)
@@ -244,11 +252,13 @@ def futex(c, address, operation, value, timeout):
         count = min(value, len(waiting))
         if not count:
             c.th.see(at(seen))
+            alone.note(c.th, "futex wake", c.pc)
             return 0
         c.release = True
         woken = c.pick(list(library.combinations(waiting, count)))
         c.write(queue, bytes(t for t in waiting if t not in woken), 8, seen)
         c.th.see(c.th.coherence[queue, 8])
+        alone.note(c.th, "futex wake", c.pc)
         return count
     raise NoVerdict(f"futex operation {operation} is not modelled")
 

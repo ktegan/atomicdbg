@@ -14,7 +14,7 @@ import collections, hashlib, itertools, marshal, struct, time
 from . import models
 from .clocks import before, merged, passed
 from .emulator import DONE, R, Emulator, words
-from .layout import MAX_THREADS, STACK, STACKS, Failure
+from .layout import MAX_THREADS, STACK, STACKS, Failure, Step
 from .process import NoVerdict
 
 # buffer: ((address, bytes, address of the instruction), ...), the oldest store first.
@@ -25,9 +25,6 @@ from .process import NoVerdict
 Thread = collections.namedtuple("Thread", "regs clock buffer latched pending wait heap", defaults=((), (), (), None, 0))
 # mem: {word address: 8 bytes}, what differs from the start. freed: {word address: thread that freed it}. log: ADBG_OBSERVE.
 State = collections.namedtuple("State", "threads mem freed log")
-# One step, for the trace. what: run (an instruction), load, store (one reaches memory), wake, timeout, or the name of a call.
-Step = collections.namedtuple("Step", "thread what rip reads writes")
-
 PRIVATE_STEPS = 2000      # after so many, a thread stops at its next load: it may spin on a word not yet known as shared
 MAX_PRIVATE = 20_000_000  # instructions without a stop
 
@@ -312,7 +309,7 @@ class Search:
 
     def where(self, th):
         model = self.models.get(th.regs[0])
-        return model.name if model else f"a futex call on {self.process.name(th.wait[0]) or hex(th.wait[0])}" if th.wait else hex(th.regs[0])
+        return model.name if model else f"a futex call on {self.process.describe(th.wait[0])}" if th.wait else hex(th.regs[0])
 
     def check_progress(self):
         """Fails if the threads can reach a state from which the test never ends, whatever they do."""

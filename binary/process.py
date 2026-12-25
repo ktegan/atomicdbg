@@ -1,7 +1,7 @@
 """A copy of a stopped process: its memory, its symbols and its thread-local data."""
 import bisect, ctypes, dataclasses, os, pathlib, platform, re, shutil, struct, subprocess
 
-from .layout import BLOCK, BLOCKS
+from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS
 
 # The emulator has no AVX, so glibc must choose other string functions. Lazy binding would run the dynamic linker in the test.
 ENVIRONMENT = {"GLIBC_TUNABLES": "glibc.cpu.hwcaps=-AVX,-AVX2,-AVX512F,-AVX512VL,-ERMS,-FSRM,-XSAVE,-XSAVEC", "LD_BIND_NOW": "1"}
@@ -27,7 +27,8 @@ class Process:
 
     def __init__(self, program, test):
         no_randomize = lambda: ctypes.CDLL(None).personality(ADDR_NO_RANDOMIZE)  # the same addresses in every run
-        self.machine = machine_of(program)
+        self.machine, self.program = machine_of(program), os.path.realpath(program)
+        self.emulator = [os.path.realpath(x) for x in starter(program)[:1]]
         self.base = QEMU_BASE if self.machine != platform.machine() else 0
         env = {**os.environ, **ENVIRONMENT} if self.machine == "x86_64" else {**os.environ, "LD_BIND_NOW": "1"}
         p = subprocess.Popen([*starter(program), program, "--test", test], env=env, stdin=subprocess.DEVNULL, preexec_fn=no_randomize)
@@ -56,6 +57,7 @@ class Process:
                 m = re.match(r"(\w+)-(\w+) (\S+) (\w+) \S+ \S+ *(.*)", line)
                 lo, hi, path = int(m[1], 16) - self.base, int(m[2], 16) - self.base, m[5]
                 if self.base and not 0 <= lo < 1 << 47: continue  # QEMU's own memory
+                if path in self.emulator: continue
                 if path.startswith("/"):
                     if not self.modules or self.modules[-1].path != path:
                         with open(path, "rb") as f: relocatable = f.read(18)[16:17] == b"\3"  # ET_DYN
@@ -126,9 +128,14 @@ class Process:
                 return name if address == start else f"{name}+{address - start}"
         return next((pathlib.Path(m.path).name for m in self.modules if m.bias <= address < m.end), None)
 
+    def describe(self, address):
+        """The same, also for the stack, thread data and heap of a thread. Any other address as a number."""
+        for what, start, size in ("stack", STACKS, STACK), ("thread data", BLOCKS, BLOCK), ("heap", HEAPS, HEAP):
+            if start <= address < start + MAX_THREADS * size: return f"T{(address - start) // size}'s {what}+{(address - start) % size:#x}"
+        return self.name(address) or hex(address)
+
     def is_code(self, address):
-        m = self.modules[0]  # the program
-        return m.bias <= address < m.end and not a_library(m.path)
+        return any(m.bias <= address < m.end and m.path == self.program for m in self.modules)
 
     def lines(self, addresses):
         """{address: "/path/file.cpp:12"} for the instructions that the debug information covers."""
