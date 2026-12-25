@@ -224,6 +224,7 @@ static void record(void) {
   if (k == nouts) {
     if (nouts == MAX_OUTCOMES) { outs_full = 1; return; }
     for (int i = 0; i < nobs; ++i) { outs[k].v[i] = vals[i]; outs[k].seen[i] = seen[i]; }
+    outs[k].count = 0;
     ++nouts;
   }
   ++outs[k].count;

@@ -275,6 +275,36 @@ def reorder_input():
                 and bad == 1 and "'missing.h' file not found" in why), out + lam + why
 
 
+def stress_counts_per_test():
+    # each test counts its own outcomes, also when an earlier test had the same ones
+    c = """#include <atomicdbg.h>
+ADBG_TEST(first) { ADBG_OBSERVE("x", 1); }
+ADBG_TEST(second) { ADBG_OBSERVE("x", 1); }
+"""
+    with sources(t__c=c) as d:
+        rc, out = adbg("stress", d / "t.c", "--iterations", 50)
+        return rc == 0 and re.findall(r"(\d+)  x=1;", out) == ["50", "50"], out
+
+
+def atomics_named_after_variables():
+    # not after the fields of std::atomic
+    cpp = """#include <atomicdbg.h>
+#include <atomic>
+#include <thread>
+struct S { int pad; std::atomic<int> member{0}; };
+ADBG_TEST(names) {
+  std::atomic<int> local{0}, array[2];
+  S s;
+  std::thread t([&] { local.store(1); array[1].store(2); s.member.store(3); });
+  t.join();
+  ADBG_ASSERT(false);
+}
+"""
+    with sources(t__cpp=cpp) as d:
+        out = adbg("check", d / "t.cpp")[1]
+        return re.findall(r"store seq_cst  (\S+) = ", out) == ["local", "array+4", "member"], out
+
+
 def stress_thread_exit():
     # threads that end in pthread_exit give their result to join, over many runs; detached ones free their slot
     c = """#include <atomicdbg.h>
@@ -797,4 +827,5 @@ CASES = [analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, wea
          jobs_same_result, full_certification_table, checkpoint_resume, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
-         cache_tracks_headers, cache_tracks_libraries, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit]
+         cache_tracks_headers, cache_tracks_libraries, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit,
+         stress_counts_per_test, atomics_named_after_variables]

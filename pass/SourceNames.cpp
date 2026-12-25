@@ -53,12 +53,19 @@ std::string SourceNames::place(const Instruction &I) {
   return filePath(*Last->getScope()) + ":" + std::to_string(Last->getLine()) + ":" + std::to_string(Last->getColumn());
 }
 
+// Whether G is a field of std::atomic or one of its bases. The atomic object
+// has the better name.
+static bool insideAtomic(const GetElementPtrInst &G, const StructType &ST) {
+  const DILocation *L = G.getDebugLoc().get();
+  return L && inSystemHeader(*L->getScope()) && ST.hasName() && ST.getName().contains("atomic");
+}
+
 std::optional<SourceNames::Field> SourceNames::field(const Instruction &I, Value *P, const DominatorTree &DT) const {
   for (int depth = 0; depth < 16; ++depth) {
     if (auto *G = dyn_cast<GetElementPtrInst>(P)) {
       auto *ST = dyn_cast<StructType>(G->getSourceElementType());
       auto *Idx = G->getNumIndices() == 2 ? dyn_cast<ConstantInt>(G->getOperand(2)) : nullptr;
-      if (ST && Idx && G->hasName() && !G->getName().contains('.') && DT.dominates(G, &I)) {
+      if (ST && Idx && G->hasName() && !G->getName().contains('.') && DT.dominates(G, &I) && !insideAtomic(*G, *ST)) {
         std::string N = FieldNames.lookup({ST, Idx->getZExtValue()}).str();
         if (auto *A = dyn_cast<AllocaInst>(G->getPointerOperand()))
           if (std::string V = variableName(*A); !V.empty()) N = V + "." + N;
