@@ -312,6 +312,7 @@ void runChild(const Test &t, int outFd) {
   firstTurn();
   g_active = true;
   logEv({.kind = EvStart});
+  __adbg_clear();
   t.fn();
   ntDrain();
   while (!othersFinished()) block({.kind = WAll});

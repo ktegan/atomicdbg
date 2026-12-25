@@ -2,6 +2,7 @@
 #include "atomicdbg.h"
 #include <atomic>
 #include <memory>
+#include <pthread.h>
 #include <thread>
 #include <vector>
 using namespace std;
@@ -56,4 +57,21 @@ ADBG_TEST(polls_from_two_places) {
   thread t([&] { while (x.load() != 1 && x.load() != 2) {} });
   x.store(1);
   t.join();
+}
+
+// Tests and threads start on a stack without leftovers, which could make equal
+// passes of a spin loop look different.
+[[gnu::always_inline]] static inline bool filled() {
+  unsigned char b[256];
+  unsigned char *volatile p = b;
+  for (int i = 0; i < 256; ++i)
+    if (p[i] != 0xAA) return false;
+  return true;
+}
+static void *thread_filled(void *) { ADBG_ASSERT(filled()); return nullptr; }
+ADBG_TEST(stack_filled) {
+  ADBG_ASSERT(filled());
+  pthread_t t;
+  pthread_create(&t, nullptr, thread_filled, nullptr);
+  pthread_join(t, nullptr);
 }

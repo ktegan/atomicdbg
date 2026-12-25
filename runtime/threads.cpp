@@ -77,6 +77,7 @@ static void *trampoline(void *p) {
   // destructors: their effects come before the thread ends. With one kernel
   // thread it does not return.
   __cxa_thread_atexit_impl([](void *) { threadExit(); }, nullptr, &__dso_handle);
+  __adbg_clear();
   return t->ret = t->fn(t->arg);
 }
 

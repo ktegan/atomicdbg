@@ -177,7 +177,7 @@ void __adbg_name(void *p, uint64_t n, const char *name) { nameObject((uintptr_t)
 void __adbg_analysis(const char *const *tab, int n) { addUnanalysed(tab, n); }
 void __adbg_functions(void *const *tab, int n) { addFunctions(tab, n); }
 
-// Runs before each call that a test makes: fills the stack the callee will use.
+// Runs before each test, thread and call that a test makes: fills the stack the callee will use.
 // Leftovers of earlier calls would make equal passes of a spin loop look
 // different (see Thread::observe). Not zero, which would hide uninitialized variables.
 void __adbg_clear() {
