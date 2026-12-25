@@ -54,7 +54,9 @@ static std::vector<Limit> limitsHit(const Search &s) {
   auto add = [&](bool hit, const char *kind, const std::string &what) { if (hit) l.push_back({kind, what}); };
   auto n = [](long v) { return std::to_string(v); };
   add(s.cutByBound, "bound", n(s.done) + " preemptions");
-  add(s.n.cutOff, "max-steps", n(O.maxSteps) + " operations per execution (--max-steps)");
+  add(S->capped & CapSteps, "max-steps", n(O.maxSteps) + " operations per execution (--max-steps)");
+  add(S->capped & CapEvents, "events", n(kMaxEvents) + " events per execution");
+  add(S->capped & CapChoices, "choices", n(kMaxChoices) + " choices per execution");
   add(S->capped & CapStale, "stale-repeat", n(O.staleRepeat) + " stale reads in a row (--stale-repeat)");
   add(S->capped & CapSpurious, "spurious", n(O.spurious) + " spurious CAS failures or wakeups in a row (--spurious)");
   add(S->capped & CapSpin, "spin", n(kSpinCap) + " continued spin loop iterations");

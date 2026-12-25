@@ -168,7 +168,8 @@ void discard(const char *why) { end(StDiscarded, why); }
     va_end(ap); \
   }
 
-void cutOff(const char *fmt, ...) {
+void cutOff(Cap limit, const char *fmt, ...) {
+  S->capped |= limit;
   FORMAT(msg, fmt)
   end(StBound, msg);
 }
@@ -200,6 +201,10 @@ bool threadStopped() { return stopped; }
 
 void fail(Status st, const char *src, const char *fmt, ...) {
   FORMAT(msg, fmt)
+  if (!S) { // before main, in a global constructor
+    fprintf(stderr, "adbg: %s, at %s\n", msg, shortSrc(src).c_str());
+    _exit(2);
+  }
   Failure f{st, src, msg, S->failEvent, {}, self ? self->id : -1, self ? self->clock() : 0};
   if (!promisesOpen() || !self) report(f);
   deferred.push_back(f);

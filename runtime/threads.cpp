@@ -106,10 +106,14 @@ int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *
   n->branched = true;
   certifySpawned(*n);
   self->tick();
-  int r = REAL(pthread_create)(&n->handle, attr, trampoline, n);
+  if (int e = REAL(pthread_create)(&n->handle, attr, trampoline, n)) { // refused: as if the thread had ended at once
+    n->st = Finished;
+    n->joined = true;
+    return e;
+  }
   plainWrite((uintptr_t)th, sizeof *th, &n->handle, self->lastSrc); // the new thread may not rely on it
-  if (!r) waitUntilReady(n);
-  return r;
+  waitUntilReady(n);
+  return 0;
 }
 
 int pthread_key_create(pthread_key_t *key, void (*dtor)(void *)) {

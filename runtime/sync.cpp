@@ -25,7 +25,12 @@ namespace adbg {
 struct Obj {
   const void *p;
   uint64_t size;
+  const char *what;
 };
+static Obj mutexObj(const void *m) { return {m, sizeof(pthread_mutex_t), "mutex"}; }
+static Obj objOf(const pthread_rwlock_t *l) { return {l, sizeof *l, "reader-writer lock"}; }
+static Obj objOf(const sem_t *s) { return {s, sizeof *s, "semaphore"}; }
+static Obj onceObj(const void *o) { return {o, 1, "one-time initialization"}; }
 
 // The current thread uses the object at p. That races with its creation and
 // destruction, but not with other uses.
@@ -91,7 +96,7 @@ static bool valid(const Patience &p) {
 static int waitFor(Obj o, const Patience &p) {
   if (!valid(p)) return EINVAL;
   if (!p.tryOnly) {
-    bool timeout = blockUntil({.kind = WLock, .obj = o.p, .clock = p.clock}, p.until);
+    bool timeout = blockUntil({.kind = WLock, .obj = o.p, .what = o.what, .clock = p.clock}, p.until);
     touch(o.p);
     if (!timeout) return 0;
   }
@@ -118,7 +123,6 @@ static int kindOf(const pthread_mutex_t *m) {
   if (m->__data.__kind == -1) undefined(m, "uses a mutex after its destruction");
   return m->__data.__kind & 3;
 }
-static Obj mutexObj(const void *m) { return {m, sizeof(pthread_mutex_t)}; }
 
 static int relock(const void *m, int kind, const Patience &p) {
   Mutex &M = mutexes[m];
@@ -204,7 +208,7 @@ static int rwLock(pthread_rwlock_t *l, bool write, const Patience &p = kForever)
   bool afterWriters = !write && l->__data.__flags == PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP;
   while (R.writer != -1 || (write && R.readers) || (afterWriters && R.readers && !waiters(WLock, l).empty())) {
     if (R.writer == self->id && !p.tryOnly) return EDEADLK;
-    if (int e = waitFor({l, sizeof *l}, p)) {
+    if (int e = waitFor(objOf(l), p)) {
       if (write) wakeWaiters(l); // readers may wait for this writer
       return e;
     }
@@ -213,7 +217,7 @@ static int rwLock(pthread_rwlock_t *l, bool write, const Patience &p = kForever)
     R.writer = self->id;
     self->vc.join(R.readersClock);
   } else ++R.readers, ++R.reads[self->id];
-  acquire({l, sizeof *l}, R.rel, write, !write);
+  acquire(objOf(l), R.rel, write, !write);
   return 0;
 }
 
@@ -225,7 +229,7 @@ static int rwUnlock(pthread_rwlock_t *l) {
   if (!write && !read && !l->__data.__readers) undefined(l, "unlocks a reader-writer lock that it does not hold");
   if (write) R.writer = -1;
   if (read) --R.readers, --R.reads[self->id];
-  Released r = release({l, sizeof *l}, 0, read);
+  Released r = release(objOf(l), 0, read);
   if (write) R.rel = r;
   if (read) R.readersClock.join(r.clock);
   return 0;
@@ -254,9 +258,9 @@ static bool onceBegin(const void *o) {
   Once &I = onces[o];
   while (I.state == Once::Running) {
     if (I.owner == self->id) fail(StDeadlock, self->lastSrc, "T%d recursively runs a one-time initialization", self->id);
-    waitFor({o, 1}, kForever);
+    waitFor(onceObj(o), kForever);
   }
-  if (I.rel.ev >= 0) acquire({o, 1}, I.rel);
+  if (I.rel.ev >= 0) acquire(onceObj(o), I.rel);
   if (I.state == Once::Done) return false;
   I.state = Once::Running;
   I.owner = self->id;
@@ -269,7 +273,7 @@ static void onceEnds(const void *o, decltype(Once::state) state) {
   Once &I = onces[o];
   I.state = state;
   I.owner = -1;
-  I.rel = release({o, 1});
+  I.rel = release(onceObj(o));
 }
 
 static int runOnce(pthread_once_t *o, void (*fn)()) {
@@ -311,8 +315,8 @@ static int semPost(sem_t *s) {
   sched();
   touch(s);
   Semaphore &X = semOf(s);
-  if (X.value == SEM_VALUE_MAX) { noteLook({s, sizeof *s}, X.value); errno = EOVERFLOW; return -1; }
-  Released r = release({s, sizeof *s}, ++X.value);
+  if (X.value == SEM_VALUE_MAX) { noteLook(objOf(s), X.value); errno = EOVERFLOW; return -1; }
+  Released r = release(objOf(s), ++X.value);
   self->spin.wrote((uintptr_t)s, X.value, X.value - 1);
   X.rel.clock.join(r.clock);
   X.rel.ev = r.ev;
@@ -324,8 +328,8 @@ static int semWait(sem_t *s, const Patience &p = kForever) {
   touch(s);
   Semaphore &X = semOf(s);
   while (X.value == 0)
-    if (int e = waitFor({s, sizeof *s}, p)) { errno = e == EBUSY ? EAGAIN : e; return -1; }
-  acquire({s, sizeof *s}, X.rel, --X.value);
+    if (int e = waitFor(objOf(s), p)) { errno = e == EBUSY ? EAGAIN : e; return -1; }
+  acquire(objOf(s), X.rel, --X.value);
   self->spin.wrote((uintptr_t)s, X.value, X.value + 1);
   for (uint32_t c : X.rel.clock.c) self->tell(c); // the event names only the last post
   return 0;
@@ -336,7 +340,7 @@ static int semGetValue(sem_t *s, int *v) {
   touch(s);
   int n = semOf(s).value;
   plainWrite((uintptr_t)v, sizeof *v, &n, self->lastSrc);
-  noteLook({s, sizeof *s}, n);
+  noteLook(objOf(s), n);
   return 0;
 }
 

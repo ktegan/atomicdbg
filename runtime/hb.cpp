@@ -3,18 +3,18 @@
 #include "execution.h"
 #include "symbols.h"
 
-#include <algorithm>
 #include <unordered_map>
 
 namespace adbg {
 
 // A source place: "line" or "file:line".
-struct Place { std::string file; int line = -1; };
-static Place placeA, placeB;
+struct SourcePlace { std::string file; int line = -1; };
+static SourcePlace placeA, placeB;
 static std::unordered_map<const char *, uint8_t> roles;
 static std::vector<std::pair<int, uint32_t>> ranA; // thread and its clock at each run of A
+static size_t lastA[kMaxThreads]; // by thread: the index of its last entry
 
-static Place parse(const std::string &s) {
+static SourcePlace parse(const std::string &s) {
   size_t c = s.rfind(':');
   if (c == std::string::npos) return {"", atoi(s.c_str())};
   return {s.substr(0, c), atoi(s.c_str() + c + 1)};
@@ -25,7 +25,7 @@ void initHbQuery() {
   placeA = parse(O.hbA), placeB = parse(O.hbB);
 }
 
-static bool matches(const Place &h, const char *src) {
+static bool matches(const SourcePlace &h, const char *src) {
   if (h.line < 0 || !src) return false;
   std::string s = src;
   auto c2 = s.rfind(':');
@@ -52,14 +52,17 @@ static uint8_t role(const char *src) {
 bool hbWatched(const char *src) { return role(src); }
 
 void hbPre(const char *src) {
-  if (role(src) & IsA) ranA.push_back({self->id, self->clock()});
+  if (!(role(src) & IsA)) return;
+  lastA[self->id] = ranA.size();
+  ranA.push_back({self->id, self->clock()});
 }
 
 void hbPost(const char *src) {
   if (!(role(src) & IsB)) return;
   __atomic_fetch_add(&S->hbChecks, 1, __ATOMIC_RELAXED);
-  auto end = ranA.end() - (role(src) & IsA ? 1 : 0); // an event does not happen before itself
-  if (std::any_of(ranA.begin(), end, [](auto &a) { return self->vc.c[a.first] >= a.second; })) return;
+  size_t own = role(src) & IsA ? lastA[self->id] : ranA.size(); // an event does not happen before itself
+  for (size_t i = 0; i < ranA.size(); ++i)
+    if (i != own && self->vc.c[ranA[i].first] >= ranA[i].second) return;
   fail(StHb, src, "%s ran without any %s happening before it", shortSrc(src).c_str(), O.hbA.c_str());
 }
 

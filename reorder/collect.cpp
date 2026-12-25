@@ -97,8 +97,10 @@ struct EscapeFinder : RecursiveASTVisitor<EscapeFinder> {
   }
 };
 
-// Locals (not references) assigned after their initialization, or declared
-// in a loop and so initialized again each iteration.
+// Variables whose value may change after their initialization. They are
+// assigned, or something else can assign them: their address is taken, or a
+// reference to non-const is bound to them. Or they are declared in a loop, and
+// so initialized again each iteration.
 struct MutationFinder : RecursiveASTVisitor<MutationFinder> {
   ASTContext &Ctx;
   std::set<const Decl *> &out;
@@ -107,14 +109,26 @@ struct MutationFinder : RecursiveASTVisitor<MutationFinder> {
   bool shouldVisitImplicitCode() const { return true; }
   void mark(const Expr *E) {
     if (auto *D = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts()))
-      if (auto *V = dyn_cast<VarDecl>(D->getDecl()); V && !V->getType()->isReferenceType()) out.insert(V->getCanonicalDecl());
+      if (auto *V = dyn_cast<VarDecl>(D->getDecl())) out.insert(V->getCanonicalDecl());
+  }
+  // E initializes a parameter or variable. An lvalue there binds a reference.
+  void markBound(const Expr *E) {
+    if (E && E->isLValue() && !E->getType().isConstQualified()) mark(E);
+  }
+  bool VisitCallExpr(CallExpr *C) {
+    for (const Expr *A : C->arguments()) markBound(A);
+    return true;
+  }
+  bool VisitCXXConstructExpr(CXXConstructExpr *C) {
+    for (const Expr *A : C->arguments()) markBound(A);
+    return true;
   }
   bool VisitBinaryOperator(BinaryOperator *B) {
     if (B->isAssignmentOp()) mark(B->getLHS());
     return true;
   }
   bool VisitUnaryOperator(UnaryOperator *U) {
-    if (U->isIncrementDecrementOp()) mark(U->getSubExpr());
+    if (U->isIncrementDecrementOp() || U->getOpcode() == UO_AddrOf) mark(U->getSubExpr());
     return true;
   }
   bool VisitCXXOperatorCallExpr(CXXOperatorCallExpr *C) {
@@ -123,6 +137,7 @@ struct MutationFinder : RecursiveASTVisitor<MutationFinder> {
   }
   bool VisitVarDecl(VarDecl *V) {
     if (loops) out.insert(V->getCanonicalDecl());
+    markBound(V->getInit());
     return true;
   }
   bool shouldVisitLambdaBody() const { return true; }
@@ -205,7 +220,7 @@ private:
     std::map<const Decl *, int> share;         // parameters: sharedness of the object referred / pointed to
     std::map<const Decl *, std::string> order; // memory_order parameters -> constant order
   } Fr;
-  std::set<const Decl *> Mutated;              // locals assigned after their initialization
+  std::set<const Decl *> Mutated;              // variables that may change (MutationFinder)
   int Unknown = 0;                             // counter for keys that match nothing
   std::map<const FunctionDecl *, std::unique_ptr<CFG>> Cfgs;
   std::set<const Stmt *> RacyDone;
@@ -745,9 +760,10 @@ private:
       bool isRef = P->getType()->isReferenceType(), isPtr = P->getType()->isPointerType();
       if (isRef || isPtr) callee.share[D] = isPtr ? pointee(args[i]) : sharedness(args[i]);
       callee.varying.erase(D);
+      bool changes = varies(args[i]);
+      if (changes) callee.varying.insert(D);
       if (isRef) callee.alias[D] = key(args[i]);
-      else if (varies(args[i])) callee.varying.insert(D);
-      else callee.alias[D] = isPtr ? key(args[i]) : valueKey(args[i]);
+      else if (!changes) callee.alias[D] = isPtr ? key(args[i]) : valueKey(args[i]);
       if (isMemoryOrder(P->getType()))
         if (std::string o = constOrder(args[i]); !o.empty()) callee.order[D] = o;
     }

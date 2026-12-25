@@ -24,13 +24,16 @@ enum Cap : uint16_t {
   CapReuse = 1024,     // which freed heap block an allocation gets
   CapWide = 2048,      // values in TestOut::wide
   CapMixed = 512,       // older values for loads that overlap atomics of other sizes
-  CapUnseen = 256       // a call that the runtime does not see into: see TestOut::unseen
+  CapUnseen = 256,      // a call that the runtime does not see into: see TestOut::unseen
+  CapSteps = 4096,     // --max-steps
+  CapEvents = 8192,    // kMaxEvents
+  CapChoices = 16384   // kMaxChoices
 };
 // How an execution ended. StAssert to StHang are failures of the test, which
 // --ignore can match. report.cpp names them in this order.
 enum Status : int32_t {
   StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang,
-  StBound,     // cut off by --max-steps
+  StBound,     // cut off by one of the limits that cutOff() takes
   StError,     // misuse, something not supported, or a bug in atomicdbg
   StDiscarded, // does not count: found before, not allowed by the model, or ignored
   StCert       // stopped for a certification (Shared::certReq)

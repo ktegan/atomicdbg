@@ -1,6 +1,8 @@
 // Names of addresses and source places for messages.
 #include "symbols.h"
 
+#include "hash.h"
+
 #include <algorithm>
 #include <cstring>
 #include <unordered_map>
@@ -57,12 +59,12 @@ static std::string demangle(const std::string &n) {
 
 // Named stack variables and struct fields, registered by instrumented code,
 // also by the program's static constructors: these are constructed first.
-struct Obj { uintptr_t addr; uint64_t size; const char *name; };
-static __attribute__((init_priority(101))) std::vector<Obj> Objs;
-static __attribute__((init_priority(101))) std::unordered_map<uintptr_t, uint32_t> ObjAt; // addr * 31 + size -> index
+struct Named { uintptr_t addr; uint64_t size; const char *name; };
+static __attribute__((init_priority(101))) std::vector<Named> Objs;
+static __attribute__((init_priority(101))) std::unordered_map<uintptr_t, uint32_t> ObjAt; // hash of address and size -> index
 
 void nameObject(uintptr_t a, uint64_t n, const char *name) {
-  auto [it, fresh] = ObjAt.try_emplace(a * 31 + n, Objs.size());
+  auto [it, fresh] = ObjAt.try_emplace(mix(a, n), Objs.size());
   if (fresh) Objs.push_back({a, n, name});
   else Objs[it->second].name = name;
 }
@@ -76,14 +78,14 @@ static const Sym *symbolAt(uintptr_t a) {
 std::pair<uintptr_t, uintptr_t> namedObject(uintptr_t a) {
   if (const Sym *s = symbolAt(a)) return {s->addr, s->addr + s->size};
   std::pair<uintptr_t, uintptr_t> r{a, a + 1};
-  for (const Obj &o : Objs)
+  for (const Named &o : Objs)
     if (a >= o.addr && a < o.addr + o.size && o.size > r.second - r.first) r = {o.addr, o.addr + o.size};
   return r;
 }
 
 std::string symbolize(uintptr_t a) {
-  const Obj *best = nullptr;
-  for (const Obj &o : Objs)
+  const Named *best = nullptr;
+  for (const Named &o : Objs)
     if (a >= o.addr && a < o.addr + o.size && (!best || o.size < best->size)) best = &o;
   if (best) return a == best->addr ? best->name : best->name + std::string("+") + std::to_string(a - best->addr);
   if (const Sym *s = symbolAt(a)) {

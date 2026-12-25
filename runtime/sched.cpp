@@ -28,7 +28,7 @@ static std::string describe(const Wait &w) {
   case WNone: break;
   case WJoin: return "joining T" + std::to_string(w.tid);
   case WAll: return "waiting for all threads to finish";
-  case WLock: return "waiting for mutex " + obj();
+  case WLock: return std::string("waiting for ") + w.what + " " + obj();
   case WCond: return "waiting on condition variable " + obj();
   case WFutex: return "waiting for a notify on " + obj();
   case WSleep: return "sleeping";
@@ -131,7 +131,7 @@ static void checkState() {
 static void pickNext(bool step, bool commutes) {
   Thread &t = *self;
   if (promisesOpen()) checkKeepable();
-  if (step && ++S->steps > O.maxSteps) cutOff("execution exceeded %lu steps", (unsigned long)O.maxSteps);
+  if (step && ++S->steps > O.maxSteps) cutOff(CapSteps, "execution exceeded %lu steps", (unsigned long)O.maxSteps);
   // With a preemption bound it stays a choice: the order decides what the bound cuts off.
   if (commutes && S->bound < 0 && t.st == Runnable && !t.spin.kind) return;
   checkState();

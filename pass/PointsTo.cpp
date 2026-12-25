@@ -160,7 +160,9 @@ void PointsTo::spreadEscapes() {
     if (Objs[i].escaped.empty() || Objs[i].kind == Object::Unknown) continue;
     std::string why = Objs[i].escaped;
     if (Objs[i].kind == Object::Func) {
-      for (const Argument &A : cast<Function>(Objs[i].v)->args()) add(&A, unknownPts(why));
+      auto *F = cast<Function>(Objs[i].v);
+      for (const Argument &A : F->args()) add(&A, unknownPts(why));
+      escape(Ret.lookup(F), why);
       continue;
     }
     store({(int)i, AnyOffset}, 1, unknownPts(why));

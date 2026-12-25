@@ -164,7 +164,7 @@ static void printFailure(const TestResult &r) {
 static void printPass(const TestResult &r) {
   const Counts &n = r.search.n;
   printf("PASS  %s  %lu executions (%s)", r.test, (unsigned long)n.execs, r.how.c_str());
-  if (n.cutOff) printf(", %lu pruned by --max-steps", (unsigned long)n.cutOff);
+  if (n.cutOff) printf(", %lu cut off (%s)", (unsigned long)n.cutOff, n.cutOffBy);
   printf("\n");
   for (size_t k = 0; k < O.ignore.size(); ++k)
     if (S->ignored[k]) printf("      --ignore %s matched in %lu executions\n", O.ignore[k].c_str(), (unsigned long)S->ignored[k]);

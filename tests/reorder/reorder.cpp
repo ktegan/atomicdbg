@@ -388,3 +388,41 @@ void free_flag() {
   data[0] = 1; // @ff2
   atomic_flag_clear_explicit(&flag, memory_order_release); // @ff3
 }
+
+// A pointer that changes through a reference or its address points elsewhere.
+void advance(atomic<int> *&p);
+void advance(atomic<int> **p);
+inline void step(atomic<int> *&p) { ++p; }
+// reorder pointer_by_reference: pref1 pref2 swap
+void pointer_by_reference(atomic<int> *p) {
+  p->store(1, memory_order_relaxed); // @pref1
+  advance(p);
+  p->store(2, memory_order_relaxed); // @pref2
+}
+// reorder pointer_by_address: pa1 pa2 swap
+void pointer_by_address(atomic<int> *p) {
+  p->store(1, memory_order_relaxed); // @pa1
+  advance(&p);
+  p->store(2, memory_order_relaxed); // @pa2
+}
+// reorder pointer_stepped_inline: pi1 pi2 swap
+void pointer_stepped_inline(atomic<int> *p) {
+  p->store(1, memory_order_relaxed); // @pi1
+  step(p);
+  p->store(2, memory_order_relaxed); // @pi2
+}
+// reorder pointer_local_reference: pl1 pl2 swap
+void pointer_local_reference(atomic<int> *p) {
+  atomic<int> *&r = p;
+  p->store(1, memory_order_relaxed); // @pl1
+  ++r;
+  p->store(2, memory_order_relaxed); // @pl2
+}
+// A callee that only reads the pointer through a const reference leaves it.
+inline int peek(atomic<int> *const &p) { return p->load(memory_order_relaxed); }
+// reorder pointer_by_const_reference: pc1 pc2 fixed
+void pointer_by_const_reference(atomic<int> *p) {
+  p->store(1, memory_order_relaxed); // @pc1
+  peek(p);
+  p->store(2, memory_order_relaxed); // @pc2
+}

@@ -15,7 +15,7 @@ void seedChoices(uint64_t seed) { rng.seed(seed); }
 uint32_t choose(uint32_t n, ChoiceKind kind) {
   if (n <= 1) return 0;
   uint32_t i = S->nchoices, idx = 0;
-  if (i >= kMaxChoices) cutOff("too many choices in one execution");
+  if (i >= kMaxChoices) cutOff(CapChoices, "too many choices in one execution");
   Choice &c = S->choices[i];
   auto replayed = [i] { return i < S->prefixLen; };
   // Later runs differ here if this choice is new, or replayed with alternatives left.

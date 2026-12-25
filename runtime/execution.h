@@ -48,7 +48,7 @@ bool checked();
 // The execution does not count. why: also the name of the reason in --stats.
 [[noreturn]] void discard(const char *why);
 // A limit stops the execution.
-[[noreturn]] void cutOff(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+[[noreturn]] void cutOff(Cap limit, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 // The test fails, or needs something not supported (StError). src: the failing
 // operation, or null. While promises are open this only stops the current

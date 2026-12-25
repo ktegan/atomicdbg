@@ -27,7 +27,7 @@ std::vector<Loc *> AllLocs;
 static bool isInput(int k) { return k == EvLoad || k == EvRmw || k == EvCasFail || k == EvLock || k == EvPoll || k == EvJoin || k == EvWait; }
 
 int logEv(Event e) {
-  if (S->nevents >= kMaxEvents) cutOff("event log full");
+  if (S->nevents >= kMaxEvents) cutOff(CapEvents, "event log full");
   Thread &t = *self;
   int id = S->nevents++;
   e.tid = t.id;

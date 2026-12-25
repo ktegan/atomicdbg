@@ -305,6 +305,103 @@ ADBG_TEST(names) {
         return re.findall(r"store seq_cst  (\S+) = ", out) == ["local", "array+4", "member"], out
 
 
+def refused_thread():
+    # pthread_create fails: the test goes on without the thread
+    c = """#include <atomicdbg.h>
+#include <pthread.h>
+static void *f(void *a) { return a; }
+ADBG_TEST(refused) {
+  pthread_t t; pthread_attr_t a;
+  pthread_attr_init(&a);
+  pthread_attr_setstacksize(&a, 1ull << 46);
+  ADBG_ASSERT(pthread_create(&t, &a, f, 0) != 0);
+}
+"""
+    with sources(t__c=c) as d:
+        rc, out = adbg("check", d / "t.c")
+        return rc == 0 and "PASS  refused  1 executions (exhaustive" in out, out
+
+
+def names_of_adjacent_objects():
+    # a 32-byte object and the byte at its second address keep their own names
+    cpp = """#include <atomicdbg.h>
+#include <atomic>
+#include <thread>
+ADBG_TEST(names) {
+  struct { char a; std::atomic<char> second; char pad[30]; } object;
+  std::thread t([&] { object.second.store(1); });
+  t.join();
+  ADBG_ASSERT(false);
+}
+"""
+    with sources(t__cpp=cpp) as d:
+        out = adbg("check", d / "t.cpp")[1]
+        return "store seq_cst  second = 1" in out, out
+
+
+def deadlock_names_the_object():
+    c = """#include <atomicdbg.h>
+#include <pthread.h>
+#include <semaphore.h>
+ADBG_TEST(sem) { sem_t s; sem_init(&s, 0, 0); sem_wait(&s); }
+ADBG_TEST(rw) { pthread_rwlock_t l; pthread_rwlock_init(&l, 0); pthread_rwlock_rdlock(&l); pthread_rwlock_wrlock(&l); }
+"""
+    with sources(t__c=c) as d:
+        out = adbg("check", d / "t.c")[1]
+        return "waiting for semaphore s" in out and "waiting for reader-writer lock l" in out, out
+
+
+def other_limits_than_max_steps():
+    # the result names the limit that ended an execution: here the room for events
+    c = """#include <atomicdbg.h>
+#include <stdatomic.h>
+static atomic_int x;
+ADBG_TEST(many) { for (int i = 0; i < 70000; ++i) atomic_store_explicit(&x, i, memory_order_relaxed); }
+"""
+    with sources(t__c=c) as d:
+        out = adbg("check", d / "t.c", "--max-steps", 1000000, "--timeout", 100)[1]
+        return "event log full" in out and "--max-steps" not in out, out
+
+
+def failure_before_main():
+    # an operation in a global constructor that is not supported is an error with a message
+    cpp = """#include <atomicdbg.h>
+_Atomic(__int128) wide;
+struct Init { Init() { __c11_atomic_fetch_add(&wide, 1, __ATOMIC_SEQ_CST); } } init;
+ADBG_TEST(t) {}
+"""
+    with sources(t__cpp=cpp) as d:
+        rc, out = adbg("check", d / "t.cpp")
+        return rc == 2 and "unsupported 16-byte atomic read-modify-write, at t.cpp:3" in out, out
+
+
+def analysis_returned_to_unseen_code():
+    # uninstrumented code changes an object that it gets from a function's result
+    lib = """#include <atomic>
+struct H { std::atomic<int> *p; };
+extern "C" void lib(H *(*get)(), std::atomic<int> *a) { get()->p = a; }
+"""
+    cpp = """#include <atomicdbg.h>
+#include <atomic>
+#include <thread>
+struct H { std::atomic<int> *p; };
+H h;
+std::atomic<int> a, x;
+H *give() { return &h; }
+extern "C" void lib(H *(*)(), std::atomic<int> *);
+ADBG_TEST(t) {
+  lib(give, &x);
+  std::thread t1([&] { a.load(std::memory_order_relaxed); h.p->store(1, std::memory_order_relaxed); });
+  std::thread t2([&] { if (x.load(std::memory_order_relaxed)) a.store(1, std::memory_order_relaxed); });
+  t1.join(); t2.join();
+}
+"""
+    with sources(t__cpp=cpp, lib__cpp=lib) as d:
+        subprocess.run([CXX, "-c", str(d / "lib.cpp"), "-o", str(d / "lib.o")], check=True)
+        rc, out = adbg("check", d / "t.cpp", d / "lib.o", "--model", "c++")
+        return rc == 0 and "PASS  t" in out, out
+
+
 def stress_thread_exit():
     # threads that end in pthread_exit give their result to join, over many runs; detached ones free their slot
     c = """#include <atomicdbg.h>
@@ -828,4 +925,5 @@ CASES = [analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, wea
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
          cache_tracks_headers, cache_tracks_libraries, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit,
-         stress_counts_per_test, atomics_named_after_variables]
+         stress_counts_per_test, atomics_named_after_variables, refused_thread, names_of_adjacent_objects,
+         deadlock_names_the_object, other_limits_than_max_steps, failure_before_main, analysis_returned_to_unseen_code]

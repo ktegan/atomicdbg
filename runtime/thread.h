@@ -32,6 +32,7 @@ enum WaitKind {
 struct Wait {
   WaitKind kind = WNone;
   const void *obj = nullptr;
+  const char *what = ""; // WLock: what kind of object it is
   const void *mutex = nullptr; // of a condition variable's waiter
   int tid = -1;
   uint32_t futexBits = 0;
