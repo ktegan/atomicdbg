@@ -164,7 +164,7 @@ def compile_test(files, compiler, opt, out_dir):
 
 def evict(cache):
     """Deletes test binaries unused for two days, then the least recently used beyond ADBG_CACHE_MB
-    (default 1024). Those used in the last minute stay."""
+    (default 1024). Those used in the last minute stay, and so do builds in progress."""
     cached = []
     for old in cache.glob("test-*"):
         try:
@@ -177,6 +177,7 @@ def evict(cache):
     total, limit, now = sum(c[1] for c in cached), int(megabytes) << 20, time.time()
     for mtime, size, old in sorted(cached):
         if mtime > now - 60 or (mtime > now - 2 * 86400 and total <= limit): break
+        if "." in old.name and mtime > now - 2 * 86400: continue  # an output of build_test
         old.unlink(missing_ok=True)
         total -= size
 

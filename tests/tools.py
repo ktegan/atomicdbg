@@ -229,6 +229,22 @@ def cache_tracks_libraries():
         return ok[0] == 0 and bad[0] == 1, ok[1] + bad[1]
 
 
+def cache_keeps_builds_in_progress():
+    # a full cache deletes an old binary, but not the output of a compiler that has run for two minutes
+    sys.path.insert(0, str(ROOT))
+    from driver.toolchain import evict
+    with tempfile.TemporaryDirectory() as d:
+        names = "test-0123456789ab", "test-0123456789ab.77.0.o.tmp"
+        for n in names:
+            f = pathlib.Path(d) / n
+            f.touch()
+            os.truncate(f, 1 << 40)  # takes no space
+            os.utime(f, (time.time() - 120,) * 2)
+        evict(pathlib.Path(d))
+        left = os.listdir(d)
+    return left == [names[1]], str(left)
+
+
 def unwritable_output():
     # a run whose results are lost does not pass
     f = ROOT / "tests" / "litmus" / "mp.cpp"
@@ -1456,6 +1472,6 @@ CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_riscv64_test
          jobs_same_result, racy_units_same_with_jobs, full_certification_table, checkpoint_resume, checkpoint_with_sleep_sets, sleep_sets_keep_executions, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, sleep_sets_on_random_programs, locks_on_random_programs, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
-         cache_tracks_headers, cache_tracks_libraries, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit,
+         cache_tracks_headers, cache_tracks_libraries, cache_keeps_builds_in_progress, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit,
          stress_counts_per_test, atomics_named_after_variables, refused_thread, names_of_adjacent_objects,
          deadlock_names_the_object, other_limits_than_max_steps, failure_before_main, analysis_returned_to_unseen_code]
