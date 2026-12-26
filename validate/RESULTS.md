@@ -9,17 +9,20 @@ The last run of each check:
 | check | commit | date | result |
 |---|---|---|---|
 | herd7: `rc11`, `c++`, x86 and aarch64 on both corpora | 89f6d71 | 2026-12-26 | 27,204 tests, as in the table below |
+| herd7: `rc11` and `c++` again, `rc11-cpp20.cat` and `cpp20-promising.cat` corrected | ef0c971 | 2026-12-26 | 13,602 tests, the same results |
 | the same tests with racy scopes for the relaxed locations: `rc11`, `c++` and x86 | e281cf0 | 2026-12-25 | all 1,456 tests that have such locations give the results of the atomic versions |
 | herd7: riscv on both corpora | 5356015 | 2026-12-26 | as below |
 | `axioms.py` on every execution of these tests | e281cf0 | 2026-12-25 | none breaks an axiom |
 | `test_axioms.py` | 5356015 | 2026-12-26 | all 37 pass |
 | herd7 on the own-store corpus, all models | 5356015 | 2026-12-26 | as below |
 | `locks_diff.py`, `c++`, `rc11` and `mca` | b814527 | 2026-12-26 | 309 programs compared, no difference |
-| `analysis_fuzz.py`, generated programs | e281cf0 | 2026-12-25 | 412 of 422 tests compared, no difference; 10 reached the limit on executions. 1,359 more at 1f6183f |
-| `analysis_fuzz.py`, planted bugs | e281cf0 | 2026-12-25 | all 9 caught |
+| `analysis_fuzz.py`, generated programs | e281cf0 | 2026-12-25 | 412 of 422 tests compared, no difference; 10 reached the limit on executions. 1,359 more at 1f6183f, 1,193 at 33d2a51 |
+| `analysis_fuzz.py`, planted bugs | 33d2a51 | 2026-12-26 | all 9 caught |
 | `reorder_rules.py`, `c++` and `aarch64` | b21c0c1 | 2026-12-26 | 9,728 pairs, none wrong. `c++`: 5,522 ordered, 3,223 seen out of order, 311 not ordered but never seen out of order |
 | `sampled.py`, four models | 623b1d7 | 2026-12-25 | 250 of 320 programs compared, `--random` finds nothing that the search misses; 70 searches were not exhaustive. 496 of 600 more at af294cb |
-| `bounds.py` | 5356015 | 2026-12-26 | no problem |
+| `bounds.py` | 5356015 | 2026-12-26 | no problem. The 61 tests in `models/` again at 3e8cb87 |
+| `sleep_sets_fuzz.py`, all four searches | ef0c971 | 2026-12-26 | 316 programs compared, no difference |
+| all tests in `tests/litmus` with and without `ADBG_NO_MERGE`: `rc11`, `c++`, x86 | ef0c971 | 2026-12-26 | 1,332 pairs of finished searches equal. `racy_memcmp` differs: the call is not modelled, and the verdict says so |
 | `hw_run.py`, generated part of the main corpus | 0205558 | 2026-12-21 | no state outside atomicdbg's |
 | `hw_run.py`, 60 tests of the own-store corpus | 5356015 | 2026-12-26 | no state outside atomicdbg's |
 | `compiler_diff.py` | | 2026-12-16 | no state outside atomicdbg's |

@@ -1055,6 +1055,13 @@ def checkpoint_with_sleep_sets():
         return p.returncode == 3 and "each step would repeat" in whole and resumed == whole, stopped + whole + resumed
 
 
+def merged_states_keep_executions():
+    # a state also holds the non-temporal stores and repeated string stores that may still come
+    counts = [[re.search(r"PASS .*? (\d+) executions", adbg("check", ROOT / "tests" / "litmus" / f, "--test", t, "--bound", -1, env=env)[1])
+               for f, t in (("nontemporal.cpp", "seqlock_sfence"), ("racy.cpp", "repeat_then_join"))] for env in (None, {"ADBG_NO_MERGE": "1"})]
+    counts = [[m and int(m[1]) for m in c] for c in counts]
+    return counts[0] == counts[1] == [80, 6], f"{counts}"
+
 def sleep_sets_keep_executions():
     # without a bound, steps that commute run in one order only. That saves runs, but no execution or outcome.
     # Several workers do not do this, so they are the reference.
@@ -1469,7 +1476,7 @@ CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_riscv64_test
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, analysis_library_effects, cutoff_warning,
          stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, freed_with_own_operators, freed_by_own_operator, own_malloc, stuck_child_killed,
-         jobs_same_result, racy_units_same_with_jobs, full_certification_table, checkpoint_resume, checkpoint_with_sleep_sets, sleep_sets_keep_executions, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
+         jobs_same_result, racy_units_same_with_jobs, full_certification_table, checkpoint_resume, checkpoint_with_sleep_sets, merged_states_keep_executions, sleep_sets_keep_executions, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, sleep_sets_on_random_programs, locks_on_random_programs, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
          cache_tracks_headers, cache_tracks_libraries, cache_keeps_builds_in_progress, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit,
