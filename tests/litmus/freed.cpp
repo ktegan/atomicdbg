@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -111,6 +112,20 @@ ADBG_TEST(reused_by_library) {
   try { throw runtime_error(s); } catch (const exception &x) { e = x.what(); }
   thread([=] { ADBG_ASSERT(s[599] == '9' && t[0] == '0' && text[n - 1] == '9' && e == s); }).join();
   free(text);
+}
+
+// The same after an operator new that threw.
+ADBG_TEST(reused_after_bad_alloc) {
+  volatile size_t huge = PTRDIFF_MAX;
+  try { operator delete(operator new(huge)); } catch (const bad_alloc &) {}
+  freeBlocks(3000);
+  static string s[20];
+  for (string &x : s) {
+    ostringstream o;
+    o << setw(90) << 1;
+    x = o.str();
+  }
+  thread([] { for (string &x : s) ADBG_ASSERT(x[89] == '1'); }).join();
 }
 
 // After a realloc that fails, the block is still there.

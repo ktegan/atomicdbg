@@ -28,6 +28,7 @@ extern "C" {
 
 char *strdup(const char *s) noexcept { return fresh(REAL(strdup)(s)); }
 char *strndup(const char *s, size_t n) noexcept { return fresh(REAL(strndup)(s, n)); }
+void *aligned_alloc(size_t a, size_t n) noexcept { return fresh(REAL(aligned_alloc)(a, n), n); }
 void *memalign(size_t a, size_t n) noexcept { return fresh(REAL(memalign)(a, n), n); }
 void *valloc(size_t n) noexcept { return fresh(REAL(valloc)(n), n); }
 void *reallocarray(void *p, size_t k, size_t n) noexcept {
@@ -110,9 +111,10 @@ bool adbg::ownMalloc() {
 }
 
 [[gnu::weak]] void *operator new(size_t n) {
-  bool was = quiet;
+  struct Restore { // also when it throws
+    bool was = quiet;
+    ~Restore() { quiet = was; }
+  } restore;
   quiet |= inProgram(__builtin_return_address(0));
-  void *p = realFn<(void *(*)(size_t))&operator new>("_Znwm")(n);
-  quiet = was;
-  return p;
+  return realFn<(void *(*)(size_t))&operator new>("_Znwm")(n);
 }

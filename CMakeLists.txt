@@ -30,6 +30,8 @@ add_library(adbg_rt STATIC
   runtime/threads.cpp runtime/time.cpp runtime/work.cpp)
 target_include_directories(adbg_rt PRIVATE include)
 target_compile_options(adbg_rt PRIVATE -Wall -Wextra -Wno-unused-parameter)
+add_custom_command(TARGET adbg_rt POST_BUILD VERBATIM
+  COMMAND ${CMAKE_SOURCE_DIR}/runtime/hide.sh $<TARGET_FILE:adbg_rt> ${CMAKE_CXX_COMPILER} ${CMAKE_AR} ${CMAKE_NM} ${CMAKE_OBJCOPY})
 
 # Static reorder analyzer (clang tool).
 add_executable(adbg-reorder reorder/main.cpp reorder/collect.cpp reorder/collector.cpp reorder/locations.cpp reorder/order.cpp
