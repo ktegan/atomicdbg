@@ -94,9 +94,10 @@ class Sources:
         """The assembly lines for the test sources at -O2, on this machine unless the flags name another."""
         compiler = self.with_changes(changes)
         def compile(f):
-            # Racy scopes are marks for the checker: here they do nothing.
+            # Marks for the checker: here they do nothing.
+            marks = ["racy(int)", "pool_free(const void *, unsigned long, const char *)", "pool_alloc(const void *, unsigned long, const char *)"]
             unit = self.work / f"cost{self.files.index(f)}{f.suffix}"
-            unit.write_text(f'#include "{f}"\n' + ("" if is_c(f) else 'extern "C" ') + "void __adbg_racy(int enter) { (void)enter; }\n")
+            unit.write_text(f'#include "{f}"\n' + "".join(("" if is_c(f) else 'extern "C" ') + f"void __adbg_{m} {{}}\n" for m in marks))
             run([*compiler.command(unit, "-DATOMICDBG", *flags), "-w", "-O2", "-S", "-o", f"{unit}.s"])
             return [l for l in pathlib.Path(f"{unit}.s").read_text().splitlines() if not l.startswith(("\t#", "\t//"))]
         return sum(parallel(compile, [f for f in self.files if is_source(f)]), [])

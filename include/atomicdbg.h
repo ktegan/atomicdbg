@@ -12,6 +12,27 @@
 #define ADBG_STR(x) ADBG_STR2(x)
 #define ADBG_HERE __FILE__ ":" ADBG_STR(__LINE__) ":0"
 
+#ifdef ATOMICDBG
+#ifdef __cplusplus
+extern "C" {
+#endif
+void __adbg_pool_free(const void *p, unsigned long n, const char *src);
+void __adbg_pool_alloc(const void *p, unsigned long n, const char *src);
+#ifdef __cplusplus
+}
+#endif
+
+// For a program's own memory pool. ADBG_POOL_FREE(p, n): the n bytes at p are
+// free, and any use is an error. ADBG_POOL_ALLOC(p, n): they are a new object.
+// Leave out bytes that the pool uses while the block is free, such as the link
+// of a free list. Only adbg check does something here.
+#define ADBG_POOL_FREE(p, n) __adbg_pool_free(p, n, ADBG_HERE)
+#define ADBG_POOL_ALLOC(p, n) __adbg_pool_alloc(p, n, ADBG_HERE)
+#else
+#define ADBG_POOL_FREE(p, n) ((void)0)
+#define ADBG_POOL_ALLOC(p, n) ((void)0)
+#endif
+
 #if defined(ATOMICDBG) || defined(ADBG_STRESS)
 #ifdef __cplusplus
 extern "C" {

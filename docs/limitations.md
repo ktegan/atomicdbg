@@ -109,8 +109,9 @@ read or write is one made in such a scope.
     compile.
 
   Even `--no-reuse` misses these:
-  - A use of a block in the program's own memory pool, or if the program
-    replaces `malloc`.
+  - A use of a block in the program's own memory pool, unless the pool has
+    [marks](options.md#freed-memory).
+  - A use of a block if the program replaces `malloc`.
   - A use by a system call, such as `write`. The call returns `EFAULT`.
   - A use of a block that was allocated before the test, by code that atomicdbg
     does not compile.

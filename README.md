@@ -87,6 +87,9 @@ Include `atomicdbg.h`. It is harmless in a production build.
 - `ADBG_RACY_SCOPE()` marks deliberate data races, such as the payload copy of a
   seqlock. Plain accesses inside it act as relaxed atomics of up to `--granule`
   bytes. Torn and stale copies are then explored, not reported as data races.
+- `ADBG_POOL_FREE(p, n)` and `ADBG_POOL_ALLOC(p, n)` go into a memory pool of
+  your own. Uses of its free blocks are then reported, as for `free`. See
+  [Freed memory](docs/options.md#freed-memory).
 
 Keep tests small: 2 or 3 threads with a few operations each. Bugs in memory
 ordering almost always show up at that size.

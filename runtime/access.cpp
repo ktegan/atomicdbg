@@ -22,7 +22,7 @@ namespace adbg {
 // ---------------------------------------------------------------- race detection
 static bool conflict(AccessKind a, AccessKind b) {
   auto atomic = [](AccessKind k) { return k == AtomicWrite || k == AtomicRead; };
-  auto write = [](AccessKind k) { return k == AtomicWrite || k == PlainWrite || k == Free; };
+  auto write = [](AccessKind k) { return k == AtomicWrite || k >= PlainWrite; };
   return (write(a) || write(b)) && !(atomic(a) && atomic(b));
 }
 
@@ -35,7 +35,7 @@ struct Shadow {
     uint32_t clk = 0;
     int32_t ev = 0; // S->nevents then
     const char *src = nullptr;
-    bool gone = false; // a free: no use may follow
+    Freed freed = Freed::Usable;
   };
   uint32_t threads = 0; // mask of those that accessed it
   // The thread whose Thread::written includes this byte (-1: none), and the
@@ -46,7 +46,7 @@ struct Shadow {
   std::vector<Access> others;
 
   void add(const Access &a) {
-    if (a.kind == PlainWrite || a.kind == Free) { write = a; return; }
+    if (a.kind >= PlainWrite) { write = a; return; }
     auto it = std::find_if(others.begin(), others.end(), [&](auto &x) { return x.tid == a.tid && x.kind == a.kind; });
     if (it == others.end()) others.push_back(a);
     else *it = a;
@@ -113,23 +113,24 @@ void unseenRacy(uintptr_t a, uint64_t n, bool writes, const char *what, const ch
   addUnseen({a, a + n, a, true, self->id, self->clock(), writes, what, src});
 }
 
-bool access(uintptr_t a, uint64_t n, AccessKind kind, const char *src) {
+// ends: a pool allocates the memory, or gives it back.
+static bool access(uintptr_t a, uint64_t n, AccessKind kind, bool ends, const char *src) {
   Thread &t = *self;
   bool write = kind != PlainRead && kind != AtomicRead;
   const Shadow::Access now{(int8_t)t.id, kind, t.clock(), (int32_t)S->nevents, src};
   int ev = -1; // of the first race
-  static const char *const verbs[] = {"plain read", "atomic write", "atomic read", "plain write", "free"};
+  static const char *const verbs[] = {"plain read", "atomic write", "atomic read", "plain write", "free", "allocation"};
   auto check = [&](const Shadow::Access &x) {
     if (x.tid < 0) return;
     bool ordered = x.tid == t.id || x.clk <= t.vc.c[x.tid];
-    if (ordered && x.gone) {
+    if (ordered && (x.freed == Freed::Gone || (x.freed == Freed::ToPool && !ends))) {
       S->failEvent = logEv({.kind = write ? EvWrite : EvRead, .addr = a, .size = n, .src = src});
       fail(StFreed, src, "use of freed memory: T%d %s at %s; T%d freed %s at %s", t.id, verbs[kind], shortSrc(src).c_str(),
            x.tid, symbolize(a).c_str(), shortSrc(x.src).c_str());
     }
     if (ordered || !conflict(x.kind, kind)) return;
     if (raceIgnored(src, x.src)) return t.tell(mix(x.tid, x.clk)); // the order may decide what the memory holds
-    static const char *const names[] = {"a plain read", "an atomic write", "an atomic read", "a plain write", "a free"};
+    static const char *const names[] = {"a plain read", "an atomic write", "an atomic read", "a plain write", "a free", "an allocation"};
     if (ev < 0) ev = logEv({.kind = write ? EvWrite : EvRead, .addr = a, .size = n, .src = src});
     char msg[512];
     snprintf(msg, sizeof msg, "data race on %s: T%d %s at %s conflicts with %s by T%d at %s; neither happens before the other",
@@ -151,6 +152,8 @@ bool access(uintptr_t a, uint64_t n, AccessKind kind, const char *src) {
   return shared;
 }
 
+bool access(uintptr_t a, uint64_t n, AccessKind kind, const char *src) { return access(a, n, kind, false, src); }
+
 void checkLocked(uintptr_t a, uint64_t n, const char *src) {
   if (const PagedBlock *b = pagedBlock(a); b && b->freed) self->lastSrc = src, access(a, n, AtomicRead, src);
 }
@@ -166,15 +169,20 @@ void newMemory(uintptr_t a, uint64_t n) {
   forgetLocks(a, n);
 }
 
-void freeMemory(uintptr_t a, uint64_t n, bool gone, const char *src) {
-  access(a, n, Free, src);
+void freeMemory(uintptr_t a, uint64_t n, Freed how, const char *src) {
+  access(a, n, Free, how != Freed::ToPool, src);
   for (uintptr_t b = a; b < a + n; ++b) {
     Shadow &s = shadows[b];
     s.setWriter(-1, 0);
     s.others.clear();
-    s.write.gone = gone;
+    s.write.freed = how;
   }
   eraseLocs(a, n);
+}
+
+void poolAllocate(uintptr_t a, uint64_t n, const char *src) {
+  access(a, n, Allocate, true, src);
+  newMemory(a, n);
 }
 
 // ---------------------------------------------------------------- racy scopes

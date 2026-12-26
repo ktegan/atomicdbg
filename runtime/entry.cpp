@@ -159,18 +159,33 @@ void __adbg_at(const char *src) {
   if (active()) self->lastSrc = src;
 }
 
-static void freeBlock(void *p, bool gone, const char *src) {
-  if (!instrumented() || !p) return;
-  uintptr_t a = (uintptr_t)p;
-  size_t n = heapBlockSize(a);
-  if (!n) n = blockSize(p); // allocated elsewhere
+static void freeRange(uintptr_t a, uint64_t n, Freed how, const char *src) {
   self->lastSrc = src;
   ntBefore(a, n);
   // --graphs: the storage ends here, and a later allocation of it is a new
   // object ([new.delete.dataraces]).
   if (!O.graphs.empty()) logEv({.kind = EvFree, .addr = a, .size = n, .src = src});
-  freeMemory(a, n, gone, src);
+  freeMemory(a, n, how, src);
+}
+
+static void freeBlock(void *p, bool gone, const char *src) {
+  if (!instrumented() || !p) return;
+  uintptr_t a = (uintptr_t)p;
+  size_t n = heapBlockSize(a);
+  if (!n) n = blockSize(p); // allocated elsewhere
+  freeRange(a, n, gone ? Freed::Gone : Freed::Usable, src);
   heapFreed(a);
+}
+
+void __adbg_pool_free(const void *p, uint64_t n, const char *src) {
+  if (instrumented()) freeRange((uintptr_t)p, n, Freed::ToPool, src);
+}
+
+void __adbg_pool_alloc(const void *p, uint64_t n, const char *src) {
+  if (!instrumented()) return;
+  self->lastSrc = src;
+  ntBefore((uintptr_t)p, n);
+  poolAllocate((uintptr_t)p, n, src);
 }
 
 // The memory is gone, unless the program has its own malloc.

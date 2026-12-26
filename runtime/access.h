@@ -6,7 +6,7 @@ namespace adbg {
 
 // Accesses in an adbg::RacyScope count as atomic: they race only with plain
 // ones.
-enum AccessKind : uint8_t { PlainRead, AtomicWrite, AtomicRead, PlainWrite, Free };
+enum AccessKind : uint8_t { PlainRead, AtomicWrite, AtomicRead, PlainWrite, Free, Allocate };
 // Checks [a, a+n) for conflicting accesses not ordered by happens-before, and
 // records this one. Returns whether another thread has touched the bytes.
 bool access(uintptr_t a, uint64_t n, AccessKind kind, const char *src);
@@ -16,9 +16,15 @@ void newMemory(uintptr_t a, uint64_t n);
 void checkLocked(uintptr_t a, uint64_t n, const char *src);
 // Forgets the locks, semaphores and once flags there (sync.cpp).
 void forgetLocks(uintptr_t a, uint64_t n);
+// The uses of freed memory that are errors even if they happen after the free.
+// ToPool: all but giving the memory itself back.
+enum class Freed : uint8_t { Usable, ToPool, Gone };
 // The current thread frees [a, a+n). An access races with that until the
-// memory is allocated again. If the block is `gone`, any later use is an error.
-void freeMemory(uintptr_t a, uint64_t n, bool gone, const char *src);
+// memory is allocated again.
+void freeMemory(uintptr_t a, uint64_t n, Freed how, const char *src);
+// The program's own pool allocates [a, a+n). It must have ordered that after
+// the free, which malloc does by itself.
+void poolAllocate(uintptr_t a, uint64_t n, const char *src);
 
 void plainRead(uintptr_t a, uint64_t n, void *out, const char *src);
 void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src);
