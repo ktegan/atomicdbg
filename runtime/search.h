@@ -23,15 +23,17 @@ struct Counts {
   void add(const Counts &o);
 };
 
-// The search of one test: with a preemption bound, or with --time with rising
-// ones. Trivially copyable, for checkpoints.
+// The search of one test: with a preemption bound, or with --time with several. Trivially copyable, for checkpoints.
 struct Search {
   static constexpr int kNone = -2;
   Counts n;
-  double deadline = 0;   // --time: when to stop, or 0
+  double end = 0;        // --time: when to stop, or 0
+  double deadline = 0;   // when to stop the search with the current bound, or 0
   int bound = -1;        // being searched; -1: none
   int doneBound = kNone; // the largest bound searched completely
   bool cutByBound = false; // that bound cut off some schedule
+  bool triedUnbounded = false; // --time: the search without a bound began
+  uint32_t cappedBefore = 0;   // S->capped before it
   int rounds = 0;        // --model c++: rounds of the current bound
   uint64_t execsBefore = 0, cutOffBefore = 0; // those of the smaller bounds
   bool boundComplete = false; // the current bound is searched

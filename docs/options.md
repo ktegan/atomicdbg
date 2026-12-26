@@ -37,8 +37,10 @@ These options apply to `c++` and the models built on it:
 - `--bound N`: at most N preemptions per execution, default 2. -1 means
   unbounded. With -1, a search in one process skips many equivalent orders of
   steps that `--jobs` has to try.
-- `--time SEC`: searches with bound 0, 1, 2, ... until the search is
-  exhaustive or the time runs out. Overrides `--bound`.
+- `--time SEC`: searches with bounds 0, 1 and 2, then without a bound, then
+  with bounds 3, 4, ... until the search is exhaustive or the time runs out.
+  Bounds 1 and 2 end at half of the time. If they end earlier, the search
+  without a bound gets half of the time that is left. Overrides `--bound`.
 - `--stale-repeat N`: how many stale reads of one location a thread may make
   in a row, default 2.
 - `--spurious N`: how many times in a row a `compare_exchange_weak` may fail

@@ -30,7 +30,7 @@ struct Options {
   bool promiseAnalysis = true; // --model c++: no promises at reads the analysis clears
   bool failIfNotSafe = false;  // --model c++: fail at a read the analysis does not cover
   int spurious = 1;          // times in a row a weak CAS may fail, or a condition variable or futex wait may wake, spuriously
-  int timeSec = 0;           // > 0: raise the preemption bound from 0 until this budget is spent
+  int timeSec = 0;           // > 0: search with several bounds until this budget is spent
   bool allSeqCst = false;    // every atomic operation is seq_cst, and racy scopes have a seq_cst fence around each access
   int racyGranule = 8;       // bytes per independently-torn unit in racy scopes
   bool noReuse = false;      // no freed memory is used again, and any use of it is found (pages.h)

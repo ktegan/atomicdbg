@@ -9,20 +9,42 @@
 
 namespace adbg {
 
-// Searches with bound O.bound, or with --time with bounds 0, 1, 2, ... until
-// the time is over.
+// Chooses the next bound to search with --time, and its deadline. Bound 0 may
+// take all the time. The others up to kFirstBounds end at half of the time:
+// they come early as failures with few preemptions are easy to read. Then no
+// bound, which may end sooner than the next one. If that takes too long, the
+// higher bounds. Returns false if the time is over.
+static bool nextBound(Search &r) {
+  constexpr int kFirstBounds = 2;
+  if (r.n.runs() >= O.maxExecs || now() >= r.end) return false;
+  if (!r.triedUnbounded && (!r.boundComplete || r.bound == kFirstBounds)) {
+    r.triedUnbounded = true;
+    r.deadline = r.boundComplete ? (now() + r.end) / 2 : r.end;
+    r.bound = -1;
+    r.cappedBefore = S->capped;
+    return true;
+  }
+  if (!r.boundComplete && r.bound >= 0) return false;
+  if (r.bound < 0) S->capped = r.cappedBefore;
+  r.bound = r.doneBound + 1;
+  r.deadline = r.triedUnbounded ? r.end : r.end - O.timeSec / 2.0;
+  return true;
+}
+
+// Searches with bound O.bound, or with --time with those of nextBound.
 static void searchBounds(const Test &t, Search &r) {
-  if (O.timeSec > 0) r.deadline = now() + O.timeSec;
-  bool rising = r.deadline && !O.randomRuns;
+  const bool rising = O.timeSec > 0 && !O.randomRuns;
   r.bound = rising ? 0 : O.bound;
+  if (O.timeSec > 0) r.end = r.deadline = now() + O.timeSec;
   if (!O.checkpoint.empty()) openCheckpoint(t, r);
-  for (;; ++r.bound) {
+  do {
     search(t, r);
-    if (r.failed || !r.boundComplete) return;
+    if (r.failed) return;
+    if (!r.boundComplete) continue;
     r.doneBound = r.bound;
     r.cutByBound = S->boundHit && r.bound >= 0;
-    if (!r.cutByBound || !rising) return;
-  }
+    if (!r.cutByBound) return;
+  } while (rising && nextBound(r));
 }
 
 static void setResult(Status st, const char *src = nullptr) {

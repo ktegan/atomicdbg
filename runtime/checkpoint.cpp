@@ -61,7 +61,7 @@ struct Header {
   Layout layout;
   uint64_t args;  // hash of Options::fixedArgs
   Search r;
-  double left;    // --time seconds left
+  double savedAt; // now(), which r.end and r.deadline refer to
   int64_t clocks[kClocks]; // clockBase
   Work::Sizes work;
 };
@@ -109,9 +109,9 @@ static void load(const Test &t, Search &r) {
   if (!work().sizesFit() || !eachPart(readPart)) bad("the file is truncated");
   close(fd);
   memcpy(clockBase, h.clocks, sizeof clockBase);
-  double deadline = r.deadline ? now() + h.left : 0;
   r = h.r;
-  r.deadline = deadline;
+  for (double *d : {&r.end, &r.deadline})
+    if (*d) *d += now() - h.savedAt;
   r.resumed = true;
 }
 
@@ -132,7 +132,7 @@ void saveCheckpoint(const Test &t, const Search &r) {
   h.layout = layout;
   h.args = std::hash<std::string>()(O.fixedArgs);
   h.r = r;
-  h.left = r.deadline ? r.deadline - now() : 0;
+  h.savedAt = now();
   memcpy(h.clocks, clockBase, sizeof clockBase);
   h.work = work().size;
   static char tmp[4096]; // not on the heap, whose layout executions inherit

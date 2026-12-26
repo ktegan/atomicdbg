@@ -1217,6 +1217,22 @@ def time_left_over():
     return "(--spurious))" in out and "ran out" not in out, out
 
 
+def time_without_bound():
+    # Bounds 0 to 2 cut off much. The search without a bound then ends long before the higher bounds would, also after a stop.
+    with sources(t__cpp=THREE_ADDERS) as d:
+        args = ["check", d / "t.cpp", "--model", "rc11", "--time", 100]
+        r = d / "r"
+        out = adbg(*args, "--results", r)[1]
+        result = json.loads(r.read_text())
+        args += ["--test", "adders", "--checkpoint", d / "ck"]
+        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args)], stdout=subprocess.PIPE, text=True)
+        time.sleep(2)
+        p.send_signal(signal.SIGINT)
+        stopped = p.communicate()[0]
+        resumed = adbg(*args)[1]
+        return result["exhaustive"] and result["preemption_bound"] == -1 and p.returncode == 3 and resumed == out, out + stopped + resumed
+
+
 def observe_same_name():
     # by two threads at once: the search does not vary which is last
     cpp = """#include <atomicdbg.h>
@@ -1417,7 +1433,7 @@ ADBG_TEST(second_block) { { int n = 1; std::thread t([&] { n = 2; }); t.join(); 
 
 
 CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_riscv64_tests, binary_checks_the_compiled_order, binary_takes_a_program, analysis_hidden_flow, unusual_calls, source_names,
-         weaken_same_test_name, weaken_keeps_edits, random_has_no_bound, max_execs_with_time, time_left_over, observe_same_name,
+         weaken_same_test_name, weaken_keeps_edits, random_has_no_bound, max_execs_with_time, time_left_over, time_without_bound, observe_same_name,
          checkpoint_keeps_the_clock, json_is_utf8, wrong_arguments, stress_unusual_ends, stress_ends_with_adbg,
          analysis_struct_by_value, c_global_name, hb_suffix, hb_irreflexive, weaken_include_path, weaken_shared_line, weaken_non_exhaustive,
          weaken_cost, weaken_crlf_utf8, weaken_leaves_only_sources, uninstrumented_warning, opt_flag, axioms_selftest, checks_selftest, json_output, racy_scopes_as_atomics, explain_data_race, seqlock_cases,

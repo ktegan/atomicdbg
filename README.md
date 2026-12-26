@@ -114,7 +114,7 @@ The options you are most likely to need:
 | `--test NAME` | Run only this test |
 | `--model M` | The memory model. `rc11` (default) is C++ without load buffering, `c++` includes it. `x86`, `aarch64`, `riscv`, `power` and `armv7` model hardware |
 | `--bound N` | At most N preemptions per execution, default 2. -1 means unbounded |
-| `--time SEC` | Raise the bound from 0 for as long as time allows |
+| `--time SEC` | Raise the bound from 0 for as long as time allows, and try the search without a bound |
 | `--jobs N` | Search in N processes |
 | `--checkpoint FILE` | Save a long search, and resume it with the same command |
 | `--random N` | Sample N random executions, when the search is too large to finish |
