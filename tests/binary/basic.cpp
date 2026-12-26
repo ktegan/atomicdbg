@@ -128,6 +128,13 @@ ADBG_TEST(freed_too_early) {
   both([&] { int *q = p.load(ACQ); if (q) seen = *q; }, [&] { delete p.exchange(nullptr); });
 }
 
+// expect freed_inside: which malloc did not return
+ADBG_TEST(freed_inside) {
+  char *volatile p = (char *)malloc(64);
+  memset(p, 5, 64);
+  free(p + 32);
+}
+
 // expect freed_twice: double free
 ADBG_TEST(freed_twice) {
   atomic<int *> p{new int(1)};
@@ -249,4 +256,22 @@ ADBG_TEST(written_after_join) {
   a.join();
   x.store(1, RLX);
   b.join();
+}
+
+// What a thread logs counts, also if nothing joins it or the thread that started it.
+// outcomes detached_twice: 0 1
+ADBG_TEST(detached_twice) {
+  static atomic<int> x;
+  x = 0;
+  thread([] {
+    thread([] { ADBG_OBSERVE("r", x.fetch_add(1, RLX) ? 1 : 0); }).detach();
+    if (x.fetch_add(1, RLX)) ADBG_REACHABLE(true, "last");
+  }).detach();
+}
+
+// A thread can promise its last write only after more writes than the search follows.
+// not finished ARM64 RISC-V many_writes: more than 40 writes ahead
+ADBG_TEST(many_writes) {
+  atomic<int> x{0};
+  both([&] { for (int i = 1; i <= 45; ++i) x.store(i, RLX); }, [&] { ADBG_ASSERT(x.load(RLX) <= 45); });
 }

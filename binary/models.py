@@ -38,14 +38,14 @@ class Call:
     def free(self, address, size): self.search.free(self.thread, address, size)
 
     def note_size(self, start, size):
-        """16 bytes before a block hold its size."""
-        self.search.emulator.write(start - 16, struct.pack("<Q", size + 1))
+        """The 16 bytes before a block hold its size and the inverse of its address. No data of the test looks like that."""
+        self.search.emulator.write(start - 16, struct.pack("<2Q", size, ~start & (1 << 64) - 1))
         return True
 
     def noted_size(self, p):
-        word = lambda a: struct.unpack("<Q", self.search.emulator.read(a, 8))[0]
-        if HEAPS <= p < HEAPS + MAX_THREADS * HEAP: return word(p - 16) - 1 if word(p - 16) and p % 16 == 0 else None
-        return (word(p - 8) & ~7) - 8  # allocated before the test: glibc's header
+        size, mark = struct.unpack("<2Q", self.search.emulator.read(p - 16, 16))
+        if HEAPS <= p < HEAPS + MAX_THREADS * HEAP: return size if mark == ~p & (1 << 64) - 1 else None
+        return (mark & ~7) - 8  # allocated before the test: glibc's header
 
     def observe(self, entry): self.search.log += (entry,)
     def reach(self, key, hit): self.search.reached[key] = self.search.reached.get(key, False) or hit

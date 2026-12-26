@@ -182,7 +182,7 @@ def pthread_join(c, handle, result, *_):
     t = joined(search, th, handle)
     kid = th.kids[t]
     if kid.new_reads >> c.alone.count: raise Blocked  # it has started after writes that are not in the order yet
-    end = c.pick(search.alone(kid, c.alone.order).ends, always=True)  # a step of its own: the kid may also fail
+    end = c.pick(c.alone.kid(kid).ends, always=True)  # a step of its own: the kid may also fail
     for w, data in end.mem:
         start = (kid.mem.get(w) or (c.alone.emulator.word(w),))[0]
         if not data: c.alone.drop(th, w, 8, PRIVATE)

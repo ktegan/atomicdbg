@@ -346,11 +346,11 @@ class Search:
             r = self.alone(self.first, writes)
             self.check_races(r)
             if isinstance(r.failure, NoVerdict): raise r.failure
+            if r.limited: self.complete, self.why = False, f"a thread can write more than {MAX_AHEAD} times without waiting"
             if r.failure or r.stuck:
                 raise self.explain(writes) or r.failure or Failure("deadlock or livelock")
             for end in r.ends:
-                for logs in itertools.product(*({e.log for e in self.alone(k, writes).ends} for k in end.kids)):
-                    log = sum(logs, end.log)
+                for log in self.logs(end, writes):
                     self.outcomes[tuple(sorted(x[1:] for x in log if x[0] == "saw"))] += 1
                     for what, key, *hit in log:
                         if what == "reached": self.reached[key] = self.reached.get(key, False) or hit[0]
@@ -359,6 +359,11 @@ class Search:
             else:
                 for w, view in r.promises.items():
                     if self.needed(writes, w, view): self.todo.append(writes + (w,))
+
+    def logs(self, end, writes):
+        """What a thread that ends like this can log, together with the threads that it leaves behind, and those that they leave."""
+        left = [{log for e in self.alone(k, writes).ends for log in self.logs(e, writes)} for k in end.kids]
+        return {sum(logs, end.log) for logs in itertools.product(*left)}
 
     def dead(self, writes, r):
         """Whether two threads can keep their promises only if they are the next to write to the same place, as when both have
@@ -369,14 +374,14 @@ class Search:
             if w.thread in writers and w.data is not None: places[w.address, w.size].add(w.thread)
         for (address, n), threads in places.items():
             if len(threads) < 2: continue
-            needing, complete, why = 0, self.complete, self.why
+            needing = 0
             old = next((w for w in reversed(writes) if w.address < address + n and address < w.address + w.size), None)
             if old and (old[:2] != (address, n) or old.data is None): continue
             for t in threads:
                 starts = [self.first] if t == self.first.id else [k for k in r.starts.values() if k.id == t]
                 tests = [(k, old.data if old else self.at_start(k, address, n)) for k in starts]
-                needing += bool(tests) and all(data and not self.alone(k, writes + (Write(address, n, data, None),)).able for k, data in tests)
-            self.complete, self.why = complete, why
+                trials = [data and self.alone(k, writes + (Write(address, n, data, None),)) for k, data in tests]
+                needing += bool(trials) and all(trial and not trial.able and not trial.limited for trial in trials)
             if needing > 1: return True
         return False
 
@@ -445,6 +450,7 @@ class Alone:
     loads: the RACY memory that it loads, in units of 4 bytes. accesses: {4 bytes: those to ORDERED memory, also of the threads that it
     creates: (thread, hb, whether it writes, address, size, whether it synchronizes)}. Only what comes after no write ahead of the order. ends: a list of End.
     failure: a Failure or NoVerdict that it can reach, or None. stuck: it can wait for ever once no thread writes.
+    limited: it or a thread that it creates was stopped at MAX_AHEAD.
     nodes: its graph, kept only while the search looks for a trace. These are then nodes: failed, where it has the failure or has created a
     thread that has it; stuck_at; ended, {End: node}; settled, one where it has kept its promises."""
 
@@ -452,7 +458,7 @@ class Alone:
         self.arch = search.arch
         self.search, self.emulator, self.order, self.count, self.t = search, search.emulator, order, len(order), first.id
         self.times_of, self.tidied, self.size, self.loads, self.seen = {}, {}, 0, set(), set()
-        self.accesses, self.trace = collections.defaultdict(set), None
+        self.accesses, self.trace, self.limited = collections.defaultdict(set), None, False
         first.promises = frozenset(i for i, w in enumerate(order, 1) if w.thread == self.t and i > first.start)
         if run: self.explore(first)
 
@@ -461,7 +467,7 @@ class Alone:
         new = Alone.__new__(Alone)
         new.accesses = self.accesses
         new.ok, new.failure, new.stuck, new.size, new.loads, new.able = self.ok, self.failure, self.stuck, self.size, self.loads, self.able
-        new.promises = {w: change(view) for w, view in self.promises.items()}
+        new.limited, new.promises = self.limited, {w: change(view) for w, view in self.promises.items()}
         new.ends = [e._replace(view=change(e.view)) for e in self.ends]
         return new
 
@@ -509,7 +515,7 @@ class Alone:
             t = w.thread
             while t is not None and search.parent[t] != self.t: t = search.parent[t]
             if t is not None: needed.add(t)
-        kids = lambda th: [search.alone(k, self.order) for k in th.kids.values() if not k.new_reads >> self.count]
+        kids = lambda th: [self.kid(k) for k in th.kids.values() if not k.new_reads >> self.count]
         settled = {i for i, (th, _) in enumerate(nodes) if not th.promises and needed <= {*th.kids, *self.joined(th)} and all(k.ok for k in kids(th))}
         good = leading_to(settled, previous)
         self.ok = 0 in good
@@ -543,7 +549,7 @@ class Alone:
             if th.stop == "end": self.ends.setdefault(self.end(th, first), i)
             elif th.stop: pass
             elif (model := search.models.get(th.pc)) and model.name == "pthread_join":
-                waits[i] = search.alone(th.kids[weak_models.joined(search, th, th.regs[self.arch.RESULT])], self.order)
+                waits[i] = self.kid(th.kids[weak_models.joined(search, th, th.regs[self.arch.RESULT])])
         self.ended, self.ends = self.ends, list(self.ends)
         self.settled = min((i for i in settled if not nodes[i][1]), default=0)
         moving = leading_to(writing | {i for i in settled if nodes[i][0].stop} | {i for i, k in waits.items() if not k.stuck}, real)
@@ -556,6 +562,12 @@ class Alone:
             elif th.stop == "end": self.stuck = any(k.stuck for k in others)
             else: self.stuck = i not in moving
             self.stuck_at = i
+
+    def kid(self, start):
+        """What a thread that this one creates can do, for the same order."""
+        r = self.search.alone(start, self.order)
+        self.limited |= r.limited
+        return r
 
     def useful(self, th, ahead):
         """Whether th can still keep its promises, and add to them if it has made writes ahead of the order."""
@@ -1069,7 +1081,7 @@ class Alone:
                              frozenset((w, d) for w, (d, _, _) in th.notes.items())))
             if silent and core in th.silent: continue
             if t == now and len(ahead) >= MAX_AHEAD:
-                self.search.complete, self.search.why = False, f"a thread can write more than {MAX_AHEAD} times without waiting"
+                self.limited = True
                 continue
             new = th.copy()
             new.silent = th.silent | {core} if silent else frozenset()
