@@ -1,5 +1,6 @@
 // Soundness of the search itself: legal schedules and read values must not
 // be skipped, and a PASS must only claim what was explored.
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -288,18 +289,24 @@ ADBG_TEST(who_runs_once) {
   ADBG_REACHABLE(by == 1 && saw, "the second thread, late");
 }
 
-// An allocation may get the block that another thread has just freed.
+// An allocation may get a block that another thread has just freed. There are
+// several, as the runtime may take one itself.
 // args reused_block: --bound -1
 // expect reused_block: assertion
 ADBG_TEST(reused_block) {
-  int *a = new int(1);
-  atomic<int *> head{a};
+  int *a[8];
+  for (int *&p : a) p = new int(1);
+  atomic<int *> head{a[0]};
   atomic<int> freed{0}, x{0};
-  thread t([&] { delete head.exchange(nullptr); freed.store(1, RLX); });
+  thread t([&] {
+    head = nullptr;
+    for (int *p : a) delete p;
+    freed.store(1, RLX);
+  });
   x.store(1, RLX);
   int *b = new int(2);
   freed.load(RLX);
-  bool same = a == b;
+  bool same = find(a, a + 8, b) != a + 8;
   t.join();
   delete b;
   ADBG_ASSERT(!same, "the address was used again");
