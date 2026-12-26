@@ -238,6 +238,8 @@ void search(const Test &t, Search &r) {
     r.boundComplete = false;
     S->sleepSets = mayUseSleepSets();
   }
+  // A checkpoint saves the list of subtrees, which searchParallel keeps also
+  // with one worker. With sleep sets there is one subtree, and searchAlone.
   if (O.randomRuns) sample(t, r);
   else if (S->sleepSets || (O.jobs == 1 && O.checkpoint.empty())) searchAlone(t, r);
   else searchParallel(t, r);

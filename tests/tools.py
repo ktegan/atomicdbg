@@ -951,8 +951,8 @@ def random_all_cut_off():
 
 
 def explain_names_limits():
-    # executions pruned by --max-steps are a limit of the claim; a file with several tests needs --test
-    f = ROOT / "tests" / "litmus" / "wait.cpp"
+    # executions cut off by --max-steps are a limit of the claim; a file with several tests that pass needs --test
+    f = ROOT / "tests" / "litmus" / "coherence.cpp"
     _, many = adbg("explain", f)
     _, cut = adbg("explain", FIX / "steps" / "steps.cpp", "--max-steps", 12)
     return "choose one of the" in many and "within these limits" in cut and "(--max-steps)" in cut, many + cut

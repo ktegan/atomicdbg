@@ -1,7 +1,6 @@
 """adbg binary: checks the machine code of the tests, as the compiler and linker made it, on x86, ARM64 or RISC-V."""
 import hashlib, json, os, pathlib, platform, re, shutil, subprocess, sys, tempfile, time
 
-from driver import runner
 from driver.toolchain import CC, CXX, ROOT, Compiler, is_c, is_source, usage
 
 NAMES = {"x86_64": "x86", "aarch64": "ARM64", "riscv64": "RISC-V"}
@@ -42,7 +41,7 @@ def unavailable():
     """Why adbg binary cannot run here, or ""."""
     if platform.machine() not in NAMES or sys.platform != "linux": return "adbg binary needs Linux on x86-64, ARM64 or RISC-V"
     try:
-        import capstone, unicorn
+        import capstone, unicorn  # noqa: F401
     except ImportError as e:
         return f"adbg binary needs the Python packages unicorn and capstone: pip install unicorn capstone  ({e})"
     return ""

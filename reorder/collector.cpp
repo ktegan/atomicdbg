@@ -632,7 +632,10 @@ private:
     inlineBody(c, args, inRacy(C));
   }
 
-  // Splices the callee's flow graph in at `cur`.
+  // Splices the callee's flow graph in at `cur`: its operations then count as
+  // the caller's, in the caller's names. Does nothing for a callee without a
+  // known body, one in a system header, a recursive call, or one that is
+  // nested too deep.
   void inlineBody(const Callee &c, ArrayRef<Expr *> args, bool racy) {
     if (!c.D || !Opt.inlineCalls) return;
     const FunctionDecl *Def = nullptr;

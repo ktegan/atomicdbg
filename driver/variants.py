@@ -2,7 +2,7 @@
 import collections, dataclasses, json, os, pathlib, re, shutil, subprocess, tempfile
 
 from driver import runner
-from driver.toolchain import Compiler, Overlay, compile_test, dependencies, is_c, is_source, parallel, reorder_command, run, usage
+from driver.toolchain import Overlay, compile_test, dependencies, is_c, is_source, parallel, reorder_command, run, usage
 
 STRENGTH = {"relaxed": 0, "consume": 1, "acquire": 1, "release": 1, "acq_rel": 2, "seq_cst": 3}
 

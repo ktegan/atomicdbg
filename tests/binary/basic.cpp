@@ -131,8 +131,9 @@ ADBG_TEST(freed_too_early) {
 // expect freed_inside: which malloc did not return
 ADBG_TEST(freed_inside) {
   char *volatile p = (char *)malloc(64);
-  memset(p, 5, 64);
+  for (int i = 0; i < 64; ++i) p[i] = 5;
   free(p + 32);
+  p = nullptr; // so that the call of free is no jump, and the trace shows its line
 }
 
 // expect freed_twice: double free

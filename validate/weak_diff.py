@@ -8,7 +8,6 @@ from concurrent.futures import ProcessPoolExecutor
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from binary import arm64, promising, riscv64
 from binary.clocks import merged
-from binary.layout import NoVerdict
 from binary.promising import Search
 from binary.weak_state import Thread, merge
 
