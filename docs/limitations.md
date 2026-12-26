@@ -117,8 +117,10 @@ read or write is one made in such a scope.
     does not compile.
 - An allocation may return memory that was freed before, as in the ABA
   problem. The search only sees the block that glibc's `malloc` picks. Other
-  allocators pick others. If an atomic has held a pointer to a freed block that
-  an allocation could get, the PASS line names this limit.
+  allocators pick others. An allocation is also not a point where another
+  thread may run, so the search never sees a free that comes just before it. If an atomic
+  has held a pointer to a freed block that an allocation could get, the PASS
+  line names this limit.
 
 ## Threads and system calls
 

@@ -142,15 +142,17 @@ static void pickNext(bool step, bool commutes) {
   if (promisesOpen()) checkKeepable();
   if (step && ++S->steps > O.maxSteps) cutOff(CapSteps, "execution exceeded %lu steps", (unsigned long)O.maxSteps);
   // With a preemption bound it stays a choice: the order decides what the bound cuts off.
-  if (commutes && S->bound < 0 && t.st == Runnable && !t.spin.kind) return;
+  // The units of a string operation may be stored again at each point (strRepeat).
+  if (commutes && S->bound < 0 && t.st == Runnable && !t.spin.kind && t.str.empty()) {
+    t.noChoice = true;
+    return;
+  }
+  t.noChoice = false;
   stepEnds();
   checkState();
   Alt alts[kMaxThreads];
   int n;
   while (!(n = alternatives(alts))) idleRound();
-  // A step that only ends a join needs no choice, as in schedCommuting.
-  if (S->bound < 0)
-    if (Alt *a = std::find_if(alts, alts + n, [](const Alt &a) { return T[a.tid]->joins; }); a != alts + n) alts[0] = *a, n = 1;
   n = std::remove_if(alts, alts + n, [](const Alt &a) { return a.how != Alt::Timeout && asleep(a.tid); }) - alts;
   if (!n) discard("each step would repeat explored ones");
   uint32_t choice = S->nchoices, idx = choose(n, ChSched);
@@ -160,7 +162,6 @@ static void pickNext(bool step, bool commutes) {
   stepBegins(choice, n, idx, a.tid, earlier);
   if (a.how == Alt::Timeout) stepIsOther();
   Thread &next = *T[a.tid];
-  next.joins = false;
   preemptions += a.preempts;
   // Others stall while a spinner goes on: one preemption covers a run of spin reads.
   if (a.how == Alt::Spinner) next.spin.resume();
@@ -299,7 +300,13 @@ int64_t ns(const timespec &ts) { return std::min<int64_t>(ts.tv_sec, 1ll << 32) 
 timespec toTimespec(int64_t t) { return {t / kSecond, t % kSecond}; }
 int64_t clockNow(clockid_t c) { return (c >= 0 && c < kClocks ? clockBase[c] : 0) + vclock; }
 
+// Time may pass before a thread looks at the clock: it makes up for a choice that it left out in this step.
+static void beforeClock() {
+  if (self->noChoice) sched(NtStores::Stay);
+}
+
 int64_t readClock(clockid_t c) {
+  beforeClock();
   constexpr int64_t kFirst = kSecond / 1000, kLast = kFirst << 30;
   stepIsOther();
   auto &r = self->lastClock;
@@ -310,6 +317,12 @@ int64_t readClock(clockid_t c) {
   self->tell(t);
   r.time = t;
   return t;
+}
+
+timespec fromNow(clockid_t c, const timespec &d) {
+  beforeClock();
+  self->tell(vclock);
+  return toTimespec(clockNow(c) + ns(d));
 }
 
 void initClocks() {

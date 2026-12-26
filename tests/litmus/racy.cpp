@@ -62,6 +62,29 @@ ADBG_TEST(memcpy_repeat) { string_repeat<true>(true); }
 // args memset_repeat_aarch64: --model aarch64
 ADBG_TEST(memset_repeat_aarch64) { string_repeat<false>(false); }
 
+// The same without a preemption bound. The repeated store is the first step of
+// the operation after the memset: a load, or a join that commutes with others.
+static void repeatsUnbounded(auto after) {
+  alignas(8) static long g;
+  atomic_ref r(g);
+  r.store(0, memory_order_relaxed);
+  long a, b;
+  atomic<int> x{0};
+  thread other([&] {
+    x.load(memory_order_relaxed);
+    a = r.exchange(3, memory_order_relaxed);
+    b = r.exchange(4, memory_order_relaxed);
+  });
+  { adbg::RacyScope s; memset(&g, 1, sizeof g); }
+  after(x);
+  other.join();
+  ADBG_REACHABLE(a && a == b, "string store repeated");
+}
+// args repeat_then_load: --bound -1
+ADBG_TEST(repeat_then_load) { repeatsUnbounded([](auto &x) { x.load(memory_order_relaxed); }); }
+// args repeat_then_join: --bound -1
+ADBG_TEST(repeat_then_join) { repeatsUnbounded([](auto &) {}); }
+
 // Fields of one 8-byte unit are written and read in any order, unless fences
 // order them. A later copy of both can also miss the first write.
 struct alignas(8) Fields { int a, b; };

@@ -16,7 +16,7 @@ static int sleepUntil(clockid_t c, const timespec &t) {
   blockUntil({.kind = WSleep, .clock = c}, &t);
   return 0;
 }
-static int sleepFor(const timespec &d) { return sleepUntil(CLOCK_MONOTONIC, toTimespec(clockNow(CLOCK_MONOTONIC) + ns(d))); }
+static int sleepFor(const timespec &d) { return sleepUntil(CLOCK_MONOTONIC, fromNow(CLOCK_MONOTONIC, d)); }
 
 static bool valid(const timespec &t) { return t.tv_sec >= 0 && (uint64_t)t.tv_nsec < 1000000000; }
 

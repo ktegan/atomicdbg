@@ -5,10 +5,14 @@
 
 namespace adbg {
 
+// Before the test. Later the list could take a block that the test has freed.
+void initHeap();
 // The current thread allocated [a, a+n). Freed blocks are remembered until a
 // new one overlaps them.
 void heapAllocated(uintptr_t a, uint64_t n);
 void heapFreed(uintptr_t a); // by the current thread
+// The execution ends. Notes the limit CapReuse if it matters which freed block an allocation got.
+void noteReuse();
 // The bounds of the block that contains a, or {a, a} if there is none.
 std::pair<uintptr_t, uintptr_t> heapBlock(uintptr_t a);
 // The size of the block that starts at a, or 0 if the test did not allocate it.

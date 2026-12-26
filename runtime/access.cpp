@@ -161,6 +161,7 @@ void checkLocked(uintptr_t a, uint64_t n, const char *src) {
 }
 
 void newMemory(uintptr_t a, uint64_t n) {
+  const size_t before = shadows.size();
   std::erase_if(unseenCalls, [&](const Unseen &u) { return u.at - a < n; });
   auto drop = [](Shadow &s) { s.setWriter(-1, 0); return true; };
   if (n > shadows.size()) std::erase_if(shadows, [&](auto &x) { return x.first - a < n && drop(x.second); });
@@ -169,6 +170,7 @@ void newMemory(uintptr_t a, uint64_t n) {
       if (auto it = shadows.find(b); it != shadows.end() && drop(it->second)) shadows.erase(it);
   eraseLocs(a, n);
   forgetLocks(a, n);
+  if (shadows.size() < before) stepIsOther(); // one of those accesses may race if it comes before, but not after
 }
 
 void freeMemory(uintptr_t a, uint64_t n, Freed how, const char *src) {
@@ -259,6 +261,7 @@ void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src, bool
 // during a string operation, and at the thread's first one after it.
 void strRepeat() {
   Thread &t = *self;
+  if (!t.str.empty()) stepIsOther();
   for (auto &u : t.str) {
     Loc &L = *u.L;
     bool later = false;

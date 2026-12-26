@@ -87,3 +87,19 @@ ADBG_TEST(freed_with_pool) {
   delete pool;
   *p = 1;
 }
+
+// A use without a pointer from the pool is found only before the next ADBG_POOL_ALLOC.
+// args use_before_alloc: --bound -1
+// expect use_before_alloc: data_race
+ADBG_TEST(use_before_alloc) {
+  static long block;
+  atomic<int> x{0}, y{0};
+  thread t([&] {
+    x.load(memory_order_relaxed);
+    (void)*(volatile long *)&block;
+  });
+  y.store(1, memory_order_relaxed);
+  ADBG_POOL_ALLOC(&block, sizeof block);
+  y.load(memory_order_relaxed);
+  t.join();
+}

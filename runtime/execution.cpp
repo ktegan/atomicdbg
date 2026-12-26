@@ -4,6 +4,7 @@
 #include "choice.h"
 #include "graph.h"
 #include "hb.h"
+#include "heap.h"
 #include "interpose.h"
 #include "pages.h"
 #include "promise.h"
@@ -153,6 +154,7 @@ void end(Status st, const char *msg, const char *src) {
   snprintf(S->msg, sizeof S->msg, "%s", msg);
   linkWrites();
   nameLocations();
+  noteReuse();
   // The report code below must not reach the runtime's interposed functions
   // (its function-local statics would run the scheduler).
   g_active = false;

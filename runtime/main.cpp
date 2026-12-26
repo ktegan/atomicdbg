@@ -1,6 +1,7 @@
 // main() of a test binary, linked into it by adbg check.
 #include "explore.h"
 #include "graph.h"
+#include "heap.h"
 #include "options.h"
 #include "pages.h"
 #include "run.h"
@@ -43,6 +44,7 @@ int main(int argc, char **argv) {
   parseOptions(argc, argv);
   if (O.noReuse) reservePages();
   initClocks();
+  initHeap();
   loadSymbols();
   void *m = mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (m == MAP_FAILED || !mapGraphTables()) { perror("mmap"); return 2; }

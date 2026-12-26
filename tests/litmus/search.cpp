@@ -2,14 +2,19 @@
 // be skipped, and a PASS must only claim what was explored.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <linux/futex.h>
 #include <mutex>
 #include <semaphore.h>
+#include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
 #include "atomicdbg.h"
 using namespace std;
 #define RLX memory_order_relaxed
+#define ACQ memory_order_acquire
+#define REL memory_order_release
 
 // T1 polls a few times and gives up. Nothing stops it from running before T2.
 // expect bounded_poll_gives_up: assertion
@@ -352,4 +357,95 @@ struct P16 { long a, b; };
 ADBG_TEST(many_wide_values) {
   atomic<P16> x{{0, 0}};
   for (int i = 1; i <= 4200; ++i) x.store({i, 7}, RLX);
+}
+
+// The atomic is first used after the allocation, or the free comes just before the allocation.
+// args reuse_seen_later: --bound -1
+// expect reuse_seen_later: bounded
+ADBG_TEST(reuse_seen_later) {
+  atomic<int> go{0};
+  int *a = new int(1);
+  atomic<int *> head{a};
+  thread t([&] { if (go.load(ACQ)) delete a; else a = nullptr; });
+  go.store(1, REL);
+  int *b = new int(2);
+  (void)head.load(RLX);
+  t.join();
+  delete b;
+}
+
+// Time may pass between the end of a thread and the end of its join.
+// args time_passes_before_join: --bound -1
+// expect time_passes_before_join: assertion
+ADBG_TEST(time_passes_before_join) {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto time = std::chrono::seconds(5);
+  atomic<int> go{0};
+  auto start = Clock::now();
+  thread sleeper([&] { while (!go.load(ACQ)) {} std::this_thread::sleep_for(time); });
+  thread t([&] { go.store(1, REL); });
+  t.join();
+  ADBG_ASSERT(Clock::now() - start < time);
+  sleeper.join();
+}
+
+// The same between two looks at the clock, around the start of a thread.
+// args time_passes_at_thread_start: --bound -1
+// expect time_passes_at_thread_start: assertion
+ADBG_TEST(time_passes_at_thread_start) {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto time = std::chrono::seconds(5);
+  auto start = Clock::now();
+  thread sleeper([&] { std::this_thread::sleep_for(time); });
+  bool before = Clock::now() - start < time;
+  thread t([] {});
+  ADBG_ASSERT(!before || Clock::now() - start < time);
+  sleeper.join(), t.join();
+}
+
+// A sleep starts after another thread's sleep has ended, or before. Its end is part of the state.
+static void sleepsInTurn(auto sleep) {
+  using Clock = std::chrono::steady_clock;
+  atomic<int> x{0};
+  auto start = Clock::now();
+  bool late = false;
+  thread a([&] {
+    x.load(RLX);
+    sleep();
+    late = Clock::now() - start >= std::chrono::seconds(2);
+  });
+  thread b(sleep);
+  a.join(), b.join();
+  ADBG_REACHABLE(late, "one sleep after the other");
+}
+// args sleeps_in_turn: --bound -1
+ADBG_TEST(sleeps_in_turn) { sleepsInTurn([] { std::this_thread::sleep_for(std::chrono::seconds(1)); }); }
+// args futex_waits_in_turn: --bound -1
+ADBG_TEST(futex_waits_in_turn) {
+  sleepsInTurn([] {
+    alignas(4) int word = 0;
+    timespec second{1, 0};
+    syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, 0, &second, nullptr, 0);
+  });
+}
+
+// A use of a freed block is found only before the block is allocated again.
+static atomic<long *> shared;
+static atomic<int> x, y;
+// args use_before_reuse: --bound -1
+// expect use_before_reuse: data_race
+ADBG_TEST(use_before_reuse) {
+  shared = (long *)calloc(12, 8);
+  thread t([] {
+    long *p = shared.load(ACQ);
+    x.load(RLX);
+    if (p) (void)*(volatile long *)p;
+  });
+  long *p = shared.exchange(nullptr, ACQ);
+  y.store(1, RLX);
+  free(p);
+  p = (long *)malloc(96);
+  y.load(RLX);
+  t.join();
+  free(p);
 }

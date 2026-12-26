@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Differential tests of the sleep sets (runtime/commute.cpp).
+"""Differential tests of the search without a preemption bound.
 
-Searches random small programs twice with --bound -1: with one process, which
-uses sleep sets, and with --jobs 2, which does not. The verdict, the outcomes
-and the execution graphs must be the same. The graphs may differ in the
-numbers of the threads and in the idle passes of wait loops.
+Searches random small programs three times. The verdicts and the outcomes must
+be the same:
+  * --bound -1 with one process uses sleep sets (runtime/commute.cpp);
+  * --bound -1 --jobs 2 does not. The execution graphs must be the same too,
+    except for the numbers of the threads and the idle passes of wait loops;
+  * --bound 30, more than the programs need, also makes a choice where a
+    thread starts or joins (schedCommuting).
 
-  validate/sleep_sets_fuzz.py OUTDIR [--seconds 60 | --files N] [--jobs N] [--seed S] [--model M...]
+  validate/sleep_sets_fuzz.py OUTDIR [--seconds 60 | --files N] [--jobs N] [--seed S] [--model M...] [--flavour F...]
 
 OUTDIR gets the programs that differed. Exits 1 if there are any.
 """
-import argparse, collections, concurrent.futures, json, pathlib, random, sys, tempfile, time
+import argparse, collections, concurrent.futures, itertools, json, pathlib, random, sys, tempfile, time
 
 import adbg_run
 
 TESTS = 12  # in one file, as compiling takes longer than the searches
 HEAD = """#include <atomicdbg.h>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -28,18 +32,22 @@ struct G {
   std::atomic<int> x{0}, y{0};
   std::atomic<int *> p{nullptr};
   std::mutex m;
-  int d = 0, racy[2] = {};
+  int d = 0, racy[2] = {}, slot = 0;
+  alignas(8) long str = 0;
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point start = Clock::now();
 };
+constexpr auto second = std::chrono::seconds(1);
 """
 
 
 class Program:
     """Writes one random ADBG_TEST. A flavour adds operations of one kind, or of all, to the basic ones."""
-    FLAVOURS = ["sizes", "heap", "locks", "racy", "wait", "nested"]
+    FLAVOURS = ["sizes", "heap", "reuse", "locks", "racy", "strings", "wait", "time", "nested"]
 
-    def __init__(self, rng, name):
+    def __init__(self, rng, name, flavours):
         self.rng, self.name, self.registers = rng, name, 0
-        self.flavour = rng.choice(["basic", "all", *self.FLAVOURS])
+        self.flavour = rng.choice(flavours)
 
     def register(self):
         self.registers += 1
@@ -72,12 +80,28 @@ class Program:
                 lambda: f"{{ int *q = new int({k}); {r()} = *q; delete q; }}",
                 lambda: f"{{ int *o = g.p.exchange(new int({k}), ar); if (o) {r()} = *o; delete o; }}",
                 lambda: f"{r()} = g.p.load({self.load()}) != nullptr;"],
+            "reuse": [  # with a use that may come after the free
+                lambda: f"{{ int *o = g.p.exchange(new int({k}), ar); delete o; if (o) delete new int({k}); }}",
+                lambda: f"if (int *o = g.p.load({self.load()})) {r()} = *(volatile int *)o;",
+                lambda: f"{{ int *o = g.p.exchange(nullptr, ar); g.{v}.store({k}, {self.store()}); delete o; delete new int({k}); }}",
+                lambda: "ADBG_POOL_ALLOC(&g.slot, 4);",
+                lambda: "ADBG_POOL_FREE(&g.slot, 4); ADBG_POOL_ALLOC(&g.slot, 4);",
+                lambda: f"if (g.{v}.load({self.load()}) == {k}) {r()} = *(volatile int *)&g.slot;"],
             "locks": [
                 lambda: f"{{ std::lock_guard l(g.m); {r()} = g.d++; }}",
                 lambda: f"if (g.m.try_lock()) {{ g.d = {k}; g.m.unlock(); }}"],
             "racy": [
                 lambda: f"{{ adbg::RacyScope s; g.racy[{i}] = {k}; }}",
                 lambda: f"{{ adbg::RacyScope s; int t[2]; memcpy(t, g.racy, 8); {r()} = t[0] * 10 + t[1]; }}"],
+            "strings": [
+                lambda: f"{{ adbg::RacyScope s; memset(&g.str, {k}, 8); }}",
+                lambda: f"{r()} = atomic_ref(g.str).exchange({k + 2}, {self.rmw()}) & 7;",
+                lambda: f"{r()} = atomic_ref(g.str).load({self.load()}) & 7;",
+                lambda: f"if (({r()} = atomic_ref(g.str).exchange(3, rlx) & 7)) {r()} = atomic_ref(g.str).exchange(4, rlx) & 7;"],
+            "time": [
+                lambda: "std::this_thread::sleep_for(second);",
+                lambda: f"if (g.{v}.load({self.load()}) == {k}) std::this_thread::sleep_for(second);",
+                lambda: f"{r()} = G::Clock::now() - g.start >= {k} * second;"],
             "wait": [
                 lambda: f"g.{v}.wait(0, {rng.choice(['rlx', 'acq'])});",
                 lambda: f"g.{v}.store(1, {self.store()}); g.{v}.notify_{rng.choice(['one', 'all'])}();",
@@ -89,14 +113,16 @@ class Program:
                 lambda: f"{{ std::thread t([&] {{ {self.operation(True)} }}); {self.operation(True)} t.join(); }}"],
         }
         extra = {"basic": [], "all": self.FLAVOURS}.get(self.flavour, [self.flavour])
-        return rng.choice(choices["basic"] + [c for f in extra for c in choices[f]] * 2)()
+        special = [c for f in extra for c in choices[f]]
+        return rng.choice(special if special and rng.random() < 0.6 else choices["basic"])()
 
     def source(self):
         n = self.rng.choice([2, 2, 3])
+        between = [self.operation(True) if self.rng.random() < 0.4 else "" for _ in range(n)]
         threads = [" ".join(self.operation() for _ in range(self.rng.randint(1, 3 if n == 2 else 2))) for _ in range(n)]
         lines = ["G g;", f"long r[{self.registers + 1}] = {{}};",
                  *[f"std::thread t{i}([&] {{ {c} }});" for i, c in enumerate(threads)],
-                 *[f"t{i}.join();" for i in range(n)],
+                 *[f"t{i}.join(); {o}" for i, o in enumerate(between)],
                  *[f'ADBG_OBSERVE("r{i}", r[{i}]);' for i in range(self.registers)],
                  'ADBG_OBSERVE("x", g.x.load());', 'ADBG_OBSERVE("y", g.y.load());']
         return f"ADBG_TEST({self.name}) {{\n  " + "\n  ".join(lines) + "\n}\n"
@@ -155,22 +181,24 @@ def graphs(file, test, model, jobs, work):
 
 def compare(file, model, work):
     """Returns (the number of tests compared, [what differed])."""
-    limit = 3000
-    (a, output), (b, _) = [adbg_run.check(file, "--model", model, "--bound", -1, "--max-execs", limit, "--jobs", j) for j in (1, 2)]
-    if len(a) != TESTS or len(b) != TESTS: return 0, [f"no results: {output[-500:]}"]
-    compared, differ = 0, []
-    for t in a:
-        x, y = a[t], b[t]
+    searches = {"sleep sets": ("--bound", -1, "--jobs", 1), "no sleep sets": ("--bound", -1, "--jobs", 2), "--bound 30": ("--bound", 30)}
+    results = {}
+    for name, options in searches.items():
+        results[name], output = adbg_run.check(file, "--model", model, "--max-execs", 3000, *options)
+        if len(results[name]) != TESTS: return 0, [f"no results: {output[-500:]}"]
+    compared, differ = set(), []
+    x_of = results.pop("sleep sets")
+    for (name, y_of), t in itertools.product(results.items(), x_of):
+        x, y = x_of[t], y_of[t]
         if "ok" in (x.status, y.status) and x.status != y.status:
-            if (x if x.status == "ok" else y).complete: differ.append(f"{t}: {x.status}, without sleep sets {y.status}")
-            continue
-        if x.status != "ok": compared += 1  # a search ends at a failure, and not always at the same one
+            if (x if x.status == "ok" else y).complete: differ.append(f"{t}: {x.status}, with {name} {y.status}")
+        elif x.status != "ok": compared.add(t)  # a search ends at a failure, and not always at the same one
         elif x.complete and y.complete:
-            compared += 1
-            if x.states != y.states: differ.append(f"{t}: {len(x.states)} outcomes, without sleep sets {len(y.states)}")
-            elif x.executions != y.executions and graphs(file, t, model, 1, work) != graphs(file, t, model, 2, work):
-                differ.append(f"{t}: other graphs; {x.executions} executions, without sleep sets {y.executions}")
-    return compared, differ
+            compared.add(t)
+            if x.states != y.states: differ.append(f"{t}: {len(x.states)} outcomes, with {name} {len(y.states)}")
+            elif name == "no sleep sets" and x.executions != y.executions and graphs(file, t, model, 1, work) != graphs(file, t, model, 2, work):
+                differ.append(f"{t}: other graphs; {x.executions} executions, with {name} {y.executions}")
+    return len(compared), differ
 
 
 def main():
@@ -181,6 +209,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--model", nargs="+", default=["rc11", "c++", "aarch64", "x86"])
+    flavours = ["basic", "all", *Program.FLAVOURS]
+    ap.add_argument("--flavour", nargs="+", choices=flavours, default=flavours, metavar="F", help=f"kinds of programs: {', '.join(flavours)}")
     args = ap.parse_args()
     args.outdir.mkdir(parents=True, exist_ok=True)
     end = time.monotonic() + (float("inf") if args.files else args.seconds)
@@ -189,7 +219,7 @@ def main():
     def one(seed):
         if time.monotonic() > end: return None
         rng, model = random.Random(seed), args.model[seed % len(args.model)]
-        source = HEAD + "".join(Program(rng, f"t{i}").source() for i in range(TESTS))
+        source = HEAD + "".join(Program(rng, f"t{i}", args.flavour).source() for i in range(TESTS))
         with tempfile.TemporaryDirectory() as tmp:
             file = pathlib.Path(tmp) / f"seed{seed}.cpp"
             file.write_text(source)

@@ -210,7 +210,7 @@ static long futexCall(int *addr, int op, int val, const timespec *ts, int *addr2
   clockid_t clk = realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC;
   timespec abs;
   if (cmd == FUTEX_WAIT && ts) { // relative timeout
-    abs = toTimespec(clockNow(clk) + ns(*ts));
+    abs = fromNow(clk, *ts);
     ts = &abs;
   }
   return futexWait({{addr, val, bits, priv}}, ts, clk);

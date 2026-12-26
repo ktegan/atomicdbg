@@ -13,7 +13,8 @@ enum class NtStores { Land, Stay };
 // thread. Steps of other threads may run here.
 void sched(NtStores nt = NtStores::Land);
 // The same before a step that gives the same graph before or after any step of
-// the others, up to thread numbers. So it needs no choice.
+// the others, up to thread numbers. So it needs no choice. If the thread then
+// looks at the clock, it makes the choice there: time may have passed.
 void schedCommuting();
 // While one exists, no other thread runs at the current thread's scheduling points.
 class NoSwitch {
@@ -58,6 +59,8 @@ int64_t ns(const timespec &ts);
 timespec toTimespec(int64_t ns);
 timespec readTime(const timespec *ts); // a plain read by the current thread
 int64_t clockNow(clockid_t c); // ns
+// The current thread starts to wait for the time d: the end on clock c.
+timespec fromNow(clockid_t c, const timespec &d);
 // clock_gettime. A thread that reads a clock again with no event in between, or
 // in a spin loop, may wait for a time: the clock then moves by 1 ms, and by
 // twice as much each further time, so any deadline passes soon. It stops after
