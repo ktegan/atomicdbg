@@ -87,7 +87,7 @@ static std::string extent(const TestResult &r) {
     for (const Limit &l : r.limits) how += (how.empty() ? "exhaustive up to " : ", ") + l.what;
   else if (stop == "--time") how = "--time ran out, not exhaustive";
   else how = "stopped at --max-execs, not exhaustive; " + std::to_string(s.n.discarded) + " other runs discarded as already explored or invalid";
-  if (s.deadline && s.doneBound >= 0) how += "; " + (stop == "--time" ? "--time ran out" : "stopped by " + stop) + " at " + std::to_string(s.doneBound + 1);
+  if (s.deadline && s.doneBound >= 0 && s.cutByBound) how += "; " + (stop == "--time" ? "--time ran out" : "stopped by " + stop) + " at " + std::to_string(s.doneBound + 1);
   return how;
 }
 
