@@ -26,18 +26,7 @@ void rules(const Op &x, const Op &y, const Rel &r, llvm::raw_ostream &os) {
        << (p.why.empty() ? "no rule orders them" : p.why) << "\n";
 }
 
-void explain(const Func &F, const Analysis &A, int la, int lb, llvm::raw_ostream &os) {
-  int a = -1, b = -1;
-  for (size_t i = 0; i < F.ops.size(); ++i) {
-    if (F.ops[i].fence()) continue;
-    if (F.ops[i].line == la && a < 0) a = i;
-    else if (F.ops[i].line == lb && b < 0) b = i;
-  }
-  if (la == lb && b < 0) b = a; // the operation against itself in a later iteration
-  if (a < 0 || b < 0) {
-    os << "  query: no memory operation on line " << (a < 0 ? la : lb) << "\n";
-    return;
-  }
+void explainPair(const Func &F, const Analysis &A, size_t a, size_t b, llvm::raw_ostream &os) {
   if (!A[a][b].reach) std::swap(a, b);
   const Op &x = F.ops[a], &y = F.ops[b];
   os << "  query: line " << x.line << " (" << opLabel(x) << ") vs line " << y.line << " (" << opLabel(y) << ")\n";
@@ -50,6 +39,26 @@ void explain(const Func &F, const Analysis &A, int la, int lb, llvm::raw_ostream
     os << "    partly in program order (an rmw is a load, then a store):\n";
     rules(x, y, A[a][b], os);
   } else os << "    CAN be reordered: no rule orders them.\n";
+}
+
+// Answers a query for each operation on line la with each one on line lb.
+void explain(const Func &F, const Analysis &A, int la, int lb, llvm::raw_ostream &os) {
+  auto on = [&](int line) {
+    std::vector<size_t> found;
+    bool fence = false;
+    for (size_t i = 0; i < F.ops.size(); ++i) {
+      if (F.ops[i].line != line) continue;
+      if (F.ops[i].fence()) fence = true;
+      else found.push_back(i);
+    }
+    if (found.empty())
+      os << "  query: no memory operation on line " << line << (fence ? ", only a fence: ask about the operations around it" : "") << "\n";
+    return found;
+  };
+  std::vector<size_t> as = on(la), bs = la == lb ? as : on(lb);
+  for (size_t a : as)
+    for (size_t b : bs)
+      if (la != lb || a < b || as.size() == 1) explainPair(F, A, a, b, os); // one alone: against itself in a later iteration
 }
 
 } // namespace

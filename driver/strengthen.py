@@ -2,8 +2,8 @@
 import contextlib, dataclasses, io, pathlib, platform, re, tempfile
 
 from driver import binary
-from driver.toolchain import Compiler, build_tool, is_c, is_source, usage
-from driver.variants import STRENGTH, Site, Sources, Tests, code_change, find_sites, listing, write
+from driver.toolchain import Compiler, build_tool, is_c, usage
+from driver.variants import STRENGTH, Site, Sources, Tests, code_change, find_sites, listing, test_files, write
 
 # The orders that need no other instruction on x86 than relaxed does, weakest first.
 FREE = {"load": ["acquire", "seq_cst"], "store": ["release"], "rmw": ["acq_rel", "seq_cst"], "fence": ["acq_rel"]}
@@ -15,9 +15,6 @@ PLACES = {"load": [("acquire", "before")], "store": [("release", "after")], "fen
 # The same for the changes that cost a barrier on x86: a seq_cst store or fence.
 COSTLY = {"store": ["seq_cst"], "fence": ["seq_cst"]}
 COSTLY_PLACES = {"load": [("seq_cst", "before")], "store": [("seq_cst", "after")]}
-
-# The processor that a hardware model stands for.
-PROCESSOR = {"aarch64": "aarch64", "arm64": "aarch64", "riscv": "riscv64"}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -90,7 +87,9 @@ def combined(changes):
 
 
 def needed(changes, others, passes):
-    """The changes that must stay for the tests to pass, given that all of them together with `others` pass."""
+    """The changes that must stay for the tests to pass, given that all of them together with `others` pass.
+    This is delta debugging. It drops early changes first, so `changes` begins with those to avoid. The tests fail without any one
+    of the result, but there may be a smaller set."""
     if not changes or passes(others): return []
     if len(changes) == 1: return changes
     first, second = changes[:len(changes) // 2], changes[len(changes) // 2:]
@@ -116,8 +115,8 @@ def check_compiled(sources, compiler, args, target=None):
     with tempfile.TemporaryDirectory(dir=sources.work) as tmp, contextlib.redirect_stdout(io.StringIO()) as out:
         try:
             results = binary.run_tests(binary.build(sources.files, compiler, "-O2", tmp, target), args.test, 60)
-        except SystemExit as e:
-            return str(e).removeprefix("adbg: "), ""
+        except binary.CannotCheck as e:
+            return str(e), ""
     if any(r["result"] == "fail" for r in results): return "fail", out.getvalue()
     missing = [f"{r['test']}: {r['message'] or 'not exhaustive'}" for r in results if not r["complete"]]
     return "; ".join(missing) or "pass", out.getvalue()
@@ -125,37 +124,43 @@ def check_compiled(sources, compiler, args, target=None):
 
 def cost(sources, changes, target):
     """How the changes alter the code for a processor, or None if it cannot be compiled for that one here."""
-    flags = binary.cross(target)[0] if target else []
     try:
+        flags = binary.cross(target)[0]
         with contextlib.redirect_stderr(io.StringIO()): before, after = (sources.machine_code(c, *flags) for c in ({}, changes))
-    except SystemExit:
+    except (SystemExit, binary.CannotCheck):
         return None
     return code_change(before, after) or "no change"
 
 
 def strengthen(args):
+    """Runs adbg strengthen. Checks that the tests fail and that memory orders can fix them, looks for changes, and reports them."""
     if platform.machine() != "x86_64": usage("adbg strengthen needs x86-64")
     build_tool()
     with tempfile.TemporaryDirectory(prefix="adbg-strengthen-") as work:
-        return strengthen_in(pathlib.Path(work), args)
+        files, targets = test_files(args)
+        compiler = Compiler.of(args)
+        sites = find_sites(files, targets, compiler)
+        listing(sites, lambda s: not s.implicit and not s.editable, "take their order from a macro, constant or parameter; these orders stay as they are")
+        sources = Sources(files, targets, compiler, pathlib.Path(work))
+        tests = Tests(sources, args)
+        if (status := nothing_to_fix(sources, tests, args)) is not None: return status
+        costly = costly_changes(sites, sources)
+        changes = find_changes(free_changes(sites, sources), costly, targets, tests)
+        if not changes: return 1
+        report(changes, costly, tests.limits)
+        if not check_result(sources, changes, args): return 1
+        print("\nNote: only behaviour exercised by the tests is checked. Other sets of changes may work too.")
+        return write(sources, changes, targets, args.write, "strengthened")
 
 
-def strengthen_in(work, args):
-    files = [pathlib.Path(f).resolve() for f in args.files]
-    targets = [pathlib.Path(f).resolve() for f in args.target or files if args.target or is_source(f)]
-    for t in targets:
-        if not t.is_file(): usage(f"{t}: no such file")
-    compiler = Compiler.of(args)
-    sites = find_sites(files, targets, compiler)
-    listing(sites, lambda s: not s.implicit and not s.editable, "take their order from a macro, constant or parameter; these orders stay as they are")
-    sources = Sources(files, targets, compiler, work)
-    tests = Tests(sources, args)
-    x86, x86_out = check_compiled(sources, compiler, args)
+def nothing_to_fix(sources, tests, args):
+    """Runs the unchanged tests. Returns the exit status if they pass or no memory order can fix them, or None. Prints why."""
+    x86, x86_out = check_compiled(sources, sources.compiler, args)
     print("x86: " + {"pass": "the compiled tests pass, over every execution", "fail": "the compiled tests fail"}.get(x86, f"not checked ({x86})"))
     ok, out = tests.run({})
     if ok:
         print(f"--model {args.model}: the tests pass already" + (f". Only the compiled tests fail:\n{x86_out}" if x86 == "fail" else ""))
-        return x86 == "fail"
+        return int(x86 == "fail")
     if not re.search(r"^FAIL", out, re.M):
         print(f"--model {args.model}: the tests do not fail, but the search did not finish:\n" + out)
         return 1
@@ -164,11 +169,15 @@ def strengthen_in(work, args):
     if not ok and re.search(r"^FAIL", out, re.M):
         print("They also fail when every atomic operation is seq_cst. So no memory order can fix this:\n" + out)
         return 1
+    return None
 
-    free, costly = free_changes(sites, sources), costly_changes(sites, sources)
+
+def find_changes(free, costly, targets, tests):
+    """The changes with which the tests pass, as {Site or Fence: order}, or None. Tries those that are free on x86 first.
+    Prints how many there are, or why there are none."""
     if not free + costly:
         print("There is nothing to change in " + ", ".join(t.name for t in targets) + ". --target FILE names the file with the algorithm.")
-        return 1
+        return None
     runs = 0
 
     def passes(changes):
@@ -185,36 +194,42 @@ def strengthen_in(work, args):
             print(f"With all {len(all_changes)} stronger orders and fences that are possible here the tests do not pass either:\n{out}\n"
                   "They do not fail when every atomic operation is seq_cst. So stronger orders can help, but in places that this command "
                   "cannot change: another file (--target), a macro, or an order that a constant or parameter chooses. Change those by hand.")
-            return 1
-    changes = one_sided(needed(all_changes, [], passes), passes)
-    chosen = combined(changes)
+            return None
+    chosen = combined(one_sided(needed(all_changes, [], passes), passes))
     tests.limits.clear()
     if not tests.passes(chosen):  # a stronger order made a test fail
         print("no set of changes was found")
-        return 1
-
+        return None
     print(f"\nThe tests pass with {'this change' if len(chosen) == 1 else f'these {len(chosen)} changes'} (found in {runs} runs):")
-    for what, order in sorted(chosen.items(), key=lambda c: (str(c[0].file), position(c[0]))):
+    return chosen
+
+
+def report(changes, costly, limits):
+    """Prints the changes, and the limits within which the tests pass with them."""
+    for what, order in sorted(changes.items(), key=lambda c: (str(c[0].file), position(c[0]))):
         site = what.site if isinstance(what, Fence) else what
         how = (f"new {order} fence {what.place} the {site.kind}" if isinstance(what, Fence)
                else f"{site.kind} {site.order} -> {order}")
         print(f"  {site.place:<22} {how:<38}  {site.text[:60]}" + ("  (costs a barrier on x86)" if (what, order) in costly else ""))
-    if tests.limits: print("They pass within these limits: " + "; ".join(tests.limits.values()) + ".")
+    if limits: print("They pass within these limits: " + "; ".join(limits.values()) + ".")
 
+
+def check_result(sources, changes, args):
+    """Prints what the changes cost on each processor. Checks the compiled tests with them, on x86 and on the processor of --model.
+    Returns whether none of these fails."""
     print("\nWhat they change in the compiled code (clang -O2):")
     compiled = {None: "x86", "aarch64": "ARM64", "riscv64": "RISC-V"}
     for target, name in list(compiled.items()):
-        if not (change := cost(sources, chosen, target)): del compiled[target]
+        if not (change := cost(sources, changes, target)): del compiled[target]
         print(f"  {name:<7} {change or 'not compiled: its C++ library is missing here, or the code is for another processor'}")
     for target, name in compiled.items():
-        if target not in (None, PROCESSOR.get(args.model)): continue
-        result, out = check_compiled(sources, sources.with_changes(chosen), args, target)
+        if target not in (None, binary.PROCESSOR.get(args.model)): continue
+        result, out = check_compiled(sources, sources.with_changes(changes), args, target)
         if result == "fail":
             print(f"the changed tests fail on {name}; nothing is written:\n{out}")
-            return 1
+            return False
         print(f"{name}: the changed tests " + ("pass, over every execution" if result == "pass" else f"are not checked ({result})"))
-    print("\nNote: only behaviour exercised by the tests is checked. Other sets of changes may work too.")
-    return write(sources, chosen, targets, args.write, "strengthened")
+    return True
 
 
 def position(what):

@@ -186,7 +186,7 @@ def explain(g, out=print):
 def explain_report(g):
     """Explains a report of `adbg check --json`. Exits if there is nothing to explain."""
     if g.get("kind") != "check": sys.exit("this is not a report of adbg check --json")
-    if g["tests"] > 1: sys.exit(f"explain needs one test: choose one of the {g['tests']} with --test")
+    if g["tests"] > 1 and g["result"] != "fail": sys.exit(f"explain needs one test: choose one of the {g['tests']} with --test")
     if g["result"] == "incomplete": sys.exit(f"nothing to explain: every execution was cut off ({g['message']})")
     if g["result"] == "pass": claim(g)
     else: explain(g)

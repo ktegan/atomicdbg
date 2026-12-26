@@ -1,4 +1,4 @@
-"""adbg binary: checks the machine code of the tests, as the compiler and linker made it, on x86-TSO or ARM64."""
+"""adbg binary: checks the machine code of the tests, as the compiler and linker made it, on x86, ARM64 or RISC-V."""
 import hashlib, json, os, pathlib, platform, re, shutil, subprocess, sys, tempfile, time
 
 from driver import runner
@@ -6,15 +6,33 @@ from driver.toolchain import CC, CXX, ROOT, Compiler, is_c, is_source, usage
 
 NAMES = {"x86_64": "x86", "aarch64": "ARM64", "riscv64": "RISC-V"}
 
+# The processor that a name of --arch or a hardware --model stands for, as Clang and ELF files call it.
+PROCESSOR = {"aarch64": "aarch64", "arm64": "aarch64", "riscv": "riscv64"}
+
+
+class CannotCheck(Exception):
+    """The program cannot be built or checked. The message says why."""
+
+
+class WrongOption(CannotCheck):
+    """The same, because of the user's options."""
+
 
 def binary(args):
-    if why := unavailable(): sys.exit(f"adbg: {why}")
+    """Runs adbg binary. One file that is an executable is checked as it is. Everything else is compiled and linked first."""
     if args.time <= 0: usage("--time must be positive")
-    with tempfile.TemporaryDirectory() as tmp:
-        program = os.path.realpath(args.files[0])
-        if len(args.files) > 1 or is_source(program) or not is_program(program): program = build(args.files, Compiler.of(args), args.opt, tmp, args.target)
-        elif args.cxxflags or args.define or args.include or args.target: usage("compiler flags have no effect on a finished program")
-        results = run_tests(program, args.test, args.time)
+    for f in args.files:
+        if not os.path.isfile(f): usage(f"{f}: no such file")
+    try:
+        if why := unavailable(): raise CannotCheck(why)
+        with tempfile.TemporaryDirectory() as tmp:
+            program = os.path.realpath(args.files[0])
+            if len(args.files) > 1 or is_source(program) or not is_program(program):
+                program = build(args.files, Compiler.of(args), args.opt, tmp, PROCESSOR.get(args.arch))
+            elif args.cxxflags or args.define or args.include or args.arch: usage("compiler flags have no effect on a finished program")
+            results = run_tests(program, args.test, args.time)
+    except WrongOption as e: usage(e)
+    except CannotCheck as e: sys.exit(f"adbg: {e}")
     if args.results:
         with open(args.results, "a") as f: f.writelines(json.dumps(r) + "\n" for r in results)
     return 0 if all(r["result"] == "pass" for r in results) else 1
@@ -22,7 +40,7 @@ def binary(args):
 
 def unavailable():
     """Why adbg binary cannot run here, or ""."""
-    if platform.machine() not in NAMES or sys.platform != "linux": return "adbg binary needs Linux on x86-64 or ARM64"
+    if platform.machine() not in NAMES or sys.platform != "linux": return "adbg binary needs Linux on x86-64, ARM64 or RISC-V"
     try:
         import capstone, unicorn
     except ImportError as e:
@@ -31,6 +49,7 @@ def unavailable():
 
 
 def is_program(file):
+    """Whether the file is an ELF executable. A position-independent one has the type of a shared library, so the name decides."""
     with open(file, "rb") as f: head = f.read(18)
     return head[:4] == b"\x7fELF" and head[16] in (2, 3) and not re.search(r"\.so(\.|$)", file)
 
@@ -39,7 +58,7 @@ def cross(target):
     """The flags with which Clang compiles, and those with which it links, for another processor. ADBG_SYSROOT: where that one's
     libraries are, if not where the distribution installs them."""
     if not target: return [], []
-    if "clang" not in pathlib.Path(CXX).name: usage(f"--target needs Clang. For GCC, set ADBG_CXX and ADBG_CC to a compiler for {target}")
+    if "clang" not in pathlib.Path(CXX).name: raise WrongOption(f"--arch needs Clang. For GCC, set ADBG_CXX and ADBG_CC to a compiler for {target}")
     root, name = os.environ.get("ADBG_SYSROOT"), pathlib.Path(CXX).name.replace("clang++", "lld")
     flags = [f"--target={target}-linux-gnu", *([f"--sysroot={root}", f"--gcc-toolchain={root}/usr"] if root else [])]
     return flags, [*flags, f"-fuse-ld={name if shutil.which(name) else 'lld'}"]
@@ -56,28 +75,28 @@ def build(files, compiler, opt, tmp, target=None):
     start, program = f"{tmp}/start.o", f"{tmp}/test"
     commands[start] = [CC, *compiling, "-O1", str(ROOT / "runtime/binary.c")]
     for out, command in commands.items():
-        if subprocess.run([*command, "-c", "-o", out]).returncode: sys.exit(f"adbg: compilation failed{hint}")
-    if subprocess.run([CXX, *linking, opt, "-g", "-pthread", *inputs, start, *compiler.cxxflags, "-o", program]).returncode: sys.exit(f"adbg: link failed{hint}")
+        if subprocess.run([*command, "-c", "-o", out]).returncode: raise CannotCheck(f"compilation failed{hint}")
+    if subprocess.run([CXX, *linking, opt, "-g", "-pthread", *inputs, start, *compiler.cxxflags, "-o", program]).returncode: raise CannotCheck(f"link failed{hint}")
     print("built with: " + " ".join([CC if all(map(is_c, files)) else CXX, *([f"--target={target}"] if target else []), opt, *(f"-D{d}" for d in compiler.define), *compiler.cxxflags]))
     return program
 
 
 def run_tests(program, only, limit):
-    """Checks the program's tests, or one of them, for `limit` seconds each. Prints and returns their results."""
+    """Checks the program's tests, or only the one named, for up to `limit` seconds each. Prints and returns their results."""
     from binary.process import NoVerdict, machine_of, starter
     data = pathlib.Path(program).read_bytes()
     made_by = subprocess.run(["readelf", "-p", ".comment", program], capture_output=True, text=True).stdout
     made_by = ", ".join(dict.fromkeys(re.findall(r"\]\s+(.*)", made_by))) or "unknown"
     print(f"program: sha256 {hashlib.sha256(data).hexdigest()[:16]}, compilers: {made_by}", flush=True)
-    if (machine := machine_of(program)) not in NAMES: sys.exit(f"adbg: programs for {machine} are not supported")
+    if (machine := machine_of(program)) not in NAMES: raise CannotCheck(f"programs for {machine} are not supported")
     try: command = starter(program)
-    except NoVerdict as e: sys.exit(f"adbg: {e}")
+    except NoVerdict as e: raise CannotCheck(e)
     listed = subprocess.run([*command, program, "--list"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    if command and listed.returncode: sys.exit(f"adbg: the program does not start: {listed.stderr.strip()}")
+    if command and listed.returncode: raise CannotCheck(f"the program does not start: {listed.stderr.strip()}")
     if listed.returncode or b"adbg_binary_start" not in data:
-        sys.exit("adbg: this program is not linked with runtime/binary.c, or is stripped")
+        raise CannotCheck("this program is not linked with runtime/binary.c, or is stripped")
     tests = [t for t in listed.stdout.split() if only in (None, t)]
-    if not tests: usage(f"no test {only}" if only else "no tests")
+    if not tests: raise WrongOption(f"no test {only}" if only else "no tests")
     results = []
     for test in tests:
         try:

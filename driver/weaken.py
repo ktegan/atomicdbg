@@ -1,8 +1,8 @@
 """adbg weaken: finds the weakest memory orders for which the tests still pass."""
 import pathlib, platform, tempfile
 
-from driver.toolchain import Compiler, build_tool, is_source, usage
-from driver.variants import BARRIER, STRENGTH, Sources, Tests, code_change, find_sites, listing, write
+from driver.toolchain import Compiler, build_tool
+from driver.variants import BARRIER, STRENGTH, Sources, Tests, code_change, find_sites, listing, test_files, write
 
 # Weaker alternatives per operation kind, weakest first.
 WEAKER = {
@@ -51,16 +51,14 @@ def drop_useless(orders, code, report):
 
 
 def weaken(args):
+    """Runs adbg weaken. Checks that the tests pass, weakens one order after the other, and keeps the changes that save instructions."""
     build_tool()
     with tempfile.TemporaryDirectory(prefix="adbg-weaken-") as work:
         return weaken_in(pathlib.Path(work), args)
 
 
 def weaken_in(work, args):
-    files = [pathlib.Path(f).resolve() for f in args.files]
-    targets = [pathlib.Path(f).resolve() for f in args.target or files if args.target or is_source(f)]
-    for t in targets:
-        if not t.is_file(): usage(f"{t}: no such file")
+    files, targets = test_files(args)
     compiler = Compiler.of(args)
     all_sites = find_sites(files, targets, compiler)
     sites = [s for s in all_sites if s.editable]
@@ -103,6 +101,8 @@ def weaken_in(work, args):
 
     if orders:
         print("\nNote: only behaviour exercised by the tests is checked. Re-run with a larger --bound to gain confidence.\n"
-              "The search changes one order at a time, so other combinations may be cheaper.")
+              "The search changes one order at a time, so other combinations may be cheaper."
+              + ("\n--model rc11 leaves out load buffering, which C++ allows. For portable code, re-run with --model c++."
+                 if args.model == "rc11" else ""))
         return write(sources, orders, targets, args.write, "weakened")
     return 0

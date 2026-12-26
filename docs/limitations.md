@@ -102,7 +102,7 @@ read or write is one made in such a scope.
 ### Freed memory
 - A use of freed memory is reported as `use_after_free`, or as a `data_race` if
   no synchronisation orders the free and the use. Only
-  [`--no-reuse`](options.md#freed-memory) finds these uses:
+  [`--no-reuse`](freed-memory.md) finds these uses:
   - by code that atomicdbg does not compile, except the library calls it knows
   - of a block that no other thread can reach
   - of a block that has been allocated again, which counts as the new one
@@ -111,7 +111,7 @@ read or write is one made in such a scope.
 
   Even `--no-reuse` misses these:
   - A use of a block in the program's own memory pool, unless the pool has
-    [marks](options.md#freed-memory).
+    [marks](freed-memory.md#your-own-memory-pool).
   - A use of a block if the program replaces `malloc`.
   - A use by a system call, such as `write`. The call returns `EFAULT`.
   - A use of a block that was allocated before the test, by code that atomicdbg

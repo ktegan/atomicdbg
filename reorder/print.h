@@ -12,5 +12,5 @@ using Query = std::pair<int, int>; // two source lines
 void printText(const std::vector<Func> &funcs, const std::vector<Query> &queries, llvm::raw_ostream &os);
 // The same as JSON (docs/json-format.md), without queries.
 llvm::json::Value toJson(const std::vector<Func> &funcs);
-// The places where memory orders are chosen, for adbg weaken.
+// The places where memory orders are chosen, for adbg weaken and strengthen.
 llvm::json::Value sitesJson(const std::vector<Site> &sites);

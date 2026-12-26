@@ -2,7 +2,7 @@
 import collections, dataclasses, json, os, pathlib, re, shutil, subprocess, tempfile
 
 from driver import runner
-from driver.toolchain import Compiler, Overlay, compile_test, dependencies, is_c, is_source, parallel, reorder_command, run
+from driver.toolchain import Compiler, Overlay, compile_test, dependencies, is_c, is_source, parallel, reorder_command, run, usage
 
 STRENGTH = {"relaxed": 0, "consume": 1, "acquire": 1, "release": 1, "acq_rel": 2, "seq_cst": 3}
 
@@ -39,6 +39,15 @@ class Site:
     def edits(self, order):
         """The changes of the file that give it another order: [(offset, length, text)]."""
         return [(self.offset, self.length, self.prefix + order)]
+
+
+def test_files(args):
+    """The test files and the --target files: those whose orders may change, by default the test files."""
+    files = [pathlib.Path(f).resolve() for f in args.files]
+    targets = [pathlib.Path(f).resolve() for f in args.target] if args.target else list(filter(is_source, files))
+    for t in targets:
+        if not t.is_file(): usage(f"{t}: no such file")
+    return files, targets
 
 
 def find_sites(files, targets, compiler):
@@ -104,7 +113,10 @@ class Sources:
 
 
 class Tests:
-    """Runs the tests with changes to the sources."""
+    """Runs the tests with changes to the sources.
+
+    A change counts as good only if the tests pass and their search is as complete as that of the original. Otherwise a change
+    that makes the search hit a new limit, and so miss the failure, would look good."""
 
     def __init__(self, sources, args):
         self.sources, self.args = sources, args

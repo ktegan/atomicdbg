@@ -350,7 +350,9 @@ void writeResults(const TestResult &r) {
 }
 
 void writeJson(const TestResult &r) {
-  if (O.json.empty()) return;
+  static bool failed = false; // the report of the first test that fails stays
+  if (O.json.empty() || failed) return;
+  failed = S->status != StOk && S->status != StCutOff;
   FILE *f = openOutput(O.json, "w");
   fprintf(f, "{%s,\n%s,\n", resultJson(r).c_str(), graphJson().c_str());
   // Edges: po (program order), rf (reads-from), sw (synchronizes-with), mo (modification order).

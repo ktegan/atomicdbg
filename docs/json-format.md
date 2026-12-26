@@ -6,15 +6,15 @@ fields below.
 
 ## `adbg check --json FILE` (`"kind": "check"`)
 
-The report on one test. With several tests, the file holds the last test's
-report, so pass `--test` to choose one.
+The report on one test. With several tests, that is the first one that fails, or
+the last one if none does. `--test` chooses one.
 
 `--results FILE` appends a line per test instead, each a JSON object with the
 same fields except `locations`, `events`, `edges` and `output`.
 
 | field | meaning |
 |---|---|
-| `tests` | number of tests in the run; the report is on the last one checked |
+| `tests` | number of tests in the run |
 | `test`, `result` (`pass`/`fail`/`incomplete`), `status`, `message` | outcome. `incomplete` means every execution was cut off (status `bound`), so nothing was checked. `message` says what failed or what cut the executions off, and is empty on a pass. `status` is one of `ok assertion data_race use_after_free deadlock livelock happens_before signal hang bound error` |
 | `model` | `--model` as given: `rc11`, `c++`, `mca` or a hardware name (`x86`, `aarch64`, `arm64`, `riscv`, `power`, `armv7`) |
 | `base_model` | the model it means: `rc11`, `c++` or `mca` |

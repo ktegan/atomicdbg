@@ -258,9 +258,35 @@ def options_that_do_nothing():
     # a command refuses the options that it would ignore
     f = ROOT / "tests" / "litmus" / "mp.cpp"
     calls = [("weaken", f, "--json", "x"), ("weaken", f, "--graphs", "x"), ("weaken", f, "--random", 5),
-             ("explain", f, "--checkpoint", "x"), ("reorder", f, "--query", "foo"), ("reorder", f, "--query", "1,2x")]
+             ("explain", f, "--checkpoint", "x"), ("reorder", f, "--query", "foo"), ("reorder", f, "--query", "1,2x"),
+             ("explain", "report.json", "--model", "c++")]
     out = [adbg(*c) for c in calls]
     return all(rc == 2 for rc, _ in out), "".join(o for _, o in out)
+
+
+def options_reach_the_runtime():
+    # adbg passes every option of check on, or acts on it itself
+    sys.path[:0] = [str(ROOT)]
+    from driver import runner
+    own = {"help", "hb", "results", "opt", "ignore", "ignore-file", "include", "define", "std", "cxxflags"}
+    out = adbg("check", "--help")[1]
+    offered = set(re.findall(r"^  (?:-\w, )?--([\w-]+)", out, re.M))
+    passed = {n.replace("_", "-") for n in runner.VALUES + runner.SWITCHES}
+    return offered == own | passed, f"only offered: {offered - own - passed}, only passed on: {passed - offered}"
+
+
+def json_keeps_the_failure():
+    # with several tests, --json has the first one that fails, and explain explains it
+    t = '''#include <atomicdbg.h>
+ADBG_TEST(good) {}
+ADBG_TEST(bad) { ADBG_ASSERT(false, "one"); }
+ADBG_TEST(worse) { ADBG_ASSERT(false, "two"); }
+ADBG_TEST(fine) {}
+'''
+    with sources(t__cpp=t) as d:
+        rc, out = adbg("check", d / "t.cpp", "--json", d / "r.json")
+        said = adbg("explain", d / "r.json")[1]
+        return rc == 1 and json.loads((d / "r.json").read_text())["test"] == "bad" and "Execution: bad" in said, out + said
 
 
 def explain_json():
@@ -289,6 +315,24 @@ def reorder_input():
         bad, why = adbg("reorder", d / "bad.cpp")
         return ("lambda at line 3" in lam and rc == 0 and "store release  f" in out and "store seq_cst (operator=)  f" in out
                 and bad == 1 and "'missing.h' file not found" in why), out + lam + why
+
+
+def reorder_query_all_operations():
+    # a query is about every operation on its lines, and names a line that has only a fence
+    c = """#include <atomic>
+std::atomic<int> x, y, z;
+void f() {
+  z.store(1, std::memory_order_relaxed);
+  y.store(x.load(std::memory_order_relaxed), std::memory_order_release);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+"""
+    with sources(t__cpp=c) as d:
+        out = adbg("reorder", d / "t.cpp", "--query", "4,5")[1]
+        same = adbg("reorder", d / "t.cpp", "--query", "5,5")[1]
+        fence = adbg("reorder", d / "t.cpp", "--query", "4,6")[1]
+        return (out.count("  query: ") == 2 and "CAN be reordered" in out and "always in program order" in out
+                and same.count("  query: ") == 1 and "only a fence" in fence), out + same + fence
 
 
 def stress_counts_per_test():
@@ -496,16 +540,16 @@ def binary_arm64_tests():
     if why := binary_works(): return True, f"  not checked: {why}"
     with tempfile.TemporaryDirectory(dir=TMP.name) as tmp:
         pathlib.Path(tmp, "a.cpp").write_text("#include <atomicdbg.h>\nADBG_TEST(nothing) {}\n")
-        found, out = run_binary(f"{tmp}/a.cpp", "--target", "aarch64")
+        found, out = run_binary(f"{tmp}/a.cpp", "--arch", "aarch64")
     if not found: return True, f"  not checked: no ARM64 compiler, libraries or QEMU: {out[-200:]}"
     # LDAPR, which Clang uses for acquire loads on newer processors, may go before an earlier STLR.
     basic, bad = ROOT / "tests" / "binary" / "basic.cpp", ""
-    found, out = run_binary(basic, "--target", "aarch64", "--test", "store_buffering", "--cxxflags=-march=armv8.4-a")
+    found, out = run_binary(basic, "--arch", "aarch64", "--test", "store_buffering", "--cxxflags=-march=armv8.4-a")
     if [o["r"] for o in found.get("store_buffering", {}).get("outcomes", [])] != [0, 1, 10, 11]: bad += out
     # At -O0 the C library's memset clears the mutex.
-    found, out = run_binary(basic, "--target", "aarch64", "--test", "mutexes", "--opt=-O0")
+    found, out = run_binary(basic, "--arch", "aarch64", "--test", "mutexes", "--opt=-O0")
     if not found.get("mutexes", {}).get("complete"): bad += out
-    ok, detail = binary_results("ARM64", "--target", "aarch64")
+    ok, detail = binary_results("ARM64", "--arch", "aarch64")
     return ok and not bad, bad + detail
 
 
@@ -513,9 +557,9 @@ def binary_riscv64_tests():
     if why := binary_works(): return True, f"  not checked: {why}"
     with tempfile.TemporaryDirectory(dir=TMP.name) as tmp:
         pathlib.Path(tmp, "a.cpp").write_text("#include <atomicdbg.h>\nADBG_TEST(nothing) {}\n")
-        found, out = run_binary(f"{tmp}/a.cpp", "--target", "riscv64")
+        found, out = run_binary(f"{tmp}/a.cpp", "--arch", "riscv")
     if not found: return True, f"  not checked: no RISC-V compiler, libraries or QEMU: {out[-200:]}"
-    return binary_results("RISC-V", "--target", "riscv64", "--cxxflags=-march=rv64gc_zba_zbb_zbs_zcb_zicond")
+    return binary_results("RISC-V", "--arch", "riscv", "--cxxflags=-march=rv64gc_zba_zbb_zbs_zcb_zicond")
 
 
 def binary_checks_the_compiled_order():
@@ -1479,6 +1523,7 @@ CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_riscv64_test
          jobs_same_result, racy_units_same_with_jobs, full_certification_table, checkpoint_resume, checkpoint_with_sleep_sets, merged_states_keep_executions, sleep_sets_keep_executions, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, sleep_sets_on_random_programs, locks_on_random_programs, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
-         cache_tracks_headers, cache_tracks_libraries, cache_keeps_builds_in_progress, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit,
+         cache_tracks_headers, cache_tracks_libraries, cache_keeps_builds_in_progress, unwritable_output, options_that_do_nothing, options_reach_the_runtime, json_keeps_the_failure, explain_json,
+         reorder_query_all_operations, results_per_test, reorder_input, stress_thread_exit,
          stress_counts_per_test, atomics_named_after_variables, refused_thread, names_of_adjacent_objects,
          deadlock_names_the_object, other_limits_than_max_steps, failure_before_main, analysis_returned_to_unseen_code]

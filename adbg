@@ -1,26 +1,15 @@
 #!/usr/bin/env python3
-"""atomicdbg command-line driver.
-
-  adbg check   FILE...   build an instrumented test binary and explore it
-  adbg reorder FILE      show which operations may be reordered within each function
-  adbg weaken  FILE...   make the code faster: find the weakest memory orders for which the tests still pass
-  adbg strengthen FILE...  make the code work on more hardware: find stronger orders and fences with which the tests pass
-  adbg explain FILE...   explain a failing execution by the C++ rules, and what would forbid it
-  adbg stress  FILE...   run the tests natively, optimized, many times on this machine
-  adbg binary  FILE...   check the compiled machine code of the tests, on all executions of x86, ARM64 or RISC-V
-  adbg build             build the tool itself (done automatically when needed)
-
-The core commands print text and can write JSON (--json). Graphical views are
-produced separately from that JSON by ui/render.py.
-"""
+"""Checks lock-free C++ code. Start with adbg check. docs/choosing.md says when to use which command."""
 import argparse, json, os, pathlib, signal, subprocess, sys, tempfile
 
 from driver import runner
 from driver.binary import binary
 from driver.strengthen import strengthen
 from driver.stress import stress
-from driver.toolchain import BUILD, ROOT, Compiler, build_tool, compile_test, reorder_command
+from driver.toolchain import BUILD, ROOT, Compiler, build_tool, compile_test, reorder_command, usage
 from driver.weaken import weaken
+
+VERSION = "0.1.0"
 
 
 def check(args, *extra):
@@ -47,9 +36,10 @@ def cmd_check(args):
 
 
 def cmd_explain(args):
-    sys.path.insert(0, str(ROOT / "validate"))
+    sys.path.insert(0, str(ROOT / "validate"))  # it uses the checker of the axioms there
     import explain
     if len(args.files) == 1 and args.files[0].endswith(".json"):
+        if sys.argv[2:] != args.files: usage("a report is explained as it is: no other options")
         g = json.loads(pathlib.Path(args.files[0]).read_text())
     else:
         with tempfile.TemporaryDirectory() as tmp:
@@ -80,76 +70,88 @@ def add_compile_options(p):
     p.add_argument("--cxxflags", nargs=argparse.REMAINDER, default=[], help="extra compiler flags for all sources (must be last)")
 
 
-def add_test_options(p):
-    """What to check, and how far to search. The runtime has the defaults."""
-    p.add_argument("--test", help="run only this test")
+def add_test_options(p, model="rc11"):
+    """What to check, and how far to search. The runtime has the defaults, except for the model."""
+    p.add_argument("--test", metavar="NAME", help="run only this test")
     p.add_argument("--opt", default="-O0", help="optimization level for the test build (default -O0, which keeps source order)")
     p.add_argument("--ignore", action="append", metavar="SPEC",
                    help="skip executions with a matching failure: KIND[:PLACE] (KIND a failure such as "
                         "data_race or deadlock, or *; PLACE a file or file:line), or libstdc++-notify")
     p.add_argument("--ignore-file", metavar="FILE", help="read --ignore specs from FILE, one per line")
     p.add_argument("--model", choices=["rc11", "c++", "mca", "x86", "aarch64", "arm64", "riscv", "power", "armv7"],
-                   default="rc11",
-                   help="memory model: rc11 (default); c++, which also allows load buffering; mca: c++ where every "
-                        "write reaches all other threads at once; or hardware: x86, aarch64/arm64, riscv "
-                        "(= mca, with that architecture's RMW instructions), power, armv7 (= c++)")
-    p.add_argument("--bound", type=int, help="preemption bound (default 2, -1 = unbounded)")
-    p.add_argument("--max-execs", type=int, help="stop after N runs, discarded ones included (default 1000000)")
-    p.add_argument("--max-steps", type=int, help="cut off an execution after N operations (default 20000)")
-    p.add_argument("--jobs", type=int, help="search in N processes; the counts and verdict are the same as with 1")
-    p.add_argument("--stale-repeat", type=int, help="stale reads of one location in a row per thread (default 2)")
-    p.add_argument("--spurious", type=int,
+                   default=model,
+                   help="memory model (default %(default)s). rc11: C++ without load buffering; c++: C++ with it; "
+                        "x86, aarch64 (or arm64), riscv: any compiler, but only this hardware; power, armv7: the same as "
+                        "c++; mca: any hardware where a write reaches all other threads at once")
+    p.add_argument("--no-reuse", action="store_true",
+                   help="find every use of freed memory, also in code that adbg does not compile; no memory is reused")
+    p.add_argument("--granule", type=int, metavar="N", help="bytes copied as one unit in racy scopes (1, 2, 4 or 8; default 8)")
+    p = p.add_argument_group("size of the search")
+    p.add_argument("--bound", type=int, metavar="N", help="at most N preemptions (default 2, -1 = unbounded)")
+    p.add_argument("--jobs", type=int, metavar="N", help="search in N processes; the counts and verdict are the same as with 1")
+    p.add_argument("--max-execs", type=int, metavar="N", help="stop after N runs, discarded ones included (default 1000000)")
+    p.add_argument("--max-steps", type=int, metavar="N", help="cut off an execution after N operations (default 20000)")
+    p.add_argument("--timeout", type=int, metavar="SEC", help="end an execution that takes longer (default 10)")
+    p.add_argument("--stale-repeat", type=int, metavar="N", help="stale reads of one location in a row per thread (default 2)")
+    p.add_argument("--spurious", type=int, metavar="N",
                    help="spurious compare_exchange_weak failures, or condition variable or futex wakeups, in a row (default 1)")
-    p.add_argument("--promise-events", type=int,
+    p.add_argument("--promise-events", type=int, metavar="N",
                    help="--model c++: drop an execution if a promised value is still unwritten after N events (default 0: no limit)")
     p.add_argument("--no-promise-analysis", action="store_true",
                    help="--model c++: let every read take later writes' values (slower; used to check the analysis)")
     p.add_argument("--fail-if-not-safe", action="store_true",
                    help="--model c++: fail at a read the static analysis does not cover, rather than using the "
                         "slower search there")
-    p.add_argument("--granule", type=int, help="bytes copied as one unit in racy scopes (1, 2, 4 or 8; default 8)")
-    p.add_argument("--no-reuse", action="store_true",
-                   help="find every use of freed memory, also in code that adbg does not compile; no memory is reused")
-    p.add_argument("--timeout", type=int, metavar="SEC", help="end an execution that takes longer (default 10)")
 
 
 def add_sampling_options(p):
     """Other ways to search than up to a fixed bound."""
+    p = p.add_argument_group("other ways to search")
     p.add_argument("--random", type=int, metavar="N", help="sample N random executions")
-    p.add_argument("--seed", type=int, help="for --random (default 1)")
+    p.add_argument("--seed", type=int, metavar="N", help="for --random (default 1)")
     p.add_argument("--time", type=int, metavar="SEC",
-                   help="raise the preemption bound from 0 until SEC seconds are spent (overrides --bound)")
+                   help="raise the preemption bound from 0 until SEC seconds are spent, and also try without one (overrides --bound)")
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="adbg", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = ap.add_subparsers(required=True)
+    ap = argparse.ArgumentParser(prog="adbg", description=__doc__)
+    ap.add_argument("--version", action="version", version=f"atomicdbg {VERSION}")
+    sub = ap.add_subparsers(required=True, metavar="COMMAND")
 
     def command(name, run, help):
-        p = sub.add_parser(name, help=help)
+        p = sub.add_parser(name, help=help, description=help[0].upper() + help[1:] + ".")
         p.set_defaults(run=run)
         return p
 
-    p = command("check", cmd_check, "explore executions of ADBG_TEST tests")
-    p.add_argument("files", nargs="+")
+    p = command("check", cmd_check, "find bugs: run the tests in every order of their threads, with every value that the loads may return")
+    p.add_argument("files", nargs="+", help="test file(s), and objects or libraries to link")
     p.add_argument("--hb", nargs=2, metavar=("A", "B"),
                    help="check that every execution of B is preceded (happens-before) by A; file:line or line")
     add_test_options(p)
     add_sampling_options(p)
+    p = p.add_argument_group("long searches")
     p.add_argument("--checkpoint", metavar="FILE",
                    help="save the search to FILE every 10 minutes and on Ctrl-C or SIGTERM; the same command resumes "
                         "from it (needs --test)")
     p.add_argument("--checkpoint-every", type=int, metavar="SEC", help="seconds between checkpoints (default 600)")
-    p.add_argument("--json", metavar="FILE", help="write a JSON report of the last test, with the failing execution")
+    p.add_argument("--stats", action="store_true", help="count runs: executions, discarded runs by reason, certification runs")
+    p = sub.choices["check"].add_argument_group("output")
+    p.add_argument("--json", metavar="FILE", help="write a JSON report of the first test that fails, or else of the last one")
     p.add_argument("--results", metavar="FILE", help="append each test's result to FILE, one JSON object per line")
     p.add_argument("--graphs", metavar="FILE",
                    help="append each execution's graph to FILE, one JSON object per line (see validate/check_graphs.py)")
     p.add_argument("--quiet", action="store_true", help="print no outcomes, and no trace of a failure")
-    p.add_argument("--stats", action="store_true", help="count runs: executions, discarded runs by reason, certification runs")
+    add_compile_options(sub.choices["check"])
+
+    p = command("explain", cmd_explain, "explain why a test fails by the rules of C++, and list changes that prevent it")
+    p.add_argument("files", nargs="+", help="test file(s), or one report of check --json")
+    p.add_argument("--json", metavar="FILE", help="also write the JSON report")
+    add_test_options(p)
+    add_sampling_options(p)
     add_compile_options(p)
 
-    p = command("reorder", cmd_reorder, "static per-function reordering analysis")
-    p.add_argument("file")
+    p = command("reorder", cmd_reorder, "show which operations of a function may move past each other; needs no test")
+    p.add_argument("file", help="source file")
     p.add_argument("--func", help="only functions whose name contains this")
     p.add_argument("--query", action="append", metavar="A,B", help="explain whether line A can move past line B")
     p.add_argument("--all-plain", action="store_true", help="include accesses to this->members")
@@ -157,7 +159,7 @@ def main():
     p.add_argument("--json", metavar="FILE", help="write a JSON report")
     add_compile_options(p)
 
-    p = command("weaken", weaken, "make the code faster: find the weakest memory orders for which the tests still pass")
+    p = command("weaken", weaken, "make the code faster: find weaker memory orders with which the tests still pass")
     p.add_argument("files", nargs="+", help="test file(s)")
     p.add_argument("--target", action="append", help="file whose orders to weaken (default: the test files)")
     p.add_argument("--write", action="store_true",
@@ -165,41 +167,33 @@ def main():
     add_test_options(p)
     add_compile_options(p)
 
-    p = command("strengthen", strengthen, "make the code work on more hardware: find stronger orders and fences with which the tests pass, first those that are free on x86")
+    p = command("strengthen", strengthen, "make x86 code portable: find stronger orders and fences with which failing tests pass, first those that are free on x86")
     p.add_argument("files", nargs="+", help="test file(s)")
     p.add_argument("--target", action="append", help="file to change (default: the test files)")
     p.add_argument("--write", action="store_true", help="apply the result to the sources")
-    add_test_options(p)
-    p.set_defaults(model="aarch64")
+    add_test_options(p, model="aarch64")
     add_compile_options(p)
 
-    p = command("explain", cmd_explain, "explain a failing execution (or a report from check --json)")
-    p.add_argument("files", nargs="+", help="test file(s), or one JSON report")
-    p.add_argument("--json", metavar="FILE", help="also write the JSON report")
-    add_test_options(p)
-    add_sampling_options(p)
-    add_compile_options(p)
-
-    p = command("stress", stress, "run the tests natively, optimized, many times on this machine")
-    p.add_argument("files", nargs="+")
-    p.add_argument("--test", help="run only this test")
-    p.add_argument("--iterations", type=int, default=100000)
-    p.add_argument("--time", type=float, help="run each test for SEC seconds instead")
-    p.add_argument("--delay", type=int, default=40, help="most spins a new thread waits before it starts")
-    p.add_argument("--opt", default="-O2")
+    p = command("stress", stress, "run the tests many times on this machine; can show a bug, but not that there is none")
+    p.add_argument("files", nargs="+", help="test file(s)")
+    p.add_argument("--test", metavar="NAME", help="run only this test")
+    p.add_argument("--iterations", type=int, metavar="N", default=100000, help="runs of each test (default %(default)s)")
+    p.add_argument("--time", type=float, metavar="SEC", help="run each test for SEC seconds instead")
+    p.add_argument("--delay", type=int, metavar="N", default=40, help="most spins a new thread waits before it starts (default %(default)s)")
+    p.add_argument("--opt", default="-O2", help="optimization level (default %(default)s)")
     p.add_argument("--tsan", action="store_true", help="build with ThreadSanitizer to report data races")
     add_compile_options(p)
 
-    p = command("binary", binary, "check the machine code of the tests, on all executions of the processor that it is for")
+    p = command("binary", binary, "check the compiled program: every execution of its machine code that its processor allows")
     p.add_argument("files", nargs="+", help="test file(s), or one program built with -DADBG_STRESS and linked with runtime/binary.c")
-    p.add_argument("--test", help="run only this test")
+    p.add_argument("--test", metavar="NAME", help="run only this test")
     p.add_argument("--time", type=float, default=60, metavar="SEC", help="stop the search of a test after SEC seconds (default 60)")
     p.add_argument("--results", metavar="FILE", help="append each test's result to FILE, one JSON object per line")
-    p.add_argument("--opt", default="-O2")
-    p.add_argument("--target", choices=["aarch64", "riscv64"], help="compile for ARM64 or RISC-V (with Clang) and check the executions there")
+    p.add_argument("--opt", default="-O2", help="optimization level (default %(default)s)")
+    p.add_argument("--arch", choices=["aarch64", "arm64", "riscv"], help="compile for this processor (with Clang), not for the one here")
     add_compile_options(p)
 
-    command("build", lambda args: build_tool(), "build the tool")
+    command("build", lambda args: build_tool(), "build atomicdbg itself; the other commands do this when needed")
 
     # argparse takes the -O2 of "--opt -O2" for an option.
     argv = sys.argv[1:]
