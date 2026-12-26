@@ -578,6 +578,26 @@ def freed_with_own_operators():
     return all(s in out for s in ("PASS  pool_reused ", "PASS  pool_reused_by_library ", "FAIL  malloc_still_checked  (use_after_free")), out
 
 
+def freed_by_own_operator():
+    # Compiled by adbg, the operators show their calls of free. Otherwise --no-reuse finds the use.
+    d, want = FIX / "freed", ("PASS  deleted_once ", "FAIL  deleted_and_used  (use_after_free")
+    with tempfile.TemporaryDirectory(dir=TMP.name) as tmp:
+        lib = f"{tmp}/lib.o"
+        subprocess.run([CXX, "-std=c++20", "-c", d / "delete_calls_free.cpp", "-o", lib], check=True)
+        outs = [adbg("check", d / "deleted.cpp", *more, "--quiet")[1]
+                for more in ([d / "delete_calls_free.cpp"], [d / "delete_calls_free.cpp", "--no-reuse"], [lib, "--no-reuse"])]
+    return all(s in o for o in outs for s in want), "\n".join(outs)
+
+
+def own_malloc():
+    # The runtime frees what the C++ library allocated for it, here a demangled name, with the program's free.
+    d = FIX / "freed"
+    with tempfile.TemporaryDirectory(dir=TMP.name) as tmp:
+        subprocess.run([CXX, "-std=c++20", "-c", d / "own_malloc.cpp", "-o", f"{tmp}/lib.o"], check=True)
+        outs = [adbg("check", d / "own_malloc_test.cpp", f"{tmp}/lib.o", "--quiet", *more)[1] for more in ([], ["--no-reuse"])]
+    return all("PASS  allocates " in o and "data race on names::Shared<long>::value" in o for o in outs), "\n".join(outs)
+
+
 def stuck_child_killed():
     # the child blocks SIGALRM, so the parent must end it
     rc, out = adbg("check", FIX / "timeout" / "stuck.cpp", "--timeout", "1", "--quiet")
@@ -1334,7 +1354,7 @@ CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_riscv64_test
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, analysis_library_effects, cutoff_warning,
-         stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, freed_with_own_operators, stuck_child_killed,
+         stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, freed_with_own_operators, freed_by_own_operator, own_malloc, stuck_child_killed,
          jobs_same_result, racy_units_same_with_jobs, full_certification_table, checkpoint_resume, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,

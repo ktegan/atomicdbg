@@ -18,10 +18,10 @@ void heapAllocated(uintptr_t a, uint64_t n) {
   // The order in which threads free blocks decides which one an allocation
   // gets, and the state hash does not have that order. It matters if an
   // atomic has held a pointer to one of them.
-  bool byOther = false, held = false;
+  bool fits = false, byOther = false, held = false;
   for (auto &[b, x] : Blocks)
-    if (x.freedBy >= 0 && x.end - b >= n) byOther |= x.freedBy != self->id, held = held || pointerHeld(b, x.end);
-  if (byOther && held) S->capped |= CapReuse;
+    if (x.freedBy >= 0 && x.end - b >= n) fits = true, byOther |= x.freedBy != self->id, held = held || pointerHeld(b, x.end);
+  if (O.noReuse ? fits : byOther && held) S->capped |= CapReuse;
   auto old = Blocks.lower_bound(a), end = Blocks.lower_bound(a + n);
   if (old != end) self->tell(heapKey(a)); // the state records whose freed block this was
   Blocks.erase(old, end);

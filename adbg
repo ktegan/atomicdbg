@@ -108,6 +108,8 @@ def add_test_options(p):
                    help="--model c++: fail at a read the static analysis does not cover, rather than using the "
                         "slower search there")
     p.add_argument("--granule", type=int, help="bytes copied as one unit in racy scopes (1, 2, 4 or 8; default 8)")
+    p.add_argument("--no-reuse", action="store_true",
+                   help="find every use of freed memory, also in code that adbg does not compile; no memory is reused")
     p.add_argument("--timeout", type=int, metavar="SEC", help="end an execution that takes longer (default 10)")
 
 

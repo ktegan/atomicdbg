@@ -30,6 +30,9 @@ Stack slots whose address never escapes are skipped. Helper functions from
 Threads run one at a time. Before each visible operation, the scheduler
 chooses which thread runs next.
 
+The runtime is linked into the test, but it has its own heap and its own copies
+of the C++ library's inline functions. `runtime/hide.sh` renames them.
+
 ### Loads
 
 Each load may read any write that coherence and happens-before allow. The

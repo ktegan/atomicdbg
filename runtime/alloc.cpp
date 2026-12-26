@@ -1,12 +1,15 @@
-// Library functions that return new memory. What earlier threads did to the
-// block, such as free it, does not race with its new owner. The pass handles
-// calls of malloc and operator new in the program.
+// The heap of the test and that of the runtime. What earlier threads did to a
+// block, such as free it, does not race with its new owner. The pass also
+// reports the calls of malloc and operator new in the program.
 #include "abi.h"
 #include "access.h"
 #include "execution.h"
 #include "heap.h"
 #include "interpose.h"
+#include "options.h"
+#include "pages.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +21,65 @@
 
 using namespace adbg;
 
+// ---------------------------------------------------------------- the heap
+// A block that malloc returns is new for the test, even if a shared library
+// asked for it: the block may be one that the test freed.
+static void *newBlock(void *p, size_t n) {
+  static bool nested = false; // newMemory may allocate
+  if (!p || !active() || nested) return p;
+  nested = true;
+  newMemory((uintptr_t)p, n);
+  nested = false;
+  return p;
+}
+
+static bool paging() { return O.noReuse && active(); }
+
+uint64_t adbg::blockSize(void *p) {
+  const PagedBlock *b = pagedBlock((uintptr_t)p);
+  return b ? b->size : p ? REAL(malloc_usable_size)(p) : 0;
+}
+
+// hide.sh gives those named adbg_x_ the names of the C library's functions.
+// They are weak: the program may replace them.
+#define EXPORTED(f) asm("adbg_x_" #f) __attribute__((weak))
+extern "C" {
+void *xMalloc(size_t n) noexcept EXPORTED(malloc);
+void *xCalloc(size_t k, size_t n) noexcept EXPORTED(calloc);
+void *xRealloc(void *p, size_t n) noexcept EXPORTED(realloc);
+void xFree(void *p) noexcept EXPORTED(free);
+size_t xUsable(void *p) noexcept EXPORTED(malloc_usable_size);
+
+void *xMalloc(size_t n) noexcept { return newBlock(paging() ? pagedAlloc(0, n) : REAL(malloc)(n), n); }
+void *xCalloc(size_t k, size_t n) noexcept {
+  size_t size;
+  if (!paging() || __builtin_mul_overflow(k, n, &size)) return newBlock(REAL(calloc)(k, n), k * n);
+  return newBlock(pagedAlloc(0, size), size); // zero, as no page is used twice
+}
+void *xRealloc(void *p, size_t n) noexcept {
+  size_t old = blockSize(p);
+  void *r;
+  if (paging() || pagedBlock((uintptr_t)p)) {
+    r = n || !p ? xMalloc(n) : nullptr;
+    if (r && p) memcpy(r, p, std::min<size_t>(old, n));
+    if (r || !n) xFree(p);
+  } else r = newBlock(REAL(realloc)(p, n), n);
+  if (!r && n && old && active()) newMemory((uintptr_t)p, old); // it failed: __adbg_free was too early
+  return r;
+}
+void xFree(void *p) noexcept { pagedBlock((uintptr_t)p) ? pagedFree(p) : REAL(free)(p); }
+size_t xUsable(void *p) noexcept { return blockSize(p); }
+}
+
+void adbg::freeFromLibrary(void *p) { ((void (*)(void *))dlsym(RTLD_DEFAULT, "free"))(p); }
+
+bool adbg::ownMalloc() {
+  static int own = -1; // as in __adbg_delete
+  if (own < 0) own = dlsym(RTLD_DEFAULT, "malloc") == (void *)xMalloc;
+  return own;
+}
+
+// ---------------------------------------------------------------- library functions that return new memory
 static void *fresh(void *p, size_t n) {
   if (active()) __adbg_alloc(p, n);
   return p;
@@ -28,19 +90,25 @@ extern "C" {
 
 char *strdup(const char *s) noexcept { return fresh(REAL(strdup)(s)); }
 char *strndup(const char *s, size_t n) noexcept { return fresh(REAL(strndup)(s, n)); }
-void *aligned_alloc(size_t a, size_t n) noexcept { return fresh(REAL(aligned_alloc)(a, n), n); }
-void *memalign(size_t a, size_t n) noexcept { return fresh(REAL(memalign)(a, n), n); }
-void *valloc(size_t n) noexcept { return fresh(REAL(valloc)(n), n); }
+static void *aligned(size_t a, size_t n) { return fresh(paging() ? pagedAlloc(a, n) : REAL(memalign)(a, n), n); }
+void *aligned_alloc(size_t a, size_t n) noexcept { return aligned(a, n); }
+void *memalign(size_t a, size_t n) noexcept { return aligned(a, n); }
+void *valloc(size_t n) noexcept { return aligned(sysconf(_SC_PAGESIZE), n); }
 void *reallocarray(void *p, size_t k, size_t n) noexcept {
   size_t size;
   if (__builtin_mul_overflow(k, n, &size)) return REAL(reallocarray)(p, k, n);
   if (active()) __adbg_free(p, self->lastSrc);
-  return fresh(REAL(reallocarray)(p, k, n), size);
+  return fresh(xRealloc(p, size), size);
 }
 int posix_memalign(void **p, size_t a, size_t n) noexcept {
-  int r = REAL(posix_memalign)(p, a, n);
-  if (!r) fresh(*p, n);
-  return r;
+  if (!paging()) {
+    int r = REAL(posix_memalign)(p, a, n);
+    if (!r) fresh(*p, n);
+    return r;
+  }
+  if (a % sizeof(void *) || a & (a - 1) || !a) return EINVAL;
+  void *q = aligned(a, n);
+  return q ? (*p = q, 0) : ENOMEM;
 }
 int vasprintf(char **s, const char *f, va_list ap) noexcept {
   int n = REAL(vasprintf)(s, f, ap);
@@ -76,45 +144,33 @@ void *mmap(void *at, size_t n, int prot, int flags, int fd, off_t off) noexcept 
 
 } // extern "C"
 
-// ---------------------------------------------------------------- memory for shared libraries
-// They may get blocks that the test freed. The pass handles the program's own
-// calls, and the runtime's leave a freed block as it is.
-extern char __executable_start, etext;
-static bool inProgram(const void *caller) { return caller >= &__executable_start && caller < &etext; }
-static bool quiet = false; // the program's own operator new runs, or newMemory
-
-static void *forLibrary(void *p, size_t n, const void *caller) {
-  if (!p || !active() || quiet || inProgram(caller)) return p;
-  quiet = true;
-  newMemory((uintptr_t)p, n);
-  quiet = false;
-  return p;
-}
-
+// ---------------------------------------------------------------- the runtime's own memory
+// hide.sh makes the runtime call these, so that its blocks are never those of
+// the test, and it does not run a malloc or operator new of the program.
+#define OWN(f) asm("adbg_rt_" #f)
 extern "C" {
-void *adbgMalloc(size_t n) noexcept { return forLibrary(REAL(malloc)(n), n, __builtin_return_address(0)); }
-// weak: the program may replace them
-[[gnu::weak, gnu::alias("adbgMalloc")]] void *malloc(size_t n) noexcept;
-[[gnu::weak]] void *calloc(size_t k, size_t n) noexcept { return forLibrary(REAL(calloc)(k, n), k * n, __builtin_return_address(0)); }
-[[gnu::weak]] void *realloc(void *p, size_t n) noexcept {
-  size_t old = p ? malloc_usable_size(p) : 0;
-  void *r = REAL(realloc)(p, n);
-  if (!r && n && old && active()) newMemory((uintptr_t)p, old); // it failed: __adbg_free was too early
-  return forLibrary(r, n, __builtin_return_address(0));
-}
-}
+void *rtMalloc(size_t n) noexcept OWN(malloc);
+void *rtCalloc(size_t k, size_t n) noexcept OWN(calloc);
+void *rtRealloc(void *p, size_t n) noexcept OWN(realloc);
+void rtFree(void *p) noexcept OWN(free);
+void *rtNew(size_t n) OWN(_Znwm);
+void *rtNewNothrow(size_t n, const std::nothrow_t &) noexcept OWN(_ZnwmRKSt9nothrow_t);
+void *rtNewAligned(size_t n, std::align_val_t a) OWN(_ZnwmSt11align_val_t);
+void rtDelete(void *p) noexcept OWN(_ZdlPv);
+void rtDeleteSized(void *p, size_t) noexcept OWN(_ZdlPvm);
+void rtDeleteAligned(void *p, std::align_val_t) noexcept OWN(_ZdlPvSt11align_val_t);
+void rtDeleteSizedAligned(void *p, size_t, std::align_val_t) noexcept OWN(_ZdlPvmSt11align_val_t);
 
-bool adbg::ownMalloc() {
-  static int own = -1; // as in __adbg_delete
-  if (own < 0) own = dlsym(RTLD_DEFAULT, "malloc") == (void *)adbgMalloc;
-  return own;
-}
-
-[[gnu::weak]] void *operator new(size_t n) {
-  struct Restore { // also when it throws
-    bool was = quiet;
-    ~Restore() { quiet = was; }
-  } restore;
-  quiet |= inProgram(__builtin_return_address(0));
-  return realFn<(void *(*)(size_t))&operator new>("_Znwm")(n);
+void *rtMalloc(size_t n) noexcept { return REAL(malloc)(n); }
+void *rtCalloc(size_t k, size_t n) noexcept { return REAL(calloc)(k, n); }
+void *rtRealloc(void *p, size_t n) noexcept { return REAL(realloc)(p, n); }
+void rtFree(void *p) noexcept { REAL(free)(p); }
+static void *orThrow(void *p) { return p ? p : throw std::bad_alloc(); }
+void *rtNew(size_t n) { return orThrow(REAL(malloc)(n + !n)); }
+void *rtNewNothrow(size_t n, const std::nothrow_t &) noexcept { return REAL(malloc)(n + !n); }
+void *rtNewAligned(size_t n, std::align_val_t a) { return orThrow(REAL(memalign)((size_t)a, n + !n)); }
+void rtDelete(void *p) noexcept { rtFree(p); }
+void rtDeleteSized(void *p, size_t) noexcept { rtFree(p); }
+void rtDeleteAligned(void *p, std::align_val_t) noexcept { rtFree(p); }
+void rtDeleteSizedAligned(void *p, size_t, std::align_val_t) noexcept { rtFree(p); }
 }

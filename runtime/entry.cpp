@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <cstring>
 #include <dlfcn.h>
-#include <malloc.h>
 
 using namespace adbg;
 
@@ -164,7 +163,8 @@ static void freeBlock(void *p, bool gone, const char *src) {
   if (!instrumented() || !p) return;
   uintptr_t a = (uintptr_t)p;
   size_t n = heapBlockSize(a);
-  if (!n) n = malloc_usable_size(p); // allocated elsewhere
+  if (!n) n = blockSize(p); // allocated elsewhere
+  self->lastSrc = src;
   ntBefore(a, n);
   // --graphs: the storage ends here, and a later allocation of it is a new
   // object ([new.delete.dataraces]).

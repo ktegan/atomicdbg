@@ -6,7 +6,7 @@ from driver.toolchain import usage
 # Options that go to the test binary as they are. The runtime has their defaults (runtime/options.h).
 VALUES = ["test", "model", "bound", "random", "seed", "max_execs", "max_steps", "time", "jobs", "checkpoint", "checkpoint_every",
           "stale_repeat", "spurious", "promise_events", "granule", "timeout", "json", "graphs"]
-SWITCHES = ["no_promise_analysis", "fail_if_not_safe", "quiet", "stats"]
+SWITCHES = ["no_reuse", "no_promise_analysis", "fail_if_not_safe", "quiet", "stats"]
 
 
 def runtime_args(args):

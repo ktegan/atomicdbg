@@ -8,6 +8,7 @@
 #include "heap.h"
 #include "hb.h"
 #include "offers.h"
+#include "pages.h"
 #include "sched.h"
 #include "symbols.h"
 
@@ -150,6 +151,10 @@ bool access(uintptr_t a, uint64_t n, AccessKind kind, const char *src) {
   return shared;
 }
 
+void checkLocked(uintptr_t a, uint64_t n, const char *src) {
+  if (const PagedBlock *b = pagedBlock(a); b && b->freed) self->lastSrc = src, access(a, n, AtomicRead, src);
+}
+
 void newMemory(uintptr_t a, uint64_t n) {
   std::erase_if(unseenCalls, [&](const Unseen &u) { return u.at - a < n; });
   auto drop = [](Shadow &s) { s.setWriter(-1, 0); return true; };
@@ -186,6 +191,7 @@ void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
     orderRacy(src);
     sched(NtStores::Stay);
     e = granuleEnd(b, a + n);
+    checkLocked(b, e - b, src);
     Loc &L = racyUnit(b, e);
     e = std::min(e, L.addr + L.size);
     access(b, e - b, AtomicRead, src);
@@ -218,6 +224,7 @@ void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src, bool
     t.strOpen = string && b != a; // the first point ends an earlier operation's window
     sched(NtStores::Stay);
     e = granuleEnd(b, a + n);
+    checkLocked(b, e - b, src);
     Loc &L = racyUnit(b, e);
     if (b != L.addr || e < L.addr + L.size)
       fail(StError, src, "racy-scope write to part of atomic %s (%d bytes) is not supported", symbolize(L.addr).c_str(), L.size);

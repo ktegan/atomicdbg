@@ -102,6 +102,7 @@ const std::map<std::string, Option> kOptions = {
     {"--stale-repeat", {[](Args &a) { O.staleRepeat = a.num(); }}},
     {"--promise-events", {[](Args &a) { O.promiseEvents = a.num(); }}},
     {"--spurious", {[](Args &a) { O.spurious = a.num(); }}},
+    {"--no-reuse", {[](Args &) { O.noReuse = true; }}},
     {"--time", {[](Args &a) { O.timeSec = a.num(); }}},
     {"--timeout", {[](Args &a) { O.timeoutSec = a.num(); }, true}},
     {"--jobs", {[](Args &a) { O.jobs = std::min<long>(a.num(1), kMaxJobs); }, true}},

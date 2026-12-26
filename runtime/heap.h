@@ -18,6 +18,12 @@ uint64_t heapBlockSize(uintptr_t a);
 // address itself depends on the order in which threads allocated.
 uint64_t heapKey(uintptr_t a);
 
+// The size of a block from malloc.
+uint64_t blockSize(void *p);
+
+// Frees a block that a library allocated for the runtime, maybe with a malloc of the program.
+void freeFromLibrary(void *p);
+
 // Whether the runtime sees each malloc: the program does not replace it (alloc.cpp).
 bool ownMalloc();
 

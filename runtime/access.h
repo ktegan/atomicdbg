@@ -12,6 +12,8 @@ enum AccessKind : uint8_t { PlainRead, AtomicWrite, AtomicRead, PlainWrite, Free
 bool access(uintptr_t a, uint64_t n, AccessKind kind, const char *src);
 // [a, a+n) was allocated: forgets all accesses to it.
 void newMemory(uintptr_t a, uint64_t n);
+// --no-reuse: reports a use of locked memory before the runtime reads it.
+void checkLocked(uintptr_t a, uint64_t n, const char *src);
 // Forgets the locks, semaphores and once flags there (sync.cpp).
 void forgetLocks(uintptr_t a, uint64_t n);
 // The current thread frees [a, a+n). An access races with that until the

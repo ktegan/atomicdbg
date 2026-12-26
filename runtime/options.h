@@ -33,6 +33,7 @@ struct Options {
   int timeSec = 0;           // > 0: raise the preemption bound from 0 until this budget is spent
   bool allSeqCst = false;    // every atomic operation is seq_cst, and racy scopes have a seq_cst fence around each access
   int racyGranule = 8;       // bytes per independently-torn unit in racy scopes
+  bool noReuse = false;      // no freed memory is used again, and any use of it is found (pages.h)
   int timeoutSec = 10;
   std::string hbA, hbB;      // happens-before query: every B must be preceded by some A
   std::string json;          // write JSON report here

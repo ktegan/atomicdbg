@@ -57,6 +57,19 @@ The search varies the latest choices first. If `--max-execs` or `--time` stops
 it, the early choices have barely varied, and the output says so. `--random`
 samples all choices.
 
+## Freed memory
+
+`--no-reuse` finds uses of freed memory that the normal search misses, such as
+those by code that atomicdbg does not compile. Each block gets pages of its own.
+They are locked when the block is freed, and never used again. The failure is
+`use_after_free`. For code that atomicdbg does not compile, it names the library
+and the last operation before the use.
+
+An ABA problem needs a freed block that is used again, so this search does not
+find it. Run the tests without `--no-reuse` as well. The PASS line names this
+limit. Each block takes at least one page, usually 4 KB.
+[Limitations](limitations.md) lists what is still missed.
+
 ## Long searches
 
 - `--jobs N`: searches in N processes. Each takes a part of the search tree,

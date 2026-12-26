@@ -241,6 +241,7 @@ Loc &atomicLoc(uintptr_t a, uint64_t n, const char *src) {
   if (Loc *o = findOverlap(a, n))
     fail(StError, src, "atomic access to %s (%lu bytes) overlaps %s location %s (%d bytes); mixed-size access is not supported",
            symbolize(a).c_str(), (unsigned long)n, o->racy ? "racy-scope" : "atomic", symbolize(o->addr).c_str(), o->size);
+  if (src) checkLocked(a, n, src);
   return newLoc(a, n, false);
 }
 

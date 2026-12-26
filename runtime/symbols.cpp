@@ -2,6 +2,7 @@
 #include "symbols.h"
 
 #include "hash.h"
+#include "heap.h"
 
 #include <algorithm>
 #include <cstring>
@@ -53,7 +54,7 @@ static std::string demangle(const std::string &n) {
   char *d = __cxa_demangle(n.c_str(), nullptr, nullptr, &st);
   if (!d) return n;
   std::string r = d;
-  free(d);
+  freeFromLibrary(d);
   return r;
 }
 

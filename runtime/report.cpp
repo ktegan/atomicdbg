@@ -10,7 +10,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -37,9 +36,13 @@ static std::string sourceLine(const Src &s) {
   if (s.line <= 0) return "";
   auto it = cache.find(s.file);
   if (it == cache.end()) {
-    std::vector<std::string> lines;
-    std::ifstream in(s.file);
-    for (std::string l; std::getline(in, l);) lines.push_back(l);
+    std::vector<std::string> lines(1);
+    if (FILE *f = fopen(s.file.c_str(), "r")) { // not std::getline: libstdc++.so would allocate the strings
+      for (int c; (c = getc_unlocked(f)) != EOF;)
+        if (c == '\n') lines.emplace_back();
+        else lines.back() += (char)c;
+      fclose(f);
+    }
     it = cache.emplace(s.file, std::move(lines)).first;
   }
   if (s.line > (int)it->second.size()) return "";

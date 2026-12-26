@@ -115,6 +115,7 @@ The options you are most likely to need:
 | `--jobs N` | Search in N processes |
 | `--checkpoint FILE` | Save a long search, and resume it with the same command |
 | `--random N` | Sample N random executions, when the search is too large to finish |
+| `--no-reuse` | Find more uses of freed memory. Use it in addition to the normal search |
 | `--ignore SPEC` | Skip a known failure |
 
 [Options](docs/options.md) describes these and the rest.

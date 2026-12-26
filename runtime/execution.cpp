@@ -5,6 +5,7 @@
 #include "graph.h"
 #include "hb.h"
 #include "interpose.h"
+#include "pages.h"
 #include "promise.h"
 #include "report.h"
 #include "run.h"
@@ -22,6 +23,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/syscall.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -265,8 +267,34 @@ bool checked() {
   leave(1);
 }
 
-static void onSignal(int sig) {
+static void *programCounter(void *context) {
+  auto &m = ((ucontext_t *)context)->uc_mcontext;
+#if defined __x86_64__
+  return (void *)m.gregs[REG_RIP];
+#elif defined __aarch64__
+  return (void *)m.pc;
+#else
+  return (void *)m.__gregs[REG_PC];
+#endif
+}
+
+// --no-reuse: reports a use of locked memory. The place of the last operation
+// is known, and the library that the instruction is in.
+static void failIfFreed(uintptr_t a, void *pc) {
+  const PagedBlock *b = pagedBlock(a);
+  if (!b || !b->freed || !self) return;
+  Dl_info in{}, own{};
+  std::string use, freed;
+  dladdr((void *)failIfFreed, &own);
+  if (dladdr(pc, &in) && in.dli_fbase != own.dli_fbase) use = std::string(" in ") + basename(in.dli_fname);
+  if (self->lastSrc) use += ", at or after " + shortSrc(self->lastSrc);
+  if (b->freedAt) freed = " at " + shortSrc(b->freedAt);
+  fail(StFreed, self->lastSrc, "use of freed memory: T%d%s; T%d freed the block%s", self->id, use.c_str(), b->freedBy, freed.c_str());
+}
+
+static void onSignal(int sig, siginfo_t *info, void *context) {
   if (sig == SIGALRM) self = running(); // any kernel thread may get the alarm
+  if (sig == SIGSEGV) failIfFreed((uintptr_t)info->si_addr, programCounter(context));
   bool open = self && promisesOpen();
   if (open && sig != SIGALRM) fail(StSignal, self->lastSrc, "%s", strsignal(sig));
   if (open) { // a timeout: the promises cannot be kept now
@@ -298,7 +326,11 @@ void runChild(const Test &t, int outFd) {
   curTest = t.name;
   dup2(outFd, 1);
   dup2(outFd, 2);
-  for (int s : {SIGSEGV, SIGBUS, SIGFPE, SIGABRT, SIGILL, SIGALRM}) signal(s, onSignal);
+  for (int s : {SIGSEGV, SIGBUS, SIGFPE, SIGABRT, SIGILL, SIGALRM}) {
+    struct sigaction a {};
+    a.sa_sigaction = onSignal, a.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(s, &a, nullptr);
+  }
   alarm(O.timeoutSec);
   seedChoices(S->seed);
   initHbQuery();
