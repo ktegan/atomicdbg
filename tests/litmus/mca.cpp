@@ -202,6 +202,18 @@ ADBG_TEST(sb_own_rmw_x86) { sbOwn<RLX>(false, [](auto &x) { x.fetch_add(0, ACQ);
 // args sb_own_cas_riscv: --model riscv
 ADBG_TEST(sb_own_cas_riscv) { sbOwn<RLX>(true, [](auto &x) { int e = 1; x.compare_exchange_strong(e, 1, ACQ, RLX); }); }
 
+// Message passing, where the reader overwrites the flag and then reads its own
+// store. AArch64 may do this second read early.
+// args mp_own_aarch64: --model aarch64
+ADBG_TEST(mp_own_aarch64) {
+  atomic<int> x{0}, y{0};
+  int a = 0, b = 0, c = 1;
+  thread w([&] { x.store(1, RLX); y.store(1, REL); });
+  thread r([&] { a = y.load(RLX); y.store(2, RLX); b = y.load(ACQ); c = x.load(RLX); });
+  w.join(); r.join();
+  ADBG_REACHABLE(a == 1 && b == 2 && c == 0, "the old value");
+}
+
 // The example of LWG 3941: x86 allows it, but the wording of C++20 does not.
 static void lwg3941() {
   atomic<int> x{0}, y{0};

@@ -361,7 +361,7 @@ class Graph:
         """One order of all operations (not fences) must fit:
         - program order where the compiler must keep it: after an acquire,
           before a release, between seq_cst operations, and on one location,
-          except from a write to a later read;
+          except from a write to a later read, or across such a write;
         - program order across a fence: a seq_cst fence orders everything, an
           acquire fence the reads before it, a release fence the writes after
           it;
@@ -393,7 +393,9 @@ class Graph:
         for a in ops:
             for b in members(self.po[a] & opset):
                 same = self.loc[a] == self.loc[b] and self.loc[a] >= 0
-                early = same and self.isW[a] and self.isR[b]  # b may read a's write before other threads see it
+                # b may read its thread's write (a, or one between them) before other threads see it
+                early = same and self.isR[b] and (self.isW[a] or any(
+                    self.isW[c] and self.loc[c] == self.loc[a] and self.po[c] >> b & 1 for c in members(self.po[a] & opset)))
                 if early and self.isW[b]: succ[w[a]] |= 1 << w[b]
                 # the whole of a before the whole of b
                 if same and not early or (sc(a) and sc(b)) or between(a, b, lambda f: sc(f)):

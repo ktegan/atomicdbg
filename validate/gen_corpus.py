@@ -22,8 +22,8 @@ before other threads see the write. A variant of each reads with an RMW.
 import argparse, concurrent.futures, itertools, os, pathlib, re, subprocess, sys
 
 # Cycles of diy edges. Pod: program order, different locations; Pos: same
-# location; Rfe/Fre/Wse: reads-from, from-reads, coherence between threads; Rfi:
-# reads-from within a thread.
+# location; Rfe/Fre/Wse: reads-from, from-reads, coherence between threads; Rfi/Fri:
+# within a thread.
 SHAPES = {
     "MP": "PodWW Rfe PodRR Fre",
     "SB": "PodWR Fre PodWR Fre",
@@ -53,6 +53,8 @@ EARLY = {
     "S+rfi": "PodWW Rfe PodRW Rfi PodRW Wse",
     "MP+rfi": "PodWW Rfe PodRW Rfi PodRR Fre",
     "2+2W+rfi": "PodWW Wse Rfi PodRW Wse",
+    "MP+fri+rfi": "PodWW Rfe Fri Rfi PodRR Fre",
+    "SB+fri+rfi": "PodWR Fri Rfi PodRR Fre PodWR Fre",
 }
 ORDERS = {"W": ["Rlx", "Rel", "Sc"], "R": ["Rlx", "Acq", "Sc"]}
 FENCES = ["Rel", "Acq", "AR", "Sc"]
@@ -65,7 +67,7 @@ def dirs(edge):
     """(source, target) direction of an edge."""
     if edge in DEPS: return "R", "W"
     if edge[:3] in ("Pod", "Pos"): return edge[3], edge[4]
-    return {"Rfe": ("W", "R"), "Rfi": ("W", "R"), "Fre": ("R", "W"), "Wse": ("W", "W")}[edge]
+    return {"Rfe": ("W", "R"), "Rfi": ("W", "R"), "Fri": ("R", "W"), "Fre": ("R", "W"), "Wse": ("W", "W")}[edge]
 
 
 def cycles(shape, max_events):
