@@ -1,0 +1,24 @@
+name: tests
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container:
+      image: ubuntu:26.04
+      options: --security-opt seccomp=unconfined  # adbg binary turns off address randomization
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y clang-21 llvm-21-dev libclang-21-dev cmake make python3 python3-venv g++ git
+      - uses: actions/checkout@v4
+      - run: |
+          python3 -m venv /opt/venv
+          /opt/venv/bin/pip install unicorn capstone
+          echo /opt/venv/bin >> "$GITHUB_PATH"
+      - run: ./adbg build
+      - run: tests/run.py

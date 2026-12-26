@@ -1,7 +1,8 @@
 # How atomicdbg works
 
-The [README](../README.md) has the commands. [Limitations](limitations.md) has
-what the tool does not cover.
+[Which command do I need?](choosing.md) is the place to start.
+[Limitations](limitations.md) has what the tool does not cover, and [the map of the
+source](code.md) says where the code is.
 
 ## Instrumentation (`pass/`)
 

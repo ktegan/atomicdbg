@@ -97,7 +97,8 @@ condition variables, semaphores, futexes, `std::shared_ptr` and sleeps.
 atomicdbg is checked against references that share no code with it:
 - **The memory models.** On 9,099 litmus tests it gives the same outcomes as
   [herd7](https://github.com/herd/herdtools7), the standard tool for memory
-  models, for `rc11` and `c++`. herd7 cannot run up to 4 of them.
+  models, for `rc11` and `c++`. The only exceptions are 4 tests that herd7 itself
+  cannot run.
 - **Real hardware.** An x86 machine ran 4,749 of these tests, 5 billion times in
   all. It never showed an outcome that atomicdbg rules out.
 - **Machine code.** `adbg binary` finds exactly the outcomes of herd7's x86, ARM64
@@ -122,7 +123,7 @@ atomicdbg is checked against references that share no code with it:
 
 - [Options](docs/options.md) of `adbg check`, and its [JSON
   formats](docs/json-format.md)
-- [How it works](docs/how-it-works.md)
+- [How it works](docs/how-it-works.md), and [a map of the source](docs/code.md)
 - [Contributing](CONTRIBUTING.md) and [changes](CHANGELOG.md)
 
 ## License
