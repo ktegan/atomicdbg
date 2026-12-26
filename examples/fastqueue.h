@@ -3,9 +3,18 @@
 // overwrites old messages, and a reader detects that it was overrun by
 // checking mWriteCounter after copying.
 //
-// Fixed = false uses the orders from the talk. Fixed = true uses fences, the
-// seqlock pattern from Boehm, "Can seqlocks get along with programming
-// language memory models?" (MSPC 2012).
+// Fixed = false uses the orders from the talk. We believe that this can go wrong
+// on x86 if the compiler swaps memory accesses, which C++ allows here. It did
+// not happen in the programs that we built with GCC 15 and Clang 21. On
+// processors with weaker ordering, such as ARM64, we believe that the processor
+// can swap them too. Fences prevent both.
+//
+// Fixed = true uses fences, the seqlock pattern from Boehm, "Can seqlocks get
+// along with programming language memory models?" (MSPC 2012).
+//
+// This is our own version of the queue, not the code of the talk, whose slides
+// say that they are simplified. atomicdbg is still under development, so take
+// these conclusions with a grain of salt.
 #pragma once
 #include <atomic>
 #include <atomicdbg.h>

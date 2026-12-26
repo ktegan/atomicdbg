@@ -6,6 +6,7 @@
 #include "fastqueue.h"
 #include <thread>
 
+// Fails as portable C++. On x86 it depends on the compiler: see fastqueue.h.
 // expect fastqueue_talk: assertion
 
 struct Msg {
