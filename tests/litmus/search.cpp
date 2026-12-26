@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <linux/futex.h>
 #include <mutex>
+#include <pthread.h>
 #include <semaphore.h>
 #include <sys/syscall.h>
 #include <thread>
@@ -389,18 +390,16 @@ ADBG_TEST(time_passes_before_join) {
   sleeper.join();
 }
 
-// The same between two looks at the clock, around the start of a thread.
-// args time_passes_at_thread_start: --bound -1
-// expect time_passes_at_thread_start: assertion
-ADBG_TEST(time_passes_at_thread_start) {
+// The same between two looks at the clock.
+// expect time_passes: assertion
+ADBG_TEST(time_passes) {
   using Clock = std::chrono::steady_clock;
   constexpr auto time = std::chrono::seconds(5);
   auto start = Clock::now();
   thread sleeper([&] { std::this_thread::sleep_for(time); });
   bool before = Clock::now() - start < time;
-  thread t([] {});
   ADBG_ASSERT(!before || Clock::now() - start < time);
-  sleeper.join(), t.join();
+  sleeper.join();
 }
 
 // A sleep starts after another thread's sleep has ended, or before. Its end is part of the state.
@@ -436,16 +435,18 @@ static atomic<int> x, y;
 // expect use_before_reuse: data_race
 ADBG_TEST(use_before_reuse) {
   shared = (long *)calloc(12, 8);
-  thread t([] {
+  pthread_t t;
+  pthread_create(&t, nullptr, [](void *) -> void * {
     long *p = shared.load(ACQ);
     x.load(RLX);
     if (p) (void)*(volatile long *)p;
-  });
+    return nullptr;
+  }, nullptr);
   long *p = shared.exchange(nullptr, ACQ);
   y.store(1, RLX);
   free(p);
   p = (long *)malloc(96);
   y.load(RLX);
-  t.join();
+  pthread_join(t, nullptr);
   free(p);
 }

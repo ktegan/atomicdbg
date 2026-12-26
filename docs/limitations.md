@@ -57,7 +57,8 @@ a plain flag, is not recognized as spinning. The search then runs such loops up 
 
 ### Deadlines
 Reading a clock once does not advance it. So code that takes the time, does
-some work and checks once whether a deadline has passed never finds it passed.
+some work and checks once whether a deadline has passed finds it passed only if
+another thread's wait or sleep took that long.
 Waits, sleeps and loops that poll a clock do reach theirs.
 
 ## Memory

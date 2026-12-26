@@ -6,6 +6,7 @@
 #include "execution.h"
 #include "hb.h"
 #include "heap.h"
+#include "sched.h"
 #include "symbols.h"
 #include "tables.h"
 
@@ -177,13 +178,23 @@ static void freeBlock(void *p, bool gone, const char *src) {
   heapFreed(a);
 }
 
+// The marks of a pool are scheduling points: a use by another thread is found
+// only before ADBG_POOL_ALLOC. The state must show that they ran.
+static void poolMark(const void *p, const char *src) {
+  self->lastSrc = src;
+  sched(NtStores::Stay);
+  self->tell((uintptr_t)p);
+}
+
 void __adbg_pool_free(const void *p, uint64_t n, const char *src) {
-  if (instrumented()) freeRange((uintptr_t)p, n, Freed::ToPool, src);
+  if (!instrumented()) return;
+  poolMark(p, src);
+  freeRange((uintptr_t)p, n, Freed::ToPool, src);
 }
 
 void __adbg_pool_alloc(const void *p, uint64_t n, const char *src) {
   if (!instrumented()) return;
-  self->lastSrc = src;
+  poolMark(p, src);
   ntBefore((uintptr_t)p, n);
   poolAllocate((uintptr_t)p, n, src);
 }

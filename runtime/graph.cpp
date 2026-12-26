@@ -9,6 +9,7 @@
 #include "promise.h"
 #include "sched.h"
 
+#include <cstdlib>
 #include <sys/mman.h>
 
 namespace adbg {
@@ -99,6 +100,8 @@ static uint64_t stateHash() {
     if (t.lastClock.nevents != ~0u) // decides what its next look at a clock shows
       th += mix(t.lastClock.step, t.spin.spinning | (t.lastClock.nevents == S->nevents) << 1);
     if (t.wait.timed) th += mix(t.wait.deadline, 6);
+    for (const Thread::NtStore &x : t.nt) th = mix(th, mix(x.a, x.bytes.size())); // it may not have performed them yet
+    for (const Thread::StrUnit &u : t.str) th = mix(th, eventId(W[u.w].ev));       // and may store these again
     for (const FutexWait &f : t.futexes) th = mix(th, mix((uintptr_t)f.addr, f.woken + 5)); // a requeue may have moved it
     h += mix(t.st == Finished ? th : th + t.spin.hash());
   }
@@ -170,9 +173,13 @@ static bool recordFound(uint64_t h) {
 
 bool foundBefore() { return recordFound(graphHash()); }
 
+// For the tests: finds the executions that an incomplete stateHash loses.
+static const bool noMerge = getenv("ADBG_NO_MERGE");
+
 // Records the current state; true if it was explored before with at most
 // as many preemptions used.
 bool seenState() {
+  if (noMerge) return false;
   uint64_t h = stateHash();
   int pre = S->bound < 0 ? 0 : preemptions;
   for (size_t i = h % kVisited, probe = 0; probe < 64; ++probe, i = (i + 1) % kVisited) {

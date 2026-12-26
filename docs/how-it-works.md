@@ -266,8 +266,7 @@ executions too.
   little of what came before.
 - Without a preemption bound, a thread's start, `pthread_create` and
   `pthread_join` are not choices: their order against other threads' steps
-  changes nothing. If the thread then reads the clock, it is a choice after
-  all, as another thread's wait may have timed out in between.
+  changes nothing.
 
 ### Pruning
 

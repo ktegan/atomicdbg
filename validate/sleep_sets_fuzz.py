@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Differential tests of the search without a preemption bound.
 
-Searches random small programs three times. The verdicts and the outcomes must
+Searches random small programs four times. The verdicts and the outcomes must
 be the same:
   * --bound -1 with one process uses sleep sets (runtime/commute.cpp);
   * --bound -1 --jobs 2 does not. The execution graphs must be the same too,
-    except for the numbers of the threads and the idle passes of wait loops;
+    except for the numbers of the threads, the idle passes of wait loops and
+    the choice of freed memory for allocations, which no search covers;
   * --bound 30, more than the programs need, also makes a choice where a
-    thread starts or joins (schedCommuting).
+    thread starts or joins (schedCommuting);
+  * with ADBG_NO_MERGE the search also goes on from states that it has seen. If
+    it finds more, stateHash in runtime/graph.cpp leaves something out.
 
   validate/sleep_sets_fuzz.py OUTDIR [--seconds 60 | --files N] [--jobs N] [--seed S] [--model M...] [--flavour F...]
 
 OUTDIR gets the programs that differed. Exits 1 if there are any.
 """
-import argparse, collections, concurrent.futures, itertools, json, pathlib, random, sys, tempfile, time
+import argparse, collections, concurrent.futures, itertools, json, os, pathlib, random, sys, tempfile, time
 
 import adbg_run
 
@@ -172,19 +175,21 @@ def canonical(graph):
     return frozenset(map(describe, kept))
 
 
-def graphs(file, test, model, jobs, work):
+def graphs(file, test, model, jobs, work, *options):
     path = work / "graphs.jsonl"
     path.unlink(missing_ok=True)
-    adbg_run.check(file, "--test", test, "--model", model, "--bound", -1, "--jobs", jobs, "--graphs", path)
+    adbg_run.check(file, "--test", test, "--model", model, "--bound", -1, "--jobs", jobs, "--graphs", path, *options)
     with open(path) as f: return {canonical(json.loads(line)) for line in f}
 
 
 def compare(file, model, work):
     """Returns (the number of tests compared, [what differed])."""
-    searches = {"sleep sets": ("--bound", -1, "--jobs", 1), "no sleep sets": ("--bound", -1, "--jobs", 2), "--bound 30": ("--bound", 30)}
+    searches = {"sleep sets": ("--bound", -1, "--jobs", 1), "no sleep sets": ("--bound", -1, "--jobs", 2), "--bound 30": ("--bound", 30),
+                "no merged states": ("--bound", -1, "--jobs", 1)}
     results = {}
     for name, options in searches.items():
-        results[name], output = adbg_run.check(file, "--model", model, "--max-execs", 3000, *options)
+        results[name], output = adbg_run.check(file, "--model", model, "--max-execs", 3000, *options,
+                                                 env={**os.environ, "ADBG_NO_MERGE": "1"} if name == "no merged states" else None)
         if len(results[name]) != TESTS: return 0, [f"no results: {output[-500:]}"]
     compared, differ = set(), []
     x_of = results.pop("sleep sets")
@@ -196,7 +201,8 @@ def compare(file, model, work):
         elif x.complete and y.complete:
             compared.add(t)
             if x.states != y.states: differ.append(f"{t}: {len(x.states)} outcomes, with {name} {len(y.states)}")
-            elif name == "no sleep sets" and x.executions != y.executions and graphs(file, t, model, 1, work) != graphs(file, t, model, 2, work):
+            elif name == "no sleep sets" and x.executions != y.executions and all(
+                    graphs(file, t, model, 1, work, *o) != graphs(file, t, model, 2, work, *o) for o in ([], ["--no-reuse"])):
                 differ.append(f"{t}: other graphs; {x.executions} executions, with {name} {y.executions}")
     return len(compared), differ
 

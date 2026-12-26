@@ -88,6 +88,27 @@ ADBG_TEST(freed_with_pool) {
   *p = 1;
 }
 
+// Two threads allocate one block, and one of them has just freed it.
+// args allocated_twice: --bound -1
+// expect allocated_twice: data_race
+ADBG_TEST(allocated_twice) {
+  static long block;
+  thread a([] { ADBG_POOL_ALLOC(&block, sizeof block); });
+  thread b([] { ADBG_POOL_FREE(&block, sizeof block); ADBG_POOL_ALLOC(&block, sizeof block); });
+  a.join(), b.join();
+}
+
+// A use right after a store that lets the other thread go on.
+// expect use_after_signal: data_race
+ADBG_TEST(use_after_signal) {
+  static long block;
+  atomic<int> go{0};
+  thread t([&] { if (go.load(memory_order_relaxed)) (void)*(volatile long *)&block; });
+  go.store(1, memory_order_relaxed);
+  ADBG_POOL_ALLOC(&block, sizeof block);
+  t.join();
+}
+
 // A use without a pointer from the pool is found only before the next ADBG_POOL_ALLOC.
 // args use_before_alloc: --bound -1
 // expect use_before_alloc: data_race

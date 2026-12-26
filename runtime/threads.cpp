@@ -43,7 +43,7 @@ static void threadExit() {
   t->st = Finished;
   t->endEv = logEv({.kind = EvEnd});
   for (Thread *u : waiters(WJoin, nullptr))
-    if (u->wait.tid == t->id) wake(u);
+    if (u->wait.tid == t->id) wake(u), u->joins = true;
   if (othersFinished())
     for (Thread *u : waiters(WAll, nullptr)) wake(u);
   progress();

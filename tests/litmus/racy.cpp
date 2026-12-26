@@ -82,6 +82,22 @@ static void repeatsUnbounded(auto after) {
 }
 // args repeat_then_load: --bound -1
 ADBG_TEST(repeat_then_load) { repeatsUnbounded([](auto &x) { x.load(memory_order_relaxed); }); }
+// args repeat_after_wait: --bound -1
+// The same, but the other thread also writes before the memset. A state where the
+// first thread may still store again is not the one where it waits in the join.
+ADBG_TEST(repeat_after_wait) {
+  alignas(8) static long g;
+  atomic_ref r(g);
+  r.store(0, memory_order_relaxed);
+  long a, b;
+  thread other([&] {
+    a = r.exchange(3, memory_order_relaxed);
+    b = r.exchange(4, memory_order_relaxed);
+  });
+  { adbg::RacyScope s; memset(&g, 1, sizeof g); }
+  other.join();
+  ADBG_REACHABLE(!a && b == r.load(memory_order_relaxed), "stored again after both");
+}
 // args repeat_then_join: --bound -1
 ADBG_TEST(repeat_then_join) { repeatsUnbounded([](auto &) {}); }
 

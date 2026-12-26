@@ -61,7 +61,7 @@ struct Thread {
 
   // Scheduling.
   TState st = Runnable;
-  bool noChoice = false;  // its current step went on at an operation that commutes (schedCommuting)
+  bool joins = false;     // its next step only ends a join
   bool started = false;   // it has reached its first operation
   Wait wait;              // if Blocked
   std::vector<FutexWait> futexes; // several for futex_waitv

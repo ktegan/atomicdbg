@@ -13,8 +13,7 @@ enum class NtStores { Land, Stay };
 // thread. Steps of other threads may run here.
 void sched(NtStores nt = NtStores::Land);
 // The same before a step that gives the same graph before or after any step of
-// the others, up to thread numbers. So it needs no choice. If the thread then
-// looks at the clock, it makes the choice there: time may have passed.
+// the others, up to thread numbers. So it needs no choice.
 void schedCommuting();
 // While one exists, no other thread runs at the current thread's scheduling points.
 class NoSwitch {

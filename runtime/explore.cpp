@@ -90,7 +90,7 @@ static std::vector<Limit> limitsHit(const Search &s) {
       "some loads that never read later writes (of atomics over 16 bytes or of mixed sizes)");
   add(S->capped & CapUnconfirmed, "unconfirmed", "executions that crashed or timed out before a later write's value was written");
   add(S->capped & CapWide, "wide-values", n(kMaxWide) + " values of 9 to 16 bytes that a load may read before they are written");
-  add(S->capped & CapReuse, "heap-reuse", O.noReuse ? "allocations that get no freed memory (--no-reuse)" : "which freed memory an allocation gets");
+  add(S->capped & CapReuse, "heap-reuse", O.noReuse ? "allocations that get no freed memory (--no-reuse)" : "the choice of freed memory for allocations");
   add(S->capped & CapMixed, "mixed-size", "loads of mixed sizes that read only the newest value");
   add(S->capped & CapUnseen, "unseen-call", "what the " + std::string(S->unseen) + " does to shared memory (not modelled)");
   return l;
