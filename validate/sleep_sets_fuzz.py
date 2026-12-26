@@ -117,13 +117,22 @@ def canonical(graph):
             name[e["other"]] = f"{name[e['tid']]}.{started[e['tid']]}"
         assert len(rest) < len(todo), "a thread that nobody started"
         todo = rest
-    # An idle pass reads the same write as the pass before. Its plain reads, as of the pointer to the variable, are left out.
-    last, kept = {}, []
+    # An idle pass reads the same writes as the pass before, of one variable or two.
+    # Plain reads, as of the pointer to the variable, are left out.
+    loads, dropped = collections.defaultdict(list), set()  # each thread's loads since it did something else
     for e in events:
         if e["kind"] == "read": continue
-        load = (e["loc"], e["rf"]) if e["kind"] == "load" else None
-        if not load or last.get(e["tid"]) != load: kept.append(e)
-        last[e["tid"]] = load
+        run = loads[e["tid"]]
+        if e["kind"] != "load":
+            run.clear()
+            continue
+        run.append((e["loc"], e["rf"], e["id"]))
+        for n in 1, 2:
+            if len(run) >= 2 * n and [l[:2] for l in run[-n:]] == [l[:2] for l in run[-2 * n:-n]]:
+                dropped |= {l[2] for l in run[-n:]}
+                del run[-n:]
+                break
+    kept = [e for e in events if e["kind"] != "read" and e["id"] not in dropped]
     position, length = {}, collections.Counter()
     for e in kept:
         position[e["id"]] = name[e["tid"]], length[e["tid"]]
