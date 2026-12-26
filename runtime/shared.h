@@ -189,6 +189,8 @@ struct Shared : ExecOut, TestOut {
   Event events[kMaxEvents];
   LocInfo locs[kMaxLocs];
   Choice choices[kMaxChoices];
+  bool sleepSets; // the search uses them (commute.cpp)
+  uint64_t explored[kMaxChoices][kMaxThreads]; // of a scheduling choice: each alternative's step (commute.cpp). Must be last: see checkpoint.cpp
 };
 
 extern Shared *S;

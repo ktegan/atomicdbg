@@ -4,6 +4,7 @@
 #include "certify.h"
 #include "execution.h"
 #include "interpose.h"
+#include "commute.h"
 #include "sched.h"
 #include "switch.h"
 
@@ -42,7 +43,7 @@ static void threadExit() {
   t->st = Finished;
   t->endEv = logEv({.kind = EvEnd});
   for (Thread *u : waiters(WJoin, nullptr))
-    if (u->wait.tid == t->id) wake(u);
+    if (u->wait.tid == t->id) wake(u), u->joins = true;
   if (othersFinished())
     for (Thread *u : waiters(WAll, nullptr)) wake(u);
   progress();
@@ -91,6 +92,7 @@ static Thread *byHandle(pthread_t h) {
 int pthread_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
   if (!interposed()) return REAL(pthread_create)(th, attr, fn, arg);
   schedCommuting();
+  stepIs(StepAlone);
   if (nthreads >= kMaxThreads) fail(StError, self->lastSrc, "more than %d threads", kMaxThreads);
   checkAnalysis(self->id, S->nevents, self->lastSrc, "it starts a thread");
   Thread *n = new Thread;
@@ -143,6 +145,7 @@ int pthread_join(pthread_t th, void **ret) {
   self->joining = t->id;
   schedCommuting();
   self->joining = -1;
+  stepIs(StepAlone);
   for (;;) {
     if (t->joined || t->detached)
       fail(StAssert, self->lastSrc, "undefined behavior: T%d joins T%d, which was %s before", self->id, t->id, t->joined ? "joined" : "detached");

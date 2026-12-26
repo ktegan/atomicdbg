@@ -1,5 +1,7 @@
 #include "search.h"
 
+#include "checkpoint.h"
+#include "commute.h"
 #include "graph.h"
 #include "parallel.h"
 #include "snapshot.h"
@@ -211,7 +213,12 @@ static void sample(const Test &t, Search &r) {
 }
 
 static void searchAlone(const Test &t, Search &r) {
-  for (S->prefixLen = 0;;) {
+  if (!r.resumed) S->prefixLen = 0;
+  for (r.resumed = false;;) {
+    if (checkpointDue()) {
+      dropSnapshots(0);
+      saveCheckpoint(t, r);
+    }
     if (!runChoices(t, r.n)) { r.failed = true; return; }
     if (startAgain(r)) S->prefixLen = 0;
     else if (int i = lastOpenChoice(); i >= 0) takeNextChoice(i);
@@ -229,10 +236,11 @@ void search(const Test &t, Search &r) {
     S->bound = r.bound;
     S->mode = O.randomRuns ? Mode::Sample : Mode::Search;
     r.boundComplete = false;
+    S->sleepSets = mayUseSleepSets();
   }
   if (O.randomRuns) sample(t, r);
-  else if (O.jobs > 1 || !O.checkpoint.empty()) searchParallel(t, r);
-  else searchAlone(t, r);
+  else if (S->sleepSets || (O.jobs == 1 && O.checkpoint.empty())) searchAlone(t, r);
+  else searchParallel(t, r);
 }
 
 } // namespace adbg

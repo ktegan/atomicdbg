@@ -1,5 +1,6 @@
 #include "heap.h"
 
+#include "commute.h"
 #include "memory.h"
 
 #include <map>
@@ -15,6 +16,7 @@ struct Block {
 static std::map<uintptr_t, Block> Blocks; // by start
 
 void heapAllocated(uintptr_t a, uint64_t n) {
+  stepAllocates();
   // The order in which threads free blocks decides which one an allocation
   // gets, and the state hash does not have that order. It matters if an
   // atomic has held a pointer to one of them.
@@ -29,6 +31,7 @@ void heapAllocated(uintptr_t a, uint64_t n) {
 }
 
 void heapFreed(uintptr_t a) {
+  stepFrees();
   if (auto it = Blocks.find(a); it != Blocks.end()) it->second.freedBy = self->id;
 }
 

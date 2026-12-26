@@ -65,12 +65,14 @@ struct Header {
   int64_t clocks[kClocks]; // clockBase
   Work::Sizes work;
 };
-constexpr char kMagic[8] = "adbgck9";
+constexpr char kMagic[8] = "adbgcka";
 static_assert(std::is_trivially_copyable_v<Shared> && std::is_trivially_copyable_v<Header>);
 
 // Calls io for each part after the header, until one fails.
 template <class F> static bool eachPart(F io) {
-  if (!io(Bytes{S, sizeof *S})) return false;
+  // Of S->explored, its last member, only what belongs to the choices.
+  const size_t rest = sizeof S->explored;
+  if (!io(Bytes{S, sizeof *S - rest}) || !io(Bytes{S->explored, std::min<size_t>(S->prefixLen, kMaxChoices) * sizeof *S->explored})) return false;
   for (Bytes b : savedGraphs())
     if (!io(b)) return false;
   for (Bytes b : work().saved())

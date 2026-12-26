@@ -33,6 +33,6 @@ void newRound();  // forgets the states
 // address. All workers share the table of graphs. False if there is no memory.
 bool ownStates();
 // What a checkpoint must save of this module.
-std::array<Bytes, 3> savedGraphs();
+std::array<Bytes, 4> savedGraphs();
 
 } // namespace adbg

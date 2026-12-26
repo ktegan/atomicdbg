@@ -272,6 +272,19 @@ explored with at least as many preemptions left.
 - The test runs with glibc's per-thread malloc cache off. That cache returns
   blocks when an OS thread exits, and the search does not control that moment.
   With it off, a run gives the same result each time.
+- Without a bound, the search also uses sleep sets (Godefroid,
+  *Partial-Order Methods for the Verification of Concurrent Systems*, 1996).
+  Two steps commute if both orders give the same graphs: for example, steps
+  on different locations, or two stores to one location. If a thread's step
+  was tried first and the other threads' steps since then commute with it, it
+  does not run again. If one of them wrote the location that the step reads,
+  the step runs again, but reads only the new writes.
+  - This changes neither the outcomes nor the verdict. A wait loop may be
+    counted with fewer idle passes.
+  - It needs a search in one order. So it is off with `--jobs` and with
+    `--ignore`. With a preemption bound it is off too, because the order of
+    steps then decides which executions fit the bound.
+  - While a thread has promised a write, no step is skipped.
 
 ### Mixed sizes
 

@@ -2,6 +2,7 @@
 #include "access.h"
 #include "atomics.h"
 #include "choice.h"
+#include "commute.h"
 #include "execution.h"
 #include "interpose.h"
 #include "memory.h"
@@ -57,6 +58,7 @@ static void acquire(Obj o, const Released &r, uint64_t value = 0, bool shared = 
 
 // The threads that wait for obj try again.
 static void wakeWaiters(const void *obj) {
+  stepIsOther();
   for (Thread *t : waiters(WLock, obj)) wake(t);
   progress();
 }

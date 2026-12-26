@@ -40,8 +40,9 @@ bool mapGraphTables() {
 void newRound() { ++roundGen; }
 void newSearch() { ++roundGen, ++searchGen; }
 bool ownStates() { return mapShared(visited, sizeof(Visited) * kVisited); }
-std::array<Bytes, 3> savedGraphs() {
-  return {{{&roundGen, sizeof roundGen}, {&searchGen, sizeof searchGen}, {found, sizeof(Found) * kFound}}};
+std::array<Bytes, 4> savedGraphs() {
+  return {{{&roundGen, sizeof roundGen}, {&searchGen, sizeof searchGen}, {found, sizeof(Found) * kFound},
+           {visited, S->sleepSets ? sizeof(Visited) * kVisited : 0}}};
 }
 
 // Each event's thread, and its index among that thread's events. Not on the
@@ -99,7 +100,7 @@ static uint64_t stateHash() {
       th += mix(t.lastClock.step, t.spin.spinning | (t.lastClock.nevents == S->nevents) << 1);
     if (t.wait.timed) th += mix(t.wait.deadline, 6);
     for (const FutexWait &f : t.futexes) th = mix(th, mix((uintptr_t)f.addr, f.woken + 5)); // a requeue may have moved it
-    h += mix(th + t.spin.hash());
+    h += mix(t.st == Finished ? th : th + t.spin.hash());
   }
   h = deferredHash(h + promisesHash());
   for (auto &[a, L] : Locs) h += moHash(*L, a);

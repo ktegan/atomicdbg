@@ -67,6 +67,7 @@ struct Thread {
   bool timedOut = false;  // its last wait ended by timing out
   int timeouts = 0;       // timeouts in a row
   Spin spin;
+  bool joins = false;     // its next step only ends a join
   int joining = -1;       // at the scheduling point of a join of this thread
   bool joined = false, detached = false;
   int spawnEv = -1, endEv = -1;

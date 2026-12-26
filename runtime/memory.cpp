@@ -4,6 +4,7 @@
 #include "analysis.h"
 #include "certify.h"
 #include "choice.h"
+#include "commute.h"
 #include "execution.h"
 #include "heap.h"
 #include "offers.h"
@@ -42,6 +43,7 @@ int logEv(Event e) {
   ++t.nev;
   if (e.src) t.lastSrc = e.src;
   if (isInput(e.kind)) t.lastInput = id;
+  if (e.kind >= EvLock && e.kind != EvAssert && e.kind != EvFree) stepIsOther();
   if (e.kind == EvLock || e.kind == EvPoll || e.kind == EvWait) // counts as depending on everything before it
     for (uint32_t &c : t.dep.c) c = id;
   if (e.kind == EvWrite || e.kind == EvUnlock || e.kind == EvNotify) markSpread();
@@ -173,6 +175,7 @@ static void dropUnwritten(uintptr_t a, uint64_t n) {
 // newest for every thread. Races with that code are reported at its call.
 static Loc &takeOutsideWrite(Loc &L) {
   if (toVal((void *)L.addr, L.size) == W[L.mo.back()].val) return L;
+  stepIsOther();
   appendPlain(L);
   progress();
   return L;
@@ -387,6 +390,7 @@ void plainWriteLocs(uintptr_t a, uint64_t n, int ev) {
     w.tid = self->id;
     w.clk = self->clock();
     w.ev = ev;
+    stepIsOther();
     appendPlain(L, w);
     progress();
   }
@@ -394,6 +398,7 @@ void plainWriteLocs(uintptr_t a, uint64_t n, int ev) {
 
 void eraseLocs(uintptr_t a, uint64_t n) {
   auto it = Locs.lower_bound(a);
+  if (it != Locs.end() && it->first < a + n) stepIsOther();
   while (it != Locs.end() && it->first < a + n) it = Locs.erase(it);
 }
 

@@ -995,6 +995,71 @@ def checkpoint_resume():
                 "seqlock_with_fences  845 executions" in out and not ck.exists()), first + out
 
 
+THREE_ADDERS = """#include <atomicdbg.h>
+#include <atomic>
+#include <thread>
+ADBG_TEST(adders) {
+  std::atomic<int> x{0};
+  auto add = [&](int n) { std::atomic<int> own{0}; for (int i = 0; i < n; ++i) x.fetch_add(1), own.store(i); };
+  std::thread a(add, 3), b(add, 3), c(add, 2);
+  a.join(), b.join(), c.join();
+  ADBG_OBSERVE("x", x.load());
+}
+"""
+
+
+def checkpoint_with_sleep_sets():
+    # a resumed search goes on where it stopped: it needs exactly as many runs, and --jobs changes nothing
+    with sources(t__cpp=THREE_ADDERS) as d:
+        args = ["check", d / "t.cpp", "--test", "adders", "--model", "rc11", "--bound", -1, "--stats"]
+        whole = adbg(*args)[1]
+        args += ["--checkpoint", d / "ck"]
+        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args)], stdout=subprocess.PIPE, text=True)
+        time.sleep(1)
+        p.send_signal(signal.SIGINT)
+        stopped = p.communicate()[0]
+        resumed = adbg(*args, "--jobs", 2)[1]
+        return p.returncode == 3 and "each step would repeat" in whole and resumed == whole, stopped + whole + resumed
+
+
+def sleep_sets_keep_executions():
+    # without a bound, steps that commute run in one order only. That saves runs, but no execution or outcome.
+    # Several workers do not do this, so they are the reference.
+    cpp = """#include <atomicdbg.h>
+#include <atomic>
+#include <thread>
+#define TEST(name, ...) ADBG_TEST(name) { \\
+  std::atomic<int> x{0}, y{0}, z{0}; int r[4] = {}; __VA_ARGS__; a.join(), b.join(), c.join(); \\
+  ADBG_OBSERVE("r", r[0] * 1000 + r[1] * 100 + r[2] * 10 + r[3]); ADBG_OBSERVE("x", x.load()); }
+constexpr auto rlx = std::memory_order_relaxed;
+TEST(separate, std::thread a([&] { x.store(1, rlx); r[0] = x.load(rlx); }), b([&] { y.store(1, rlx); r[1] = y.load(rlx); }),
+     c([&] { z.store(1, rlx); r[2] = z.load(rlx); }))
+TEST(reads_and_writes, std::thread a([&] { x.store(1); r[0] = y.load(rlx); }), b([&] { y.store(1); r[1] = x.load(rlx); }),
+     c([&] { r[2] = y.load(rlx); r[3] = x.load(rlx); }))
+TEST(writes_only, std::thread a([&] { x.store(1, rlx); y.store(1, rlx); }), b([&] { x.store(2, rlx); y.store(2, rlx); }),
+     c([&] { r[0] = y.load(rlx); r[1] = x.load(rlx); }))
+TEST(rmws, std::thread a([&] { r[0] = x.fetch_add(1); y.store(1, rlx); }), b([&] { r[1] = x.fetch_add(1); r[2] = y.load(rlx); }),
+     c([&] { r[3] = x.exchange(5); }))
+TEST(two_sizes, alignas(8) int w[2] = {}; std::thread a([&] { r[0] = std::atomic_ref(*(long *)w).load(rlx) >> 32; }),
+     b([&] { std::atomic_ref(w[1]).store(1, rlx); }), c([&] { std::atomic_ref(w[0]).store(1, rlx); }))
+TEST(memory, std::thread a([&] { int *p = new int(1); r[0] = *p; x.store(1); delete p; }), b([&] { int *p = new int(2); r[1] = *p; r[2] = x.load(); delete p; }),
+     c([&] { y.store(1, rlx); }))
+"""
+    with sources(t__cpp=cpp) as d:
+        out, ok, runs = "", True, [0, 0]
+        for model in ("rc11", "c++", "aarch64"):
+            seen = []
+            for k, jobs in enumerate((1, 2)):
+                r = d / f"{model}-{jobs}"
+                one = adbg("check", d / "t.cpp", "--model", model, "--bound", -1, "--stats", "--jobs", jobs, "--results", r)[1]
+                out += one
+                results = [json.loads(l) for l in r.read_text().splitlines()]
+                runs[k] += sum(int(a) + int(b) for a, b in re.findall(r"runs: (\d+) executions, (\d+) discarded", one))
+                seen.append({x["test"]: (x["status"], x["executions"], sorted(map(str, x["outcomes"]))) for x in results})
+            ok &= len(seen[0]) == 6 and seen[0] == seen[1]
+        return ok and runs[0] * 2 < runs[1], out + str(runs)
+
+
 def checkpoint_of_changed_program():
     # a checkpoint does not resume with a changed program, although no address differs
     with tempfile.TemporaryDirectory() as d:
@@ -1361,7 +1426,7 @@ CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_riscv64_test
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, analysis_library_effects, cutoff_warning,
          stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, freed_with_own_operators, freed_by_own_operator, own_malloc, stuck_child_killed,
-         jobs_same_result, racy_units_same_with_jobs, full_certification_table, checkpoint_resume, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
+         jobs_same_result, racy_units_same_with_jobs, full_certification_table, checkpoint_resume, checkpoint_with_sleep_sets, sleep_sets_keep_executions, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
          cache_tracks_headers, cache_tracks_libraries, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit,

@@ -4,6 +4,7 @@
 #include "atomics.h"
 #include "certify.h"
 #include "choice.h"
+#include "commute.h"
 #include "execution.h"
 #include "heap.h"
 #include "hb.h"
@@ -86,6 +87,7 @@ struct Unseen {
 static std::vector<Unseen> unseenCalls;
 
 static void addUnseen(const Unseen &u) {
+  stepIsOther();
   const uintptr_t begin = u.begin, end = u.end;
   auto check = [&](uintptr_t b, const Shadow &s) {
     auto meets = [&](const Shadow::Access &x) { return u.meets(b, x, x.tid >= 0 && x.clk <= self->vc.c[x.tid]); };

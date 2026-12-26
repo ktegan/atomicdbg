@@ -3,6 +3,7 @@
 #include "access.h"
 #include "certify.h"
 #include "choice.h"
+#include "commute.h"
 #include "execution.h"
 #include "graph.h"
 #include "interpose.h"
@@ -137,16 +138,29 @@ static void checkState() {
 // commutes: see schedCommuting.
 static void pickNext(bool step, bool commutes) {
   Thread &t = *self;
+  stepOperationEnds();
   if (promisesOpen()) checkKeepable();
   if (step && ++S->steps > O.maxSteps) cutOff(CapSteps, "execution exceeded %lu steps", (unsigned long)O.maxSteps);
   // With a preemption bound it stays a choice: the order decides what the bound cuts off.
   if (commutes && S->bound < 0 && t.st == Runnable && !t.spin.kind) return;
+  stepEnds();
   checkState();
   Alt alts[kMaxThreads];
   int n;
   while (!(n = alternatives(alts))) idleRound();
-  const Alt &a = alts[choose(n, ChSched)];
+  // A step that only ends a join needs no choice, as in schedCommuting.
+  if (S->bound < 0)
+    if (Alt *a = std::find_if(alts, alts + n, [](const Alt &a) { return T[a.tid]->joins; }); a != alts + n) alts[0] = *a, n = 1;
+  n = std::remove_if(alts, alts + n, [](const Alt &a) { return a.how != Alt::Timeout && asleep(a.tid); }) - alts;
+  if (!n) discard("each step would repeat explored ones");
+  uint32_t choice = S->nchoices, idx = choose(n, ChSched);
+  const Alt &a = alts[idx];
+  int earlier[kMaxThreads];
+  for (uint32_t k = 0; k < idx; ++k) earlier[k] = alts[k].how == Alt::Timeout ? -1 : alts[k].tid;
+  stepBegins(choice, n, idx, a.tid, earlier);
+  if (a.how == Alt::Timeout) stepIsOther();
   Thread &next = *T[a.tid];
+  next.joins = false;
   preemptions += a.preempts;
   // Others stall while a spinner goes on: one preemption covers a run of spin reads.
   if (a.how == Alt::Spinner) next.spin.resume();
@@ -162,11 +176,13 @@ NoSwitch::NoSwitch() { ++noSwitch; }
 NoSwitch::~NoSwitch() { --noSwitch; }
 
 static void schedulingPoint(NtStores nt, bool commutes) {
+  stepOperationEnds();
   if (nt == NtStores::Land) ntDrain();
   certifyStep();
   // A thread's start commutes, so its first operation needs no choice of its own.
   if (!self->started) self->started = commutes = true;
   if (!noSwitch) pickNext(true, commutes);
+  stepOperationBegins();
   strRepeat();
   operationStarts();
 }
@@ -178,7 +194,9 @@ void schedCommuting() { schedulingPoint(NtStores::Land, true); }
 void block(const Wait &w) {
   self->st = Blocked;
   self->wait = w;
+  if (w.kind != WJoin) stepIsOther();
   pickNext(false, false);
+  if (w.kind != WJoin) stepIsOther(); // the rest of the operation
 }
 
 void wake(Thread *t) {
@@ -283,6 +301,7 @@ int64_t clockNow(clockid_t c) { return (c >= 0 && c < kClocks ? clockBase[c] : 0
 
 int64_t readClock(clockid_t c) {
   constexpr int64_t kFirst = kSecond / 1000, kLast = kFirst << 30;
+  stepIsOther();
   auto &r = self->lastClock;
   if (r.nevents != S->nevents && !self->spin.spinning) r.step = 0;
   else if (r.step < kLast) vclock += r.step = std::max(2 * r.step, kFirst);

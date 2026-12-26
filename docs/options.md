@@ -35,7 +35,8 @@ These options apply to `c++` and the models built on it:
 ## Size of the search
 
 - `--bound N`: at most N preemptions per execution, default 2. -1 means
-  unbounded.
+  unbounded. With -1, a search in one process skips many equivalent orders of
+  steps that `--jobs` has to try.
 - `--time SEC`: searches with bound 0, 1, 2, ... until the search is
   exhaustive or the time runs out. Overrides `--bound`.
 - `--stale-repeat N`: how many stale reads of one location a thread may make
@@ -108,7 +109,9 @@ Node *get() {
   - The build, the environment and the other arguments must be the same.
     Otherwise adbg refuses to resume. Only `--jobs`, `--checkpoint-every`,
     `--max-execs`, `--timeout`, `--quiet` and `--stats` may differ.
-  - FILE holds the table of executions found, about 25 MB.
+  - FILE holds the table of executions found, about 35 MB. With `--bound -1`
+    in one process it also holds the states seen, about 100 MB in all. Such a
+    search continues in one process, whatever `--jobs` says.
 - `--checkpoint-every SEC`: the time between saves, default 600.
 - `--stats`: after each test, counts the discarded executions by reason, and
   the runs spent certifying promises. It shows where a slow search spends its

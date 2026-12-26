@@ -3,11 +3,13 @@
 #include "access.h"
 #include "analysis.h"
 #include "choice.h"
+#include "commute.h"
 #include "execution.h"
 #include "hb.h"
 #include "promise.h"
 #include "sched.h"
 #include "symbols.h"
+#include "tables.h"
 
 #include <algorithm>
 #include <bit>
@@ -43,9 +45,11 @@ static ReadChoice chooseRead(const Loc &L, const EarlierPromises &earlier, const
   // candidates has updated spin.now. A retry with nothing changed loses nothing.
   bool repeat = use.weak && use.weak->n && use.weak->at == self->spin.now;
   for (int w : c) {
+    if (readExplored(w)) continue;
     if (use.weak && !maySpurious && !repeat && W[w].val == use.expected) S->capped |= CapSpurious;
     add(w, {W[w].val, -1}, W[w].rmwTaken);
   }
+  if (use.mayTakePromise && offersFor(L.addr, L.size)) stepMayReadPromise();
   for (const PromisedValue &v : earlier.values(c, use)) add(-1, v, false);
   if (r.empty()) discard("no write fits the promises");
   return r[choose(r.size(), ChRead)];
@@ -78,6 +82,7 @@ void atomicLoad(void *p, uint64_t n, int order, int verdict, void *out, const ch
   hbPre(src);
   if (!mixedLoad(a, n, order, out, src)) {
     Loc &L = atomicLoc(a, n, src);
+    stepIs(StepRead, a, n);
     access(a, n, AtomicRead, src);
     fromVal(out, readLoc(L, order, use, src), n);
   }
@@ -91,6 +96,7 @@ void atomicStore(void *p, uint64_t n, int order, const void *in, const char *src
   sched(order == SeqCst ? NtStores::Land : NtStores::Stay);
   hbPre(src);
   Loc &L = atomicLoc(a, n, src);
+  stepIs(StepWrite, a, n);
   access(a, n, AtomicWrite, src);
   insertWrite(logAtomic(EvStore, order, L, toVal(in, n), src));
   opDone();
@@ -132,6 +138,7 @@ void atomicRmw(void *p, uint64_t n, int op, int order, int verdict, const void *
   ReadUse use{ReadUse::Rmw, mayTakePromise(verdict, src)};
   hbPre(src);
   Loc &L = atomicLoc(a, n, src);
+  stepIs(StepRmw, a, n);
   access(a, n, AtomicWrite, src);
   EarlierPromises earlier(L);
   auto c = chooseRead(L, earlier, use, src);
@@ -156,6 +163,7 @@ bool atomicCas(void *p, uint64_t n, int succOrder, int failOrder, bool weak, int
   EarlierPromises earlier(L);
   auto c = chooseRead(L, earlier, use, src);
   bool ok = c.writes;
+  stepIs(ok ? StepRmw : StepRead, a, n);
   retry.note(!ok && c.val() == e, self->spin.now);
   if (retry.n) retryMaySucceed();
   access(a, n, ok ? AtomicWrite : AtomicRead, src);
@@ -176,6 +184,7 @@ void atomicFence(int order, const char *src) {
   sched(order == SeqCst ? NtStores::Land : NtStores::Stay);
   hbPre(src);
   Thread &t = *self;
+  stepIs(StepAlone);
   int ev = logEv({.kind = EvFence, .order = (uint8_t)order, .src = src});
   if (isAcq(order)) {
     t.vc.join(t.pendAcq);
