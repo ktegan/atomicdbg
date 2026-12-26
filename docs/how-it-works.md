@@ -149,7 +149,8 @@ The compiler may move an operation as far as its memory order allows:
 - not before an earlier acquire
 - not after a later release
 - not past a seq_cst operation, if it is one itself
-- not past an operation on the same location
+- not past an operation on the same location, except a load past an earlier
+  store: the thread may read its own store early
 - not past a seq_cst fence
 - an earlier read stays before an acquire fence and all that follows it
 - a later write stays after a release fence and all that precedes it

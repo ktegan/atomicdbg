@@ -3,7 +3,7 @@
 combination of memory orders on their accesses, and with fences in place of
 program order.
 
-  validate/gen_corpus.py OUTDIR [--max-events N] [--rmw | --deps]
+  validate/gen_corpus.py OUTDIR [--max-events N] [--rmw | --deps | --early]
 
 --rmw writes variants of each two-thread test instead. Each replaces one store
 by an exchange of the same value, with the store's order or with acq_rel.
@@ -15,11 +15,15 @@ load before a store, and puts one of two dependencies between them:
 - data: the stored value is 1 + (r ^ r), which is always 1
 - control: the load decides whether the store happens
 Compare these with cat/cpp20-promising-ctrl.cat.
+
+--early writes tests where a thread reads its own write, which hardware may do
+before other threads see the write. A variant of each reads with an RMW.
 """
 import argparse, concurrent.futures, itertools, os, pathlib, re, subprocess, sys
 
 # Cycles of diy edges. Pod: program order, different locations; Pos: same
-# location; Rfe/Fre/Wse: reads-from, from-reads, coherence between threads.
+# location; Rfe/Fre/Wse: reads-from, from-reads, coherence between threads; Rfi:
+# reads-from within a thread.
 SHAPES = {
     "MP": "PodWW Rfe PodRR Fre",
     "SB": "PodWR Fre PodWR Fre",
@@ -41,6 +45,15 @@ SHAPES = {
     "CoRW2": "Rfe PosRW Wse",
     "CoWR": "PosWR Fre Wse",
 }
+EARLY = {
+    "SB+rfi": "Rfi PodRR Fre PodWR Fre",
+    "SB+rfis": "Rfi PodRR Fre Rfi PodRR Fre",
+    "SB+po+rfi": "PodWW Rfi PodRR Fre PodWR Fre",
+    "R+rfi": "PodWW Wse Rfi PodRR Fre",
+    "S+rfi": "PodWW Rfe PodRW Rfi PodRW Wse",
+    "MP+rfi": "PodWW Rfe PodRW Rfi PodRR Fre",
+    "2+2W+rfi": "PodWW Wse Rfi PodRW Wse",
+}
 ORDERS = {"W": ["Rlx", "Rel", "Sc"], "R": ["Rlx", "Acq", "Sc"]}
 FENCES = ["Rel", "Acq", "AR", "Sc"]
 
@@ -52,7 +65,7 @@ def dirs(edge):
     """(source, target) direction of an edge."""
     if edge in DEPS: return "R", "W"
     if edge[:3] in ("Pod", "Pos"): return edge[3], edge[4]
-    return {"Rfe": ("W", "R"), "Fre": ("R", "W"), "Wse": ("W", "W")}[edge]
+    return {"Rfe": ("W", "R"), "Rfi": ("W", "R"), "Fre": ("R", "W"), "Wse": ("W", "W")}[edge]
 
 
 def cycles(shape, max_events):
@@ -72,6 +85,14 @@ def cycles(shape, max_events):
             if i in pods: out.append(f"Fence{f}d{e[3:5]}")
             else: out.append(e + "RlxRlx")
         yield out
+
+
+def early_cycles(shape):
+    """Every combination of orders, without seq_cst for the longer shapes."""
+    edges = shape.split()
+    ev = [dirs(e)[0] for e in edges]
+    for ords in itertools.product(*(ORDERS[d][:3 if len(edges) <= 5 else 2] for d in ev)):
+        yield [e + ords[i] + ords[(i + 1) % len(edges)] for i, e in enumerate(edges)]
 
 
 def dep_cycles(shape):
@@ -105,16 +126,33 @@ def xchg_variants(text):
             yield new, body.replace(f"C {name}", f"C {new}", 1)
 
 
+LOAD = re.compile(r"atomic_load_explicit\((\w+),memory_order_(\w+)\)")
+
+
+def rmw_reads(text):
+    """The test with an exchange for each load of a thread's own write. It writes the same value again."""
+    def thread(t):
+        def rmw(m):
+            own = [s[2] for s in STORE.finditer(t[:m.start()]) if s[1] == m[1]]
+            return f"atomic_exchange_explicit({m[1]},{own[-1]},memory_order_{m[2]})" if own else m[0]
+        return LOAD.sub(rmw, t)
+    head, *threads = re.split(r"(?m)^(?=P\d+\s*\()", text)
+    name = text.split()[1]
+    return f"{name}+rmw", (head + "".join(map(thread, threads))).replace(f"C {name}", f"C {name}+rmw", 1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("--max-events", type=int, default=6)
     ap.add_argument("--rmw", action="store_true", help="write the exchange variants of two-thread tests")
     ap.add_argument("--deps", action="store_true", help="write the tests with dependencies")
+    ap.add_argument("--early", action="store_true", help="write the tests where a thread reads its own write")
     a = ap.parse_args()
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    todo = [c for s in SHAPES.values() for c in (dep_cycles(s) if a.deps else cycles(s, a.max_events))]
+    if a.early: todo = [c for s in EARLY.values() for c in early_cycles(s)]
+    else: todo = [c for s in SHAPES.values() for c in (dep_cycles(s) if a.deps else cycles(s, a.max_events))]
     names, rejected, written = set(), [], 0
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as ex:
         for cycle, text in zip(todo, ex.map(render, todo)):
@@ -127,7 +165,8 @@ def main():
             names.add(name)
             # diyone7 writes r & 128. herd7 cannot solve a cycle of those, even without axioms.
             if a.deps: text = re.sub(r"\((\w+) & 128\)", r"(\1 ^ \1)", text)
-            for new, body in xchg_variants(text) if a.rmw else [(name, text)]:
+            tests = xchg_variants(text) if a.rmw else [(name, text), rmw_reads(text)] if a.early else [(name, text)]
+            for new, body in tests:
                 (out / (re.sub(r"[^\w+.=-]", "_", new) + ".litmus")).write_text(body)
                 written += 1
     print(f"{written} tests from {len(todo)} cycles in {out}")

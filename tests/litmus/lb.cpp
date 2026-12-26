@@ -423,13 +423,13 @@ ADBG_TEST(lb_po_data_cxx) {
 }
 
 // The seq_cst order is checked before a failure held for a promise is
-// reported: here F3 < x.load < z.load < F3 in S.
+// reported: here F3 < x.exchange < z.load < F3 in S.
 // args lb_sc_held_cxx: --model c++
 ADBG_TEST(lb_sc_held_cxx) {
   atomic<int> x{0}, y{0}, z{0}, f{0};
   int a = 0, r = 0;
   thread t1([&] {
-    a = x.load(memory_order_seq_cst);
+    a = x.exchange(2, memory_order_seq_cst);
     r = z.load(memory_order_seq_cst);
     y.store(1, RLX);
     ADBG_ASSERT(!(a == 1 && r == 0), "no seq_cst order");

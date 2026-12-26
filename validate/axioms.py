@@ -27,7 +27,7 @@ CITE = {
                  "hb must not contradict modification order and reads-from",
     "atomicity": "[atomics.order]: a read-modify-write reads the last value before its write in modification order",
     "sc": "[atomics.order]: a single total order S of seq_cst operations consistent with "
-          "strongly-happens-before and coherence-ordered-before",
+          "strongly-happens-before and coherence-ordered-before (as RC11 has it: LWG 3941)",
     "porf": "RC11 (atomicdbg --model rc11): no cycle of program order and reads-from",
     "race": "[intro.races]: a data race between non-atomic accesses not ordered by happens-before is undefined behaviour",
     "value": "a read returns the value of the write it reads from",
@@ -322,7 +322,10 @@ class Graph:
 
     def check_sc(self):
         """C++20 [atomics.order] p4, with strongly happens before from
-        [intro.races] p12 and coherence-ordered-before from [atomics.order] p3."""
+        [intro.races] p12 and coherence-ordered-before from [atomics.order] p3.
+        x86 breaks p4 for operations that are not both fences (LWG 3941). There
+        RC11's rule holds: modification order, from-reads, or happens-before on
+        one location."""
         n, hb, po = self.n, self.hb, self.po
         sc = [i for i in range(n) if self.order[i] == "seq_cst" and (self.isF[i] or self.isR[i] or self.isW[i])]
         if len(sc) < 2: return
@@ -336,19 +339,20 @@ class Graph:
         # p12: A sb D; A sw D, both seq_cst; A sb B, B hb C, C sb D; and transitively.
         shb = [po[i] | (self.sw[i] & scb_ if i in sc else 0) | compose(compose(po[i], hb), po) for i in range(n)]
         shb = closure(shb) or shb  # a cycle is reported by the hb check
-        # p3: coherence-ordered-before is eco between atomic operations (3.4 makes it transitive).
-        atomic = bits(i for i in range(n) if self.atomic(i))
-        coh = [self.eco[i] & atomic if self.atomic(i) else 0 for i in range(n)]
+        atomic = bits(i for i in range(n) if self.atomic(i) and (self.isR[i] or self.isW[i]))
+        same = {l: bits(i for i in range(n) if self.loc[i] == l) for l in self.locs}
+        eco = [self.eco[i] & atomic if atomic >> i & 1 else 0 for i in range(n)]
+        direct = [(self.mo[i] | self.fr[i] | hb[i] & same[self.loc[i]]) & atomic if atomic >> i & 1 else 0 for i in range(n)]
         hb_into_fence = [hb[i] & fsc for i in range(n)]  # B hb Y, Y a seq_cst fence
         hb_from_fence = [bits(x for x in members(fsc) if hb[x] >> i & 1) for i in range(n)]  # X hb A
         S = [0] * n
         for a in sc: S[a] |= shb[a] & scb_
         for a in range(n):
-            if not coh[a]: continue
-            srcs = ((1 << a) if a in sc and not self.isF[a] else 0) | hb_from_fence[a]
-            for b in members(coh[a]):
-                dsts = ((1 << b) if b in sc and not self.isF[b] else 0) | hb_into_fence[b]
-                for x in members(srcs): S[x] |= dsts
+            for b in members(eco[a]):
+                for x in members(hb_from_fence[a]): S[x] |= hb_into_fence[b]
+            srcs = ((1 << a) if a in sc else 0) | hb_from_fence[a]
+            for b in members(direct[a]):
+                for x in members(srcs): S[x] |= ((1 << b) if b in sc else 0) | hb_into_fence[b]
         if (c := find_cycle(S, sc)):
             self.problem("sc", "no total order S of the seq_cst operations exists: " +
                          " -> ".join(self.label(i) for i in c + c[:1]), c)
@@ -356,7 +360,8 @@ class Graph:
     def check_mca(self):
         """One order of all operations (not fences) must fit:
         - program order where the compiler must keep it: after an acquire,
-          before a release, between seq_cst operations, and on one location;
+          before a release, between seq_cst operations, and on one location,
+          except from a write to a later read;
         - program order across a fence: a seq_cst fence orders everything, an
           acquire fence the reads before it, a release fence the writes after
           it;
@@ -388,8 +393,10 @@ class Graph:
         for a in ops:
             for b in members(self.po[a] & opset):
                 same = self.loc[a] == self.loc[b] and self.loc[a] >= 0
+                early = same and self.isW[a] and self.isR[b]  # b may read a's write before other threads see it
+                if early and self.isW[b]: succ[w[a]] |= 1 << w[b]
                 # the whole of a before the whole of b
-                if same or (sc(a) and sc(b)) or between(a, b, lambda f: sc(f)):
+                if same and not early or (sc(a) and sc(b)) or between(a, b, lambda f: sc(f)):
                     succ[w[a]] |= 1 << b
                 # a's read (or a) before the whole of b
                 if acq_like(a) or (reads(a) and between(a, b, lambda f: self.order[f] in ACQ)):

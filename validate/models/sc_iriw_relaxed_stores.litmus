@@ -1,7 +1,7 @@
 C sc_iriw_relaxed_stores
-Source=C++20 [atomics.order] p3.4
-Why=One seq_cst load misses a relaxed store and another sees it. C++20 puts the first before the second. RC11 does not, and GenMC uses RC11's rule.
-Expect=rc11.cat=A rc11=F cpp20=F promising=F imm=A c++=F
+Source=RC11 (Lahav et al., PLDI 2017), section 4; LWG 3941
+Why=One seq_cst load misses a relaxed store and another sees it. RC11 does not order the two loads. The wording of C++20 does, which x86 breaks for other tests.
+Expect=rc11.cat=A rc11=A cpp20=A promising=A imm=A c++=A
 
 { }
 

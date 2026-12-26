@@ -44,9 +44,13 @@ static std::unordered_map<int, int> positions(const Loc &L) {
 //  * coherence order between operations A and B on one object. A seq_cst fence
 //    X that happens before A can stand in for A. A seq_cst fence Y that B
 //    happens before can stand in for B.
+// The second rule is too strong if A and B see each other only through a write
+// that is not seq_cst: x86 breaks it (LWG 3941). So, as in RC11 (Lahav et al.,
+// PLDI 2017), it then holds only between two fences. Otherwise A must happen
+// before B, or B must write after A's write or after the write that A read.
 // Such an S exists iff these constraints are acyclic. The graph below has a
 // node per operation, and only seq_cst ones get real edges. Helper nodes keep
-// it linear in size:
+// it small. There is one set for each of the two rules:
 //  * Src(A) -> V(k) -> V(k+1) -> ... -> Dst(B): within an object, coherence is
 //    a strict weak order by mo position. The V nodes chain its levels.
 //  * A seq_cst fence X with X hb A feeds Src(A). Dst(B) feeds a fence Y with B
@@ -59,20 +63,25 @@ static bool hbOp(const AOp &a, const AOp &b) {
 
 struct ScGraph {
   const int n = Ops.size();
-  Edges adj = Edges(3 * n);
+  Edges adj;
   std::vector<int> sc[kMaxThreads], fences[kMaxThreads]; // seq_cst operations, and the fences among them
-  int src(int i) const { return n + i; }
-  int dst(int i) const { return 2 * n + i; }
+  enum Rule { Any, BetweenFences };
+  int src(Rule r, int i) const { return (1 + 2 * r) * n + i; }
+  int dst(Rule r, int i) const { return (2 + 2 * r) * n + i; }
+  bool twoFences = false; // in different threads
 
   ScGraph() {
     for (int i = 0; i < n; ++i) {
       if (Ops[i].sc) sc[Ops[i].tid].push_back(i);
       if (Ops[i].sc && Ops[i].fence) fences[Ops[i].tid].push_back(i);
     }
+    twoFences = std::count_if(fences, fences + nthreads, [](auto &f) { return !f.empty(); }) > 1;
+    adj.resize((twoFences ? 5 : 3) * n);
   }
   void addHappensBefore();
-  void addCoherence();
-  void addAccessesAndFences();
+  void addCoherence(Rule);
+  void addHappensBeforeOnObject();
+  void addAccessesAndFences(Rule);
 };
 
 // Strongly happens before: A sb D, or A sb B hb C sb D. The latest A of each
@@ -92,7 +101,7 @@ void ScGraph::addHappensBefore() {
 
 // Coherence order: a write (or RMW) at mo position p has key 2p, and a read of
 // it has key 2p+1. A is coherence-ordered before B iff key(A) < key(B).
-void ScGraph::addCoherence() {
+void ScGraph::addCoherence(Rule rule) {
   for (Loc *L : AllLocs) {
     std::vector<int> ops; // without loads of open promises
     for (int i : L->ops)
@@ -112,25 +121,50 @@ void ScGraph::addCoherence() {
     for (size_t g = 0; g + 1 < levels.size(); ++g) adj[v0 + g].push_back(v0 + g + 1);
     for (size_t k = 0; k < ops.size(); ++k) {
       size_t g = std::lower_bound(levels.begin(), levels.end(), key[k]) - levels.begin();
-      adj[v0 + g].push_back(dst(ops[k]));
-      if (g + 1 < levels.size()) adj[src(ops[k])].push_back(v0 + g + 1);
+      if (rule == BetweenFences || Ops[ops[k]].ww >= 0) adj[v0 + g].push_back(dst(rule, ops[k]));
+      if (g + 1 < levels.size()) adj[src(rule, ops[k])].push_back(v0 + g + 1);
+    }
+  }
+}
+
+// A happens before the read B, in another thread and on the same object. If B
+// writes, addCoherence has the edge. A chain of nodes for each thread carries
+// the order of its operations on the object.
+void ScGraph::addHappensBeforeOnObject() {
+  for (Loc *L : AllLocs) {
+    std::vector<std::pair<int, int>> chain[kMaxThreads]; // operation, node
+    for (int i : L->ops) {
+      auto &c = chain[Ops[i].tid];
+      adj.emplace_back();
+      const int v = adj.size() - 1;
+      adj[src(Any, i)].push_back(v);
+      if (!c.empty()) adj[c.back().second].push_back(v);
+      c.push_back({i, v});
+    }
+    for (int i : L->ops) {
+      if (Ops[i].ww >= 0) continue;
+      for (int u = 0; u < nthreads; ++u) {
+        if (u == Ops[i].tid) continue;
+        auto it = std::partition_point(chain[u].begin(), chain[u].end(), [&](auto &a) { return hbOp(Ops[a.first], Ops[i]); });
+        if (it != chain[u].begin()) adj[std::prev(it)->second].push_back(dst(Any, i));
+      }
     }
   }
 }
 
 // Links each access's helper nodes to the access itself if it is seq_cst, and
 // to the fences around it.
-void ScGraph::addAccessesAndFences() {
+void ScGraph::addAccessesAndFences(Rule rule) {
   for (int i = 0; i < n; ++i) {
     const AOp &o = Ops[i];
     if (o.fence) continue;
-    if (o.sc) { adj[i].push_back(src(i)); adj[dst(i)].push_back(i); }
+    if (o.sc && rule == Any) { adj[i].push_back(src(rule, i)); adj[dst(rule, i)].push_back(i); }
     for (int u = 0; u < nthreads; ++u) {
       auto &f = fences[u];
       auto x = std::partition_point(f.begin(), f.end(), [&](int j) { return hbOp(Ops[j], o); });
-      if (x != f.begin()) adj[*(x - 1)].push_back(src(i));
+      if (x != f.begin()) adj[*(x - 1)].push_back(src(rule, i));
       auto y = std::partition_point(f.begin(), f.end(), [&](int j) { return !hbOp(o, Ops[j]); });
-      if (y != f.end()) adj[dst(i)].push_back(*y);
+      if (y != f.end()) adj[dst(rule, i)].push_back(*y);
     }
   }
 }
@@ -138,8 +172,12 @@ void ScGraph::addAccessesAndFences() {
 static bool scCyclic() {
   ScGraph g;
   g.addHappensBefore();
-  g.addCoherence();
-  g.addAccessesAndFences();
+  g.addHappensBeforeOnObject();
+  for (auto rule : {ScGraph::Any, ScGraph::BetweenFences}) {
+    if (rule == ScGraph::BetweenFences && !g.twoFences) break;
+    g.addCoherence(rule);
+    g.addAccessesAndFences(rule);
+  }
   return cyclic(g.adj);
 }
 
@@ -162,7 +200,8 @@ static bool scCyclic() {
 //  * anything, a release fence, then a write;
 //  * anything, a seq_cst fence, then anything;
 //  * two seq_cst operations;
-//  * two operations on one location.
+//  * two operations on one location, except a write and a later read: the
+//    thread may read its own write early.
 // Locks, semaphores, and the start, end and join of threads count as acquire
 // and release operations here. A look at a lock or semaphore that does not take
 // it (EvPoll) counts as a relaxed load. The operations on one object keep the
@@ -223,7 +262,7 @@ struct McaGraph {
 void McaGraph::addProgramOrder() {
   for (int t = 0; t < nthreads; ++t) {
     int afterAcq = -1, reads = -1, beforeRel = -1, afterRelFence = -1, sc = -1;
-    struct Last { int node; Span span; };
+    struct Last { int node; Span span; bool write; };
     std::unordered_map<Loc *, std::vector<Last>> last; // accesses that no later one covers
     auto sync = syncs[t].begin();
     auto addSyncs = [&](int until) { // events
@@ -262,10 +301,11 @@ void McaGraph::addProgramOrder() {
       if (r) feed(reads, i);
       feed(beforeRel, writeNode[i]);
       auto &before = last[o.L];
+      const bool early = r && (!w || writeNode[i] != i); // the read is a node of its own
       for (const Last &l : before)
-        if (l.span.meets(o.span)) adj[l.node].push_back(i);
+        if (l.span.meets(o.span) && !(l.write && early)) adj[l.node].push_back(i);
       std::erase_if(before, [&](const Last &l) { return o.span.covers(l.span); });
-      before.push_back({writeNode[i], o.span});
+      before.push_back({writeNode[i], o.span, w});
     }
     addSyncs(INT_MAX);
   }

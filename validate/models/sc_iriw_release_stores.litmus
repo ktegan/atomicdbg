@@ -1,7 +1,7 @@
 C sc_iriw_release_stores
-Source=C++20 [atomics.order] p3.4
+Source=RC11 (Lahav et al., PLDI 2017), section 4; LWG 3941
 Why=As sc_iriw_relaxed_stores, with release stores.
-Expect=rc11.cat=A rc11=F cpp20=F promising=F imm=A c++=F
+Expect=rc11.cat=A rc11=A cpp20=A promising=A imm=A c++=A
 
 { }
 

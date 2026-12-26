@@ -3,7 +3,7 @@
 | model | contents | role |
 |---|---|---|
 | herd7's `rc11.cat` | RC11 (Lahav et al., PLDI 2017) | the starting point, unmodified |
-| `cpp20.cat` | `rc11.cat` with changes 1 and 2, without its no-thin-air axiom (change 3) | upper bound for `--model c++` |
+| `cpp20.cat` | `rc11.cat` with change 1, without its no-thin-air axiom (change 3) | upper bound for `--model c++` |
 | `rc11-cpp20.cat` | `cpp20.cat` plus RC11's no-thin-air axiom | must equal `--model rc11` |
 | `cpp20-promising.cat` | `cpp20.cat` plus change 4 | must equal `--model c++` on tests without dependencies |
 | `cpp20-promising-ctrl.cat` | `cpp20-promising.cat`, with control dependencies kept | must equal `--model c++` on `gen_corpus.py --deps` |
@@ -40,29 +40,31 @@ RC11, PS and the IMM paper use the old rule. GenMC uses the new one.
   `rs_store_other_thread`, `rs_release_fence`.
 - It changes no generated test.
 
-## 2. The seq_cst order sees through other writes
+## 2. The seq_cst order: RC11's rule, not the wording of C++20
 
-    rc11.cat   let scb = sb | sbl; hb; sbl | hbl | mo | rb
-    cpp20.cat  let scb = sb | sbl; hb; sbl | hbl | (eco & (A * A))
+    rc11.cat, cpp20.cat  let scb = sb | sbl; hb; sbl | hbl | mo | rb
+    [atomics.order]      let scb = sb | sbl; hb; sbl | hbl | (eco & (A * A))
 
 **Source:** [atomics.order] p3.4 makes coherence-ordered-before transitive.
-Suppose one seq_cst load misses a relaxed store, and another seq_cst load sees
-it. C++20 then puts the first load before the second in the seq_cst order.
+Suppose a relaxed store overwrites a seq_cst one, and a seq_cst load sees it.
+The wording then puts the first store before the load in the seq_cst order.
 RC11 does not.
 
-**Effect:** stronger than RC11. RC11 allows IRIW with seq_cst loads and
-relaxed stores, and C++20 forbids it. Compiled code cannot show it either.
-POWER has a full fence between the loads. x86, AArch64 and RISC-V show each
-store to all threads at once.
+The wording is a mistake: LWG 3941 (Boehm, found by Lahav). On x86 a thread may
+read its own store before other threads see it, which breaks the rule. The C++
+memory model group wants a fix that keeps such implementations valid. The issue
+has no new wording yet. So atomicdbg follows RC11 here. Between two seq_cst
+fences both have the transitive rule.
 
-GenMC uses RC11's rule, even with `--imm`. `bounds.py` therefore ignores
-states that `rc11.cat` allows and `cpp20.cat` forbids.
+**Effect:** none on `rc11.cat`. Weaker than the wording of C++20. The wording
+forbids IRIW with seq_cst loads and relaxed stores, and RC11 allows it.
 
 **Tests:**
-- The change: `sc_iriw_relaxed_stores`, `sc_iriw_release_stores`.
-- What stays the same: `sc_iriw_acquire_loads`, `sc_iriw_one_acquire_load`,
+- Where the two differ: `sc_sb_own_store`, `sc_own_store_overwrites`,
+  `sc_iriw_relaxed_stores`, `sc_iriw_release_stores`.
+- Where they agree: `sc_iriw_acquire_loads`, `sc_iriw_one_acquire_load`,
   `sc_iriw_fences`, `sc_sb_fences`, `mp_fences`.
-- It changes 12 of the 6,732 generated tests.
+- `gen_corpus.py --early` writes more tests like the first two.
 
 ## 3. No axiom against load buffering
 

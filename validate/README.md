@@ -75,6 +75,10 @@ report was made at another commit.
 `herd_diff.py --racy` checks racy scopes in the same way. Each location with
 only relaxed loads and stores becomes a plain variable accessed in racy scopes.
 
+Threads that read their own writes, which hardware may do early:
+
+    validate/gen_corpus.py build/litmus/early --early
+
 RMWs placed before other accesses (as in a seqlock writer), which diy7 does
 not generate:
 
@@ -121,8 +125,8 @@ operations with a fence, an operation or nothing between them:
 ## The reference models
 
 - `cat/cpp20.cat` is the C++20 axioms. It starts from herd7's RC11. It makes
-  the two changes that C++20 makes, to release sequences and to the seq_cst
-  order. It drops RC11's axiom against load buffering.
+  the change that C++20 makes to release sequences. It keeps RC11's seq_cst
+  order, as the wording of C++20 has a mistake (LWG 3941). It drops RC11's axiom against load buffering.
 - `cat/rc11-cpp20.cat` keeps that axiom.
 - `cat/cpp20-promising.cat` has a different rule instead: releases are never
   promised. This comes from the promising semantics. The model cannot detect

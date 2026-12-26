@@ -178,6 +178,46 @@ ADBG_TEST(rmw_store_x86) { rmw_then_store<false>(false); }
 // args cas_store_x86: --model x86
 ADBG_TEST(cas_store_x86) { rmw_then_store<true>(false); }
 
+// Store buffering, where a thread reads its own store in between. It may do so
+// before the other thread sees the store. An x86 locked instruction waits.
+template <memory_order Load, class F> void sbOwn(bool allowed, F between) {
+  atomic<int> x{0}, y{0};
+  int r = 0, s = 0;
+  thread v([&] { y.store(1, RLX); atomic_thread_fence(SC); s = x.load(RLX); });
+  x.store(1, RLX);
+  between(x);
+  r = y.load(Load);
+  v.join();
+  if (allowed) ADBG_REACHABLE(r == 0 && s == 0, "store buffering");
+  else ADBG_ASSERT(r == 1 || s == 1, "store buffering");
+}
+// args sb_own_acq_x86: --model x86
+ADBG_TEST(sb_own_acq_x86) { sbOwn<RLX>(true, [](auto &x) { x.load(ACQ); }); }
+// args sb_own_acq_aarch64: --model aarch64
+ADBG_TEST(sb_own_acq_aarch64) { sbOwn<RLX>(true, [](auto &x) { x.load(ACQ); }); }
+// args sb_own_sc_x86: --model x86
+ADBG_TEST(sb_own_sc_x86) { sbOwn<SC>(true, [](auto &x) { x.load(SC); }); }
+// args sb_own_rmw_x86: --model x86
+ADBG_TEST(sb_own_rmw_x86) { sbOwn<RLX>(false, [](auto &x) { x.fetch_add(0, ACQ); }); }
+// args sb_own_cas_riscv: --model riscv
+ADBG_TEST(sb_own_cas_riscv) { sbOwn<RLX>(true, [](auto &x) { int e = 1; x.compare_exchange_strong(e, 1, ACQ, RLX); }); }
+
+// The example of LWG 3941: x86 allows it, but the wording of C++20 does not.
+static void lwg3941() {
+  atomic<int> x{0}, y{0};
+  int r[4];
+  thread a([&] { x.store(1, REL); r[0] = x.load(SC); r[1] = y.load(SC); });
+  thread b([&] { y.store(1, REL); r[2] = y.load(SC); r[3] = x.load(SC); });
+  a.join(); b.join();
+  ADBG_REACHABLE(r[0] && !r[1] && r[2] && !r[3], "each sees only its own store");
+}
+// args lwg3941_x86: --model x86
+ADBG_TEST(lwg3941_x86) { lwg3941(); }
+// args lwg3941_cxx: --model c++
+ADBG_TEST(lwg3941_cxx) { lwg3941(); }
+// args lwg3941_rc11: --model rc11
+ADBG_TEST(lwg3941_rc11) { lwg3941(); }
+
 // Store buffering, where the first thread's operations are ordered through
 // another thread and back: by semaphores, by a join, or by a mutex. A lock of
 // its own does not order them.

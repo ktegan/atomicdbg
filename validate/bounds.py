@@ -7,9 +7,6 @@ The C++20 axioms (herd7, cat/cpp20.cat) must allow every final state
 atomicdbg finds. atomicdbg must find every final state that IMM allows (GenMC
 --imm). IMM is a model of the hardware C++ compiles to.
 
-GenMC's IMM uses RC11's weaker rule for seq_cst accesses. So states that
-rc11.cat allows and C++20 forbids are ignored.
-
 The summary counts the states atomicdbg allows beyond RC11, and how many of
 them IMM allows.
 
@@ -134,8 +131,7 @@ def run_all(cases, known, jobs, use_herd7, use_genmc):
         def imm(case):
             case.imm = True
             states = case.ours["c++"].states
-            weak = (case.states("rc11.cat") or frozenset()) - (case.states("cpp20") or frozenset())  # RC11's seq_cst rule is weaker
-            case.outside = imm_allows(case.c, f"!({c_states(states | weak)})", work)
+            case.outside = imm_allows(case.c, f"!({c_states(states)})", work)
             if case.expect: case.condition = imm_allows(case.c, c_expr(case.test.cond), work)
             beyond = states - rc11 if (rc11 := case.states("rc11")) is not None else ()
             case.beyond_rc11 = {s: imm_allows(case.c, c_states([s]), work) for s in beyond}
@@ -146,13 +142,11 @@ def run_all(cases, known, jobs, use_herd7, use_genmc):
             n = max(1, min(CHUNK, -(-len(tags) // jobs)))
             todo += [ex.submit(ours, model, tags[i:i + n]) for i in range(0, len(tags), n)]
         if use_herd7:
-            todo += [ex.submit(herd, c, cat) for c in cases.values() for cat in (CATS if c.expect else ("rc11.cat", "rc11", "cpp20"))]
+            todo += [ex.submit(herd, c, cat) for c in cases.values() for cat in (CATS if c.expect else ("rc11", "cpp20"))]
         for x in todo: x.result()
         asked = []
         for c in cases.values() if use_genmc else ():
-            # Without herd7, nothing says which states only RC11's seq_cst rule allows.
-            known_weak = not use_herd7 and (c.expect.get("imm"), c.expect.get("cpp20")) == ("A", "F")
-            if c.ours["c++"].status == "ok" and not c.undefined and not known_weak: asked.append(ex.submit(imm, c))
+            if c.ours["c++"].status == "ok" and not c.undefined: asked.append(ex.submit(imm, c))
         for x in asked: x.result()
 
 
@@ -173,7 +167,6 @@ def judge(case, n):
             if extra := r.states - axioms: bad.append(f"{name}: not allowed by the C++20 axioms: " + "; ".join(map(litmus.fmt, extra)))
             n["states only the C++20 axioms allow"] += len(axioms - r.states)
     if case.imm:
-        n["states only RC11's seq_cst rule allows"] += len((case.states("rc11.cat") or frozenset()) - (case.states("cpp20") or frozenset()))
         if case.outside is None: bad.append(f"{name}: no answer from GenMC")
         elif case.outside: bad.append(f"{name}: IMM allows a state atomicdbg does not")
         for s, ok in case.beyond_rc11.items():

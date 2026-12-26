@@ -101,12 +101,16 @@ def test():
     g = graph(iriw, rf={(3, 0): (1, 0), (3, 1): None, (4, 0): (2, 0), (4, 1): None})
     cases.append(("IRIW acq c++", g, []))
     cases.append(("IRIW acq mca", g, ["mca"], "mca"))
-    # IRIW with seq_cst loads and relaxed stores. C++20 forbids it, because
-    # coherence-ordered-before is transitive ([atomics.order] p3.4). RC11
-    # allows it: its scb has fr, but not fr;rf.
+    # IRIW with seq_cst loads and relaxed stores. RC11 allows it: its scb has
+    # fr, but not fr;rf. The wording of C++20 forbids it (LWG 3941).
     iriw_sc = [[W("relaxed", 0, 1)], [W("relaxed", 1, 1)], [R("seq_cst", 0, 1), R("seq_cst", 1, 0)], [R("seq_cst", 1, 1), R("seq_cst", 0, 0)]]
     g = graph(iriw_sc, rf={(3, 0): (1, 0), (3, 1): None, (4, 0): (2, 0), (4, 1): None})
-    cases.append(("IRIW sc loads, relaxed stores", g, ["sc"]))
+    cases.append(("IRIW sc loads, relaxed stores", g, []))
+    # A seq_cst load that reads its own thread's relaxed store (LWG 3941).
+    own = [[W("seq_cst", 0, 1), W("seq_cst", 1, 1)], [W("relaxed", 1, 2), R("seq_cst", 1, 2), R("seq_cst", 0, 0)]]
+    g = graph(own, rf={(2, 1): (2, 0), (2, 2): None})
+    cases.append(("a seq_cst load of an own store", g, []))
+    cases.append(("a seq_cst load of an own store mca", g, [], "mca"))
     # SB with release/acquire is allowed on multi-copy-atomic hardware (store buffers).
     g = graph([[W("release", 0, 1), R("acquire", 1, 0)], [W("release", 1, 1), R("acquire", 0, 0)]], rf={(1, 1): None, (2, 1): None})
     cases.append(("SB mca", g, [], "mca"))
