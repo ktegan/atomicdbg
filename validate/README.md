@@ -21,6 +21,7 @@ answers a different question:
 | `analysis_fuzz.py` | does the promise analysis change the result on generated programs? Do the generated programs catch planted bugs in it? | atomicdbg without the analysis |
 | `analysis_probes.py` | does the promise analysis ever clear a read that a later write depends on? | generated programs with a known dependency |
 | `sampled.py` | does the search skip an outcome or a failure of locks, semaphores, condition variables, futexes, timeouts, clocks, loops or accesses of two sizes? | random runs, which do not use what the search has seen |
+| `locks_diff.py` | does a mutex give other outcomes than a lock made of atomics, on random programs? | atomicdbg's atomics, which herd7 checks |
 | `sleep_sets_fuzz.py` | do sleep sets change the result on random programs? | atomicdbg without them (`--jobs 2`) |
 | `test_axioms.py` | does `axioms.py` reject executions that break each axiom? | hand-written executions |
 | `test_checks.py` | do the checks above recognize each kind of difference? | hand-written results |
@@ -31,8 +32,8 @@ check.
 
 `tests/run.py` runs `test_axioms.py`, `test_checks.py`, `genmc_diff.py`, and
 `bounds.py` on `models/`. It also runs `check_graphs.py` on a few tests, and
-`sampled.py` and `sleep_sets_fuzz.py` on a few programs. The other checks are
-run by hand.
+`sampled.py`, `sleep_sets_fuzz.py` and `locks_diff.py` on a few programs. The
+other checks are run by hand.
 
 The other files are not checks:
 - `explain.py` implements `adbg explain`.
