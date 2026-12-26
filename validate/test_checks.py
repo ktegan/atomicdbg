@@ -32,7 +32,7 @@ def classify():
         ("herd_error", herd7.Error("no output"), ours(A), None),
         ("inconsistent_graph", theirs(A), ours(A, graphs=2, inconsistent=["coherence"]), None),
         ("graphs_unchecked", theirs(A), ours(A, graphs=1), None),
-        ("match", theirs(A), ours(A, graphs=1, pruned=1), None),  # an execution cut off has no graph
+        ("match", theirs(A), ours(A, graphs=1, cut_off=1), None),  # an execution cut off has no graph
         ("not_translated", litmus.Unsupported("fetch_add"), ours(A), "x86"),
         ("hardware_allows_more", theirs(A, B), ours(A), "x86"),
         ("allows_more_than_hardware", theirs(A), ours(A, B), "x86"),

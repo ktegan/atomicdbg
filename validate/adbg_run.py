@@ -17,7 +17,7 @@ class Result:
     limits: list = ()                 # of a pass: the kinds of those limits (docs/json-format.md)
     complete: bool = False            # the search finished, perhaps within limits
     executions: int = 0
-    pruned: int = 0                   # how many of them were cut off
+    cut_off: int = 0                  # how many of them were cut off
     states: frozenset = frozenset()   # the ADBG_OBSERVE values, a litmus.state for each outcome
     analysis: tuple | None = None     # reads that need no promises, may need them, are not covered
     # With an axiom check of the execution graphs:
@@ -31,7 +31,7 @@ class Result:
     @property
     def unchecked(self):
         """The number of executions whose graph should have been checked and was not."""
-        return max(0, self.executions - self.pruned - self.graphs) if self.graphs is not None else 0
+        return max(0, self.executions - self.cut_off - self.graphs) if self.graphs is not None else 0
 
 
 def read(line):
@@ -42,7 +42,7 @@ def read(line):
     if not r["deterministic"]: how += "; the test is not deterministic"
     a = r.get("promise_analysis")
     return r["test"], Result(status="incomplete" if r["result"] == "incomplete" else r["status"], message=r["message"], how=how,
-                             limits=r.get("limit_kinds", []), complete=r["complete"], executions=r["executions"], pruned=r["pruned"],
+                             limits=r.get("limit_kinds", []), complete=r["complete"], executions=r["executions"], cut_off=r["cut_off"],
                              states=frozenset(frozenset(o.items()) for o in r["outcomes"] if o),
                              analysis=a and (a["cleared"], a["may"], a["uncovered"]))
 

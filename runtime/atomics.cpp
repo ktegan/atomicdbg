@@ -1,3 +1,14 @@
+// The atomic operations. Each takes these steps, in this order:
+//  1. ntBefore, sched: other threads may run. What follows is one step.
+//  2. atomicLoc: finds the location. Racy or mixed sizes may end the test.
+//  3. stepIs: tells commute.h what the step uses, so that steps of other
+//     threads which do not interfere need only one order.
+//  4. access: looks for data races and uses of freed memory.
+//  5. chooseRead: a choice of the search.
+//  6. logAtomic: makes the event. performRead and insertWrite come after it,
+//     because they add to the last event.
+//  7. opDone: checks the execution against the memory model.
+// hbPre and hbPost serve check --hb.
 #include "atomics.h"
 
 #include "access.h"
@@ -57,7 +68,7 @@ static ReadChoice chooseRead(const Loc &L, const EarlierPromises &earlier, const
 
 // Performs the chosen read as event ev. Returns the place of a write that
 // follows it atomically.
-static Place performRead(const EarlierPromises &earlier, const ReadChoice &c, int ev) {
+static Place performRead(EarlierPromises &earlier, const ReadChoice &c, int ev) {
   if (c.w < 0) return {Place::AfterPromise, earlier.read(c.value, ev)};
   earlier.precede(c.w);
   applyRead(ev, c.w);
@@ -150,8 +161,8 @@ void atomicRmw(void *p, uint64_t n, int op, int order, int verdict, const void *
   hbPost(src);
 }
 
-bool atomicCas(void *p, uint64_t n, int succOrder, int failOrder, bool weak, int verdict, const void *expected, const void *desired,
-                      void *out, const char *src) {
+bool atomicCas(void *p, uint64_t n, int succOrder, int failOrder, int verdict, bool weak, const void *expected, const void *desired,
+               void *out, const char *src) {
   succOrder = effective(succOrder), failOrder = effective(failOrder);
   uintptr_t a = (uintptr_t)p;
   uint64_t e = toVal(expected, n), d = toVal(desired, n);

@@ -251,6 +251,7 @@ def unwritable_output():
     out = [adbg("check", f, "--test", "mp_release_acquire", opt, file) for file in ("/nonexistent/x", "/dev/full")
            for opt in ("--json", "--results", "--graphs")]
     out.append(adbg("check", f, "--test", "mp_release_acquire", "--checkpoint", "/nonexistent/x"))
+    out.append(adbg("check", f, "--test", "mp_release_acquire", "--jobs", 3, "--graphs", "/dev/full"))
     return all(rc == 2 and "cannot write" in o for rc, o in out), "".join(o for _, o in out)
 
 
@@ -460,6 +461,36 @@ ADBG_TEST(t) {
         subprocess.run([CXX, "-c", str(d / "lib.cpp"), "-o", str(d / "lib.o")], check=True)
         rc, out = adbg("check", d / "t.cpp", d / "lib.o", "--model", "c++")
         return rc == 0 and "PASS  t" in out, out
+
+
+def stress_threads_start_together():
+    # two threads that start one each at the same time get different workers
+    c = """#include <atomicdbg.h>
+#include <pthread.h>
+#include <stdatomic.h>
+static atomic_int n;
+static void *adds(void *a) { atomic_fetch_add(&n, 1); return a; }
+static void *starts(void *a) {
+  for (int i = 0; i < 20; ++i) {
+    pthread_t t;
+    pthread_create(&t, 0, adds, 0);
+    pthread_join(t, 0);
+  }
+  return a;
+}
+ADBG_TEST(both) {
+  pthread_t t, u;
+  atomic_store(&n, 0);
+  pthread_create(&t, 0, starts, 0);
+  pthread_create(&u, 0, starts, 0);
+  pthread_join(t, 0);
+  pthread_join(u, 0);
+  ADBG_ASSERT(atomic_load(&n) == 40);
+}
+"""
+    with sources(t__c=c) as d:
+        r = subprocess.run(["timeout", "60", sys.executable, ADBG, "stress", d / "t.c", "--iterations", "3000"], capture_output=True, text=True)
+        return r.returncode == 0 and "PASS  both  3000 runs" in r.stdout, r.stdout + r.stderr  # 124: it hangs
 
 
 def stress_thread_exit():
@@ -697,7 +728,7 @@ def json_output():
         gs = [json.loads(l) for l in graphs.read_text().splitlines()]
         rs = {r["test"]: r for r in map(json.loads, results.read_text().splitlines())}
         kinds = {e["kind"] for g in gs for e in g["events"]}
-        counted = all(sum(g["test"] == t for g in gs) == r["executions"] - r["pruned"] for t, r in rs.items())
+        counted = all(sum(g["test"] == t for g in gs) == r["executions"] - r["cut_off"] for t, r in rs.items())
         ok = (counted and "poll" in kinds and "?" not in kinds and {'a "b"': 0} in rs["quoted"]["outcomes"] and rs["quoted"]["message"] == ""
               and rs["steps"]["result"] == "incomplete" and "20 steps" in rs["steps"]["message"] and all(g["base_model"] == "rc11" for g in gs))
         return ok, out
@@ -1524,6 +1555,6 @@ CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_riscv64_test
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, sleep_sets_on_random_programs, locks_on_random_programs, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
          cache_tracks_headers, cache_tracks_libraries, cache_keeps_builds_in_progress, unwritable_output, options_that_do_nothing, options_reach_the_runtime, json_keeps_the_failure, explain_json,
-         reorder_query_all_operations, results_per_test, reorder_input, stress_thread_exit,
+         reorder_query_all_operations, results_per_test, reorder_input, stress_threads_start_together, stress_thread_exit,
          stress_counts_per_test, atomics_named_after_variables, refused_thread, names_of_adjacent_objects,
          deadlock_names_the_object, other_limits_than_max_steps, failure_before_main, analysis_returned_to_unseen_code]

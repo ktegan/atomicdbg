@@ -26,7 +26,7 @@ void certifySpawned(const Thread &t);
 // current thread. In a certification, starts the part where threads run alone.
 void certifyStep();
 // After it: notes where the operation starts, for certifications to replay to.
-void operationStarts();
+void noteReplayPoint();
 
 // ---------------------------------------------------------------- while threads run alone
 bool runningAlone();

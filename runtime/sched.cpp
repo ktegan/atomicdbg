@@ -176,6 +176,10 @@ static int noSwitch; // how many NoSwitch exist
 NoSwitch::NoSwitch() { ++noSwitch; }
 NoSwitch::~NoSwitch() { --noSwitch; }
 
+// Between two operations of the current thread. First what ends the last one:
+// its step in commute.h, its non-temporal stores, and the certification of open
+// promises, which looks at all that it did. Then other threads may run. What
+// follows belongs to the next operation, and sees what they did.
 static void schedulingPoint(NtStores nt, bool commutes) {
   stepOperationEnds();
   if (nt == NtStores::Land) ntDrain();
@@ -185,7 +189,7 @@ static void schedulingPoint(NtStores nt, bool commutes) {
   if (!noSwitch) pickNext(true, commutes);
   stepOperationBegins();
   strRepeat();
-  operationStarts();
+  noteReplayPoint();
 }
 
 void sched(NtStores nt) { schedulingPoint(nt, false); }

@@ -261,6 +261,7 @@ private:
     return false;
   }
 
+  // Whether handleCall has something to do. The two must have the same conditions.
   bool wantedCall(const CallBase &CB) {
     for (unsigned i = 0; i < CB.arg_size(); ++i)
       if (copiesShared(CB, i)) return true;

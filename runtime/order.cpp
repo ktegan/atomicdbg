@@ -396,7 +396,7 @@ static bool mcaCyclic() {
 
 // C++20 [intro.races] coherence (write-write, write-read, read-write and
 // read-read) and RMW atomicity over the atomic operations so far. Keys are as
-// in scCyclic: 2p for a write at mo position p, and 2p+1 for a read of it. If
+// in ScGraph::addCoherence: 2p for a write at mo position p, and 2p+1 for a read of it. If
 // operation A happens before B, A's last key must be at most B's first key.
 // Reads of one write share a key.
 static bool incoherent() {

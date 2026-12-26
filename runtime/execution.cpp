@@ -17,6 +17,7 @@
 #include "tables.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -133,10 +134,10 @@ static void nameLocations() {
 static void writeGraph() {
   std::string g = executionJson(curTest) + "\n";
   int fd = open(O.graphs.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
-  if (fd < 0) S->graphsFailed = true;
-  for (size_t off = 0; off < g.size() && !S->graphsFailed;) {
+  if (fd < 0) S->graphsError = errno;
+  for (size_t off = 0; off < g.size() && !S->graphsError;) {
     ssize_t n = write(fd, g.data() + off, g.size() - off);
-    if (n <= 0) S->graphsFailed = true;
+    if (n <= 0) S->graphsError = n ? errno : EIO;
     else off += n;
   }
   close(fd);

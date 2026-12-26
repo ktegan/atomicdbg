@@ -73,7 +73,7 @@ void __adbg_rmw(void *p, uint64_t n, int op, int order, int verdict, void *in, v
 }
 
 int __adbg_cas(void *p, uint64_t n, int succOrder, int failOrder, int verdict, int weak, void *expp, void *desp, void *out, const char *src) {
-  if (instrumented()) return atomicCas(p, n, succOrder, failOrder, weak, verdict, expp, desp, out, src);
+  if (instrumented()) return atomicCas(p, n, succOrder, failOrder, verdict, weak, expp, desp, out, src);
   bool ok = !memcmp(p, expp, n);
   memmove(out, p, n);
   if (ok) memcpy(p, desp, n);

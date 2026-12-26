@@ -116,7 +116,7 @@ struct Thread {
   int clearedEv = -1;
   // The start of an operation. Certifications replay to there.
   struct Point { uint32_t nch = 0, nev = 0; uint64_t h = 0; } op; // choices made, own events, hash of the choices
-  bool branched = false; // made a choice since it was last certified (see recertify)
+  bool branched = false; // made a choice since it was last certified (see certifyStep)
   uint32_t certEv = 0;   // S->nevents when it was last certified
 
   // Non-temporal stores not yet performed, oldest first (ntPerform).

@@ -129,12 +129,13 @@ struct ExecOut {
   EarlySet early = {};           // ... with these early stores
 };
 
-// What the executions of one test add up to. Zeroed before each test.
+// What the executions of one test add up to. Zeroed before each test. A new
+// field also needs a line in mergeWorker (tables.cpp), or --jobs loses it.
 struct TestOut {
   bool nondeterministic;
   uint16_t capped;               // Cap* limits that cut off some choice
   char unseen[160];              // CapUnseen: the first such call
-  bool graphsFailed;             // --graphs could not be written
+  int graphsError;               // errno if --graphs could not be written
   uint64_t hbChecks;             // happens-before query: B events checked
   uint64_t ignored[kMaxIgnore];  // executions each --ignore spec matched
   int nreach;

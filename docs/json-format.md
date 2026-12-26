@@ -15,11 +15,11 @@ same fields except `locations`, `events`, `edges` and `output`.
 | field | meaning |
 |---|---|
 | `tests` | number of tests in the run |
-| `test`, `result` (`pass`/`fail`/`incomplete`), `status`, `message` | outcome. `incomplete` means every execution was cut off (status `bound`), so nothing was checked. `message` says what failed or what cut the executions off, and is empty on a pass. `status` is one of `ok assertion data_race use_after_free deadlock livelock happens_before signal hang bound error` |
+| `test`, `result` (`pass`/`fail`/`incomplete`), `status`, `message` | outcome. `incomplete` means every execution was cut off (status `cut_off`), so nothing was checked. `message` says what failed or what cut the executions off, and is empty on a pass. `status` is one of `ok assertion data_race use_after_free deadlock livelock happens_before signal hang cut_off error` |
 | `model` | `--model` as given: `rc11`, `c++`, `mca` or a hardware name (`x86`, `aarch64`, `arm64`, `riscv`, `power`, `armv7`) |
 | `base_model` | the model it means: `rc11`, `c++` or `mca` |
 | `ignored[]` | `{spec, executions}` per `--ignore` spec: how many executions it matched |
-| `executions`, `pruned`, `preemption_bound` | search statistics |
+| `executions`, `cut_off`, `preemption_bound` | search statistics |
 | `complete` | true when the search finished |
 | `exhaustive` | true when the search finished and no limit cut off an execution. The limits are the preemption bound, `--max-steps`, `--promise-events`, and the caps on stale reads, spurious failures, spinning and later-write values |
 | `limits[]` | for a passing test: the caps the search ran into, with the text of the PASS line, e.g. `2 stale reads in a row (--stale-repeat)` |

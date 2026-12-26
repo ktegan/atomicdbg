@@ -12,7 +12,7 @@ void atomicStore(void *p, uint64_t n, int order, const void *in, const char *src
 // op: an RmwOp.
 void atomicRmw(void *p, uint64_t n, int op, int order, int verdict, const void *in, void *out, const char *src);
 // Whether it succeeded. out: the value read.
-bool atomicCas(void *p, uint64_t n, int succOrder, int failOrder, bool weak, int verdict, const void *expected, const void *desired,
+bool atomicCas(void *p, uint64_t n, int succOrder, int failOrder, int verdict, bool weak, const void *expected, const void *desired,
                void *out, const char *src);
 void atomicFence(int order, const char *src);
 

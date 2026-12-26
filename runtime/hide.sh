@@ -2,7 +2,7 @@
 # hide.sh LIB CXX AR NM OBJCOPY: separates the runtime from the test that it is linked with.
 # - It gets its own copies of the C++ library's inline functions. Otherwise the linker merges them with
 #   those of the test, which are instrumented, and the runtime calls these.
-# - It gets its own heap: malloc and operator new become adbg_rt_malloc and so on, defined in alloc.cpp.
+# - It gets its own way to the heap: malloc and operator new become adbg_rt_malloc and so on, defined in alloc.cpp.
 #   The adbg_x_ functions there become the malloc and free that all others call.
 set -e
 lib=$1 cxx=$2 ar=$3 nm=$4 objcopy=$5

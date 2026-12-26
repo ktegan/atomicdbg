@@ -85,8 +85,9 @@ static std::string jsonStr(const std::string &s) {
 
 const char *statusName(int s) {
   static const char *n[] = {"ok", "assertion", "data_race", "use_after_free", "deadlock", "livelock",
-                            "happens_before", "signal", "hang", "bound", "error", "redundant", "certify"};
-  return s >= 0 && s < 13 ? n[s] : "?";
+                            "happens_before", "signal", "hang", "cut_off", "error", "redundant", "certify"};
+  static_assert(std::size(n) == StCert + 1);
+  return s >= 0 && s <= StCert ? n[s] : "?";
 }
 
 std::string eventText(const Event &e) {
@@ -306,7 +307,7 @@ static std::string resultJson(const TestResult &r) {
   s += jsonList("ignored", O.ignore.size(), [&](size_t k) {
     return "{\"spec\":" + jsonStr(O.ignore[k]) + ",\"executions\":" + n(S->ignored[k]) + "}";
   });
-  s += field("executions", n(r.search.n.execs)) + field("pruned", n(r.search.n.cutOff)) + field("complete", jsonBool(r.complete)) +
+  s += field("executions", n(r.search.n.execs)) + field("cut_off", n(r.search.n.cutOff)) + field("complete", jsonBool(r.complete)) +
        field("exhaustive", jsonBool(r.exhaustive)) + field("preemption_bound", n(r.bound()));
   if (S->status == StOk) {
     s += jsonList("limits", r.limits.size(), [&](size_t k) { return jsonStr(r.limits[k].what); });

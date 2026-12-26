@@ -5,7 +5,7 @@
 namespace adbg {
 
 // Accesses in an adbg::RacyScope count as atomic: they race only with plain
-// ones.
+// ones. The kinds from PlainWrite on conflict with every other access.
 enum AccessKind : uint8_t { PlainRead, AtomicWrite, AtomicRead, PlainWrite, Free, Allocate };
 // Checks [a, a+n) for conflicting accesses not ordered by happens-before, and
 // records this one. Returns whether another thread has touched the bytes.

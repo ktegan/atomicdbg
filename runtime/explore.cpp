@@ -4,6 +4,7 @@
 #include "report.h"
 #include "search.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 
@@ -141,7 +142,7 @@ bool checkTest(const Test &t) {
       r.how = extent(r);
     }
   }
-  if (S->graphsFailed) outputFailed(O.graphs);
+  if ((errno = S->graphsError)) outputFailed(O.graphs);
   printResult(r);
   writeJson(r);
   writeResults(r);

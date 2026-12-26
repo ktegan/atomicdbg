@@ -110,7 +110,8 @@ static int (*real_join)(pthread_t, void **);
 static int (*real_detach)(pthread_t);
 static __typeof__(&pthread_exit) real_exit;
 
-enum { Idle, Assigned, Done };
+// Idle -> Claimed (its creator fills it in) -> Assigned (its worker may run it) -> Done -> Idle
+enum { Idle, Claimed, Assigned, Done };
 #define POOL 64
 #define POOL_TAG ((pthread_t)0x5a5a000000000000ull)
 static struct slot {
@@ -196,10 +197,11 @@ int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), v
   if (!fresh_threads && !a)
     for (int i = 0; i < POOL; ++i) {
       struct slot *s = &pool[i];
-      if (atomic_load(&s->state) != Idle) continue;
+      int idle = Idle;
+      if (atomic_load(&s->state) != Idle || !atomic_compare_exchange_strong(&s->state, &idle, Claimed)) continue;
       if (!s->started) {
         pthread_t w;
-        if (real_create(&w, NULL, worker, s)) break;
+        if (real_create(&w, NULL, worker, s)) { atomic_store(&s->state, Idle); break; }
         s->started = 1;
       }
       s->fn = fn, s->arg = arg, s->detached = 0, s->spins = next_delay(), s->go = atomic_load(&go) - !hold_run;

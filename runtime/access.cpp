@@ -267,7 +267,7 @@ void strRepeat() {
     bool later = false;
     for (int i = (int)L.mo.size() - 1; i >= 0 && L.mo[i] != u.w; --i) later |= W[L.mo[i]].tid != t.id;
     if (!later || !choose(2, ChStr)) continue;
-    operationStarts();
+    noteReplayPoint();
     u.w = racyStore(L, u.bytes, u.src, true);
     opDone();
   }

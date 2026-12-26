@@ -29,7 +29,6 @@ struct WriteRec {
   int ev = -1;
 };
 
-// Thread tid read write w at its clock clk. Coherence orders what happens after.
 // The bytes [lo, hi) of a location.
 struct Span {
   int lo = 0, hi = INT_MAX;
@@ -37,6 +36,7 @@ struct Span {
   bool covers(Span o) const { return lo <= o.lo && o.hi <= hi; }
 };
 
+// Thread tid read write w at its clock clk. Coherence orders what happens after.
 struct ReadRec {
   int tid;
   uint32_t clk;
@@ -150,7 +150,7 @@ struct Place {
   enum { Any,          // a choice
          Last,
          AfterWrite,   // directly after write id: an RMW that read it
-         AfterPromise, // directly after open promise id, once that is kept
+         AfterPromise, // directly after the write that keeps promise id, an index in Promises
   } kind = Any;
   int id = -1;
 };

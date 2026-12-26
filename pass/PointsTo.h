@@ -4,10 +4,10 @@
 // offset. The abstract objects are globals, stack slots, allocation sites and
 // functions.
 //
-// Two things yield an unknown object, which may be any object: calls to
-// external functions that External.h does not know, and integers turned into
-// pointers. The analysis gives up on the whole module if it has inline assembly
-// with unknown effects, uses va_arg, or is too large.
+// A pointer that comes from outside may point to any object that the outside
+// has seen. That is what calls return that External.h does not know, external
+// variables, integers turned into pointers, and so on: see UnknownOf.
+// Some code makes the analysis give up on the whole module: see giveUp.
 #pragma once
 
 #include "External.h"

@@ -1,7 +1,10 @@
-// The future of an execution depends only on its execution graph so far. The
-// graph is each thread's events, the writes they read from, and the
-// modification order of each location. An interleaving is pruned if it reaches
-// a graph already explored with at least as many preemptions left.
+// Merges equal states: an interleaving stops if it reaches a state already
+// explored with at least as many preemptions left. A state is mostly the
+// execution graph so far: each thread's events, the writes they read from, and
+// the modification order of each location. stateHash adds the rest of what
+// decides the future, such as open promises, virtual time, and the turns that
+// a spinning thread has left. New state of that kind belongs there too, or in
+// Thread::tell.
 #include "graph.h"
 
 #include "execution.h"
@@ -95,7 +98,7 @@ static uint64_t stateHash() {
   uint64_t h = mix(mix((last ? self->id : 0) + 1000 * idleRounds), vclock);
   for (int i = 0; i < nthreads; ++i) {
     Thread &t = *T[i];
-    uint64_t th = mix(t.h + t.told, i | t.st << 4 | t.spin.kind << 6 | t.wait.kind << 8 |
+    uint64_t th = mix(t.h + t.told, i | t.st << 5 | t.spin.kind << 7 | t.wait.kind << 9 |
                                         (uint64_t)t.spin.continued << 16 | (uint64_t)t.spin.freeReads << 32);
     if (t.lastClock.nevents != ~0u) // decides what its next look at a clock shows
       th += mix(t.lastClock.step, t.spin.spinning | (t.lastClock.nevents == S->nevents) << 1);

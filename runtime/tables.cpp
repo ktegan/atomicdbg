@@ -166,6 +166,7 @@ void startWorkerCopy(Shared &w) {
 
 void mergeWorker(const Shared &w) {
   S->boundHit |= w.boundHit;
+  if (!S->graphsError) S->graphsError = w.graphsError;
   S->nondeterministic |= w.nondeterministic;
   S->capped |= w.capped;
   if (!S->unseen[0]) memcpy(S->unseen, w.unseen, sizeof S->unseen);

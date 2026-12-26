@@ -92,7 +92,7 @@ bool EarlierPromises::mayWriteAt(int q) const {
   return std::none_of(earlier.begin(), earlier.end(), [&](int i) { return q <= pos(L, Promises[i].adj ? Promises[i].high : Promises[i].low); });
 }
 
-void EarlierPromises::precede(int w) const {
+void EarlierPromises::precede(int w) {
   for (int i : earlier)
     if (Promises[i].high < 0 || pos(L, w) < pos(L, Promises[i].high)) Promises[i].high = w;
 }
@@ -139,7 +139,7 @@ std::vector<PromisedValue> EarlierPromises::values(const std::vector<int> &c, co
   return r;
 }
 
-int EarlierPromises::read(const PromisedValue &v, int ev) const {
+int EarlierPromises::read(const PromisedValue &v, int ev) {
   Thread &t = *self;
   int low = L.mo[oldestReadable(L, t, span)], k = v.promise;
   Reader r{t.id, t.clock(), ev, (int)Ops.size() - 1, t.op};

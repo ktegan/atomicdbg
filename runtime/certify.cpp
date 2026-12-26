@@ -159,7 +159,7 @@ void certifyStep() {
   t.certEv = S->nevents;
 }
 
-void operationStarts() {
+void noteReplayPoint() {
   Thread &t = *self;
   t.op = {S->nchoices, t.nev, choiceHash};
   const CertReq &q = S->certReq;

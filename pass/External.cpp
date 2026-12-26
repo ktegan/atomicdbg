@@ -121,7 +121,7 @@ bool readsArgs(const CallBase &CB, StringRef N) {
 }
 // std::exception_ptr's functions in libstdc++. They read and write the
 // exception_ptr and the exception's reference count; the last release runs
-// the exception's destructor (throwDtors).
+// the exception's destructor (External::RunsDtors).
 bool exceptionPtr(StringRef N) {
   return isOneOf(N, {"_ZSt17current_exceptionv", "_ZNSt15__exception_ptr13exception_ptrC1EPv",
                      "_ZNSt15__exception_ptr13exception_ptrC2EPv", "_ZNSt15__exception_ptr13exception_ptr9_M_addrefEv",

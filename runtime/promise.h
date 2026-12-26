@@ -9,7 +9,7 @@
 //    and the seq_cst order (order.h). Failures found while promises are open
 //    are reported only then.
 // A keeping write may carry a release. It synchronizes with a reader that
-// acquires only if the release came before the acquire (lateSync).
+// acquires only if the release came before the acquire (syncLate).
 #pragma once
 #include "memory.h"
 
@@ -30,12 +30,12 @@ public:
   explicit EarlierPromises(Loc &L, Span span = {});
   bool mayRead(int w) const;     // each promised write can precede write w
   bool mayWriteAt(int q) const;  // ... and one placed at index q of L.mo
-  void precede(int w) const;     // the access reads or makes w: notes that they do
+  void precede(int w);           // the access reads or makes w: notes that they do
   // The values that the access may take from promises, given that it may also
   // read the writes c: new promises first, then open ones.
   std::vector<PromisedValue> values(const std::vector<int> &c, const ReadUse &use) const;
   // The access reads v, as event ev, just logged. Returns the promise's index.
-  int read(const PromisedValue &v, int ev) const;
+  int read(const PromisedValue &v, int ev);
 
 private:
   std::vector<int> joinable(const ReadUse &use) const;
