@@ -139,6 +139,10 @@ Executions are built without a total order S. After each operation, the C++20
 constraints on S (strongly happens-before, coherence, fences) are checked for
 a cycle. A cycle means that no S explains the execution, and it is dropped.
 
+The coherence rule is the one of RC11. The wording of C++20 is stricter, but by
+mistake: x86 processors break it (LWG 3941). `validate/cat/CHANGES.md` has the
+details.
+
 ### Multi-copy atomic (`--model mca`)
 
 The compiler may reorder first, and the hardware then shows each write to all
