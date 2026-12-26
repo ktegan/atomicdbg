@@ -2,3 +2,4 @@
 C07 herd_error herd7 rejects int128_t
 C08 herd_error herd7 fails on 128-bit values
 C11 herd_error herd7 fails on 128-bit values
+C13 herd_error cpp20-promising.cat has no rule against values out of thin air
