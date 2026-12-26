@@ -978,6 +978,14 @@ def start_search(args, jobs):
     raise AssertionError("no --jobs workers started")
 
 
+def stop_after_save(args, checkpoint):
+    """Runs adbg, and stops it with SIGINT once it has saved a checkpoint. Returns the process and its output."""
+    p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args), "--checkpoint-every", "1"], stdout=subprocess.PIPE, text=True)
+    while not checkpoint.exists() and p.poll() is None: time.sleep(0.05)
+    p.send_signal(signal.SIGINT)
+    return p, p.communicate()[0]
+
+
 def checkpoint_resume():
     # a run stopped by SIGTERM resumes from its checkpoint, with other --jobs, to the full count, but not with other options
     with tempfile.TemporaryDirectory() as d:
@@ -1014,10 +1022,7 @@ def checkpoint_with_sleep_sets():
         args = ["check", d / "t.cpp", "--test", "adders", "--model", "rc11", "--bound", -1, "--stats"]
         whole = adbg(*args)[1]
         args += ["--checkpoint", d / "ck"]
-        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args)], stdout=subprocess.PIPE, text=True)
-        time.sleep(1)
-        p.send_signal(signal.SIGINT)
-        stopped = p.communicate()[0]
+        p, stopped = stop_after_save(args, d / "ck")
         resumed = adbg(*args, "--jobs", 2)[1]
         return p.returncode == 3 and "each step would repeat" in whole and resumed == whole, stopped + whole + resumed
 
@@ -1225,10 +1230,7 @@ def time_without_bound():
         out = adbg(*args, "--results", r)[1]
         result = json.loads(r.read_text())
         args += ["--test", "adders", "--checkpoint", d / "ck"]
-        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, args)], stdout=subprocess.PIPE, text=True)
-        time.sleep(2)
-        p.send_signal(signal.SIGINT)
-        stopped = p.communicate()[0]
+        p, stopped = stop_after_save(args, d / "ck")
         resumed = adbg(*args)[1]
         return result["exhaustive"] and result["preemption_bound"] == -1 and p.returncode == 3 and resumed == out, out + stopped + resumed
 
@@ -1281,10 +1283,7 @@ ADBG_TEST(clk) {
     with sources(t__cpp=cpp) as d:
         cmd = ["check", d / "t.cpp", "--test", "clk", "--bound", -1, "--checkpoint", d / "ck", "--max-execs", 20000]
         adbg(*cmd[:-1], 1)  # compiles it
-        p = subprocess.Popen([sys.executable, str(ADBG), *map(str, cmd)], stdout=subprocess.PIPE, text=True)
-        time.sleep(1)
-        p.send_signal(signal.SIGINT)
-        stopped = p.communicate()[0]
+        p, stopped = stop_after_save(cmd, d / "ck")
         out = adbg(*cmd)[1]
         return p.returncode == 3 and "1 outcome:" in out, stopped + out
 
