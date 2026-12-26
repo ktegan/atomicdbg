@@ -1,7 +1,7 @@
 """A copy of a stopped process: its memory, its symbols and its thread-local data."""
 import bisect, ctypes, dataclasses, os, pathlib, platform, re, shutil, struct, subprocess
 
-from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS
+from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS, NoVerdict
 
 # The emulator has no AVX, so glibc must choose other string functions. Lazy binding would run the dynamic linker in the test.
 ENVIRONMENT = {"GLIBC_TUNABLES": "glibc.cpu.hwcaps=-AVX,-AVX2,-AVX512F,-AVX512VL,-ERMS,-FSRM,-XSAVE,-XSAVEC", "LD_BIND_NOW": "1"}
@@ -9,10 +9,6 @@ ADDR_NO_RANDOMIZE = 0x40000
 MACHINES = {62: "x86_64", 183: "aarch64", 243: "riscv64"}  # in the header of a program
 QEMU_BASE = 0x200000000000  # where QEMU puts address 0 of a program for another processor
 MODELS = {"aarch64": "neoverse-v1,sve=off"}  # ARMv8.4: with newer processors the C library uses instructions that are not modelled
-
-
-class NoVerdict(Exception):
-    """The program does something that the emulator does not model."""
 
 
 @dataclasses.dataclass
@@ -29,7 +25,7 @@ class Process:
     def __init__(self, program, test):
         no_randomize = lambda: ctypes.CDLL(None).personality(ADDR_NO_RANDOMIZE)  # the same addresses in every run
         self.machine, self.program = machine_of(program), os.path.realpath(program)
-        self.emulator = [os.path.realpath(x) for x in starter(program)[:1]]
+        self.qemu = [os.path.realpath(x) for x in starter(program)[:1]]
         self.base = QEMU_BASE if self.machine != platform.machine() else 0
         env = {**os.environ, **ENVIRONMENT} if self.machine == "x86_64" else {**os.environ, "LD_BIND_NOW": "1"}
         p = subprocess.Popen([*starter(program), program, "--test", test], env=env, stdin=subprocess.DEVNULL, preexec_fn=no_randomize)
@@ -58,7 +54,7 @@ class Process:
                 m = re.match(r"(\w+)-(\w+) (\S+) (\w+) \S+ \S+ *(.*)", line)
                 lo, hi, path = int(m[1], 16) - self.base, int(m[2], 16) - self.base, m[5]
                 if self.base and not 0 <= lo < 1 << 47: continue  # QEMU's own memory
-                if path in self.emulator: continue
+                if path in self.qemu: continue
                 if path.startswith("/"):
                     if not self.modules or self.modules[-1].path != path:
                         with open(path, "rb") as f: relocatable = f.read(18)[16:17] == b"\3"  # ET_DYN

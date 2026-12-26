@@ -1,15 +1,13 @@
-"""Thread starts, joins and system calls for the search in promising.py, and the calls to library.py. Glibc's locks run as
+"""Thread starts, joins and system calls on ARM64 and RISC-V, and the calls to library.py. Glibc's locks run as
 compiled, on top of the futex calls.
 
 A model is a function that may ask for a choice (Call.pick). The search then runs it once for each answer."""
-import struct
+import itertools, struct
 
 from . import library
 from .clocks import at, merged, passed
-from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS, STUB, Failure
-from .process import NoVerdict
-
-PRIVATE, ORDERED, RACY = 0, 1, 2  # as in promising.py
+from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS, STUB, Failure, NoVerdict
+from .weak_state import ORDERED, PRIVATE, RACY, Thread
 
 # The waiters of the futex at address a are a word of the order of writes, at QUEUES + 2 * a: one byte for each waiting thread.
 # The kernel changes them under a lock.
@@ -29,7 +27,9 @@ class Blocked(Exception):
 
 
 class Call:
-    """One run of a model. script: the choices to make."""
+    """One run of a model, on a copy of the thread's state. It is also the interface that library.py needs. alone: the Runner of the thread.
+    script: the choices to make. new, promises: what it writes, as in Runner.steps. waits: the thread goes to sleep in the call.
+    spurious: it woke without a reason. As an Instruction, it is a plain store without registers."""
     acquire = release = 0    # its loads and stores are plain ones
     address, noresult = (), False
     kind = "store"
@@ -107,6 +107,9 @@ class Call:
 
 
 class Model:
+    """What replaces a function or a system call. act: runs it with a Call and the arguments, and returns its result.
+    uses_order: it is a step of its own, since it uses the order of writes."""
+
     def __init__(self, name, act):
         self.name, self.act = name, act
         self.uses_order = act in (pthread_create, pthread_join)
@@ -154,17 +157,17 @@ def pthread_create(c, out, attributes, function, argument, *_):
     th = c.th
     view = th.everything()
     if th.id != search.first.id: search.note_whole(th.id)
-    if not th.alone and view.bit_length() > th.start: search.note_whole(t)
+    if not th.single and view.bit_length() > th.start: search.note_whole(t)
     th.see(view)
     th.clock, th.hb = passed(th.id, th.clock), passed(th.id, th.hb)
     mem = {w: (d, 0) for w, (d, _) in th.mem.items()}
-    kid = type(th)(t, function, search.arch.start(argument, STACKS + (t + 1) * STACK - 4096, STUB, search.handles[t][1], th.regs), mem,
+    kid = Thread(t, function, search.arch.start(argument, STACKS + (t + 1) * STACK - 4096, STUB, search.handles[t][1], th.regs), mem,
                    th.clock + (0,) * (t + 1 - len(th.clock)))
     kid.new_reads = kid.new_writes = view
     kid.notes = {w: (d, 0, stamp) for w, (d, _, stamp) in th.notes.items()}
     kid.hb = th.hb + (0,) * (t + 1 - len(th.hb))
     kid.start = th.start
-    th.kids[t], th.created, th.alone = kid.simplify(c.alone), th.created + 1, False
+    th.kids[t], th.created, th.single = kid.simplify(c.alone), th.created + 1, False
     c.alone.note(th, "pthread_create", th.pc, kid=kid)
     return 0
 
@@ -238,7 +241,7 @@ def futex(c, address, operation, value, timeout):
         alone.note(c.th, "futex wait", c.pc)
         if data != struct.pack("<I", value): return AGAIN
         # A wakeup without a reason is the same as no wait at all: nothing else can tell.
-        what = c.pick(["sleep"] * (not c.th.alone) + ["wake"] + ["timeout"] * bool(timeout), always=True)
+        what = c.pick(["sleep"] * (not c.th.single) + ["wake"] + ["timeout"] * bool(timeout), always=True)
         if what != "sleep":
             c.spurious = what == "wake"
             alone.note(c.th, what, c.pc)
@@ -252,7 +255,7 @@ def futex(c, address, operation, value, timeout):
         c.th.wait, c.waits = now, True
         return None
     if operation in (WAKE, WAKE_BITSET):
-        if c.th.alone: return 0
+        if c.th.single: return 0
         barrier(c.th)
         seen, waiting = c.pick(waiters(c, queue))
         count = min(value, len(waiting))
@@ -261,7 +264,7 @@ def futex(c, address, operation, value, timeout):
             alone.note(c.th, "futex wake", c.pc)
             return 0
         c.release = True
-        woken = c.pick(list(library.combinations(waiting, count)))
+        woken = c.pick(list(itertools.combinations(waiting, count)))
         c.write(queue, bytes(t for t in waiting if t not in woken), 8, seen)
         c.th.see(c.th.coherence[queue, 8])
         alone.note(c.th, "futex wake", c.pc)

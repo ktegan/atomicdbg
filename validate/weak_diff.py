@@ -7,8 +7,10 @@ from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from binary import arm64, promising, riscv64
-from binary.process import NoVerdict
-from binary.promising import Search, Thread
+from binary.clocks import merged
+from binary.layout import NoVerdict
+from binary.promising import Search
+from binary.weak_state import Thread, merge
 
 TARGET = {arm64: ["--target=aarch64", "-march=armv8.4-a"], riscv64: ["--target=riscv64", "-march=rv64gc", "-mno-relax"]}
 CODE, DATA, LIMIT = 0x10000, 0x40000, 8  # seconds for each test
@@ -68,8 +70,8 @@ def ours(text, wanted):
         for ends in itertools.product(*(search.alone(k, writes).ends for k in first.kids.values())):
             private, notes, hb = {a: d for e in ends for a, d in e.mem}, {}, ()
             for e in ends:
-                promising.merge(notes, hb, e.notes, lambda w: (search.emulator.word(w), 0))
-                hb = promising.merged(hb, e.hb)
+                merge(notes, hb, e.notes, lambda w: (search.emulator.word(w), 0))
+                hb = merged(hb, e.hb)
             private.update((w, d) for w, (d, _, _) in notes.items())
             outcome = set()
             for name in wanted:

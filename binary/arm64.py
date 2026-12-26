@@ -6,7 +6,7 @@ from unicorn import UC_ARCH_ARM64, UC_MODE_ARM, Uc
 from unicorn import arm64_const as ua
 
 from . import stepper
-from .process import NoVerdict
+from .layout import NoVerdict
 from .stepper import PLAIN, STRONG, WEAK
 
 # Positions in a thread's registers: x0 to x30, then these, then v0 to v31.

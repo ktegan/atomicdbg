@@ -7,10 +7,8 @@ Each function gets a `call`, which the search of the memory model provides:
     note_size, noted_size     remember the size of a block
     observe, reach            record what ADBG_OBSERVE and ADBG_REACHABLE saw"""
 import struct
-from itertools import combinations
 
-from .layout import HEAP, HEAPS, Failure
-from .process import NoVerdict
+from .layout import HEAP, HEAPS, Failure, NoVerdict
 
 
 # ---------------------------------------------------------------- the heap

@@ -83,7 +83,8 @@ def build(files, compiler, opt, tmp, target=None):
 
 def run_tests(program, only, limit):
     """Checks the program's tests, or only the one named, for up to `limit` seconds each. Prints and returns their results."""
-    from binary.process import NoVerdict, machine_of, starter
+    from binary.layout import NoVerdict
+    from binary.process import machine_of, starter
     data = pathlib.Path(program).read_bytes()
     made_by = subprocess.run(["readelf", "-p", ".comment", program], capture_output=True, text=True).stdout
     made_by = ", ".join(dict.fromkeys(re.findall(r"\]\s+(.*)", made_by))) or "unknown"
@@ -115,11 +116,11 @@ def run_test(program, test, limit):
     start = time.time()
     process = Process(program, test)
     if process.machine == "x86_64":
-        from binary.search import Search
-        search = Search(process, start, limit)
+        from binary import tso
+        search = tso.Search(process, start, limit)
     else:
         from binary import promising
-        search = promising.of(process, start, limit)
+        search = promising.search_for(process, start, limit)
     try:
         outcomes, failure = search.run(), None
     except Failure as e:
@@ -129,7 +130,7 @@ def run_test(program, test, limit):
     if failure:
         failure = demangled(failure)
         print(f"FAIL  {test}  {failure}  ({size})")
-        print_trace(process, search.path(), {t: [rip, *search.callers(stack)] for t, rip, stack in search.here})
+        print_trace(process, search.path(), search.where_failed())
     elif not search.complete and not outcomes: print(f"INCOMPLETE  {test}  no execution ended  ({size})")
     else: print(f"PASS  {test}  {f'every execution on {NAMES[process.machine]}' if search.complete else f'not exhaustive: {search.why}'}  ({size})")
     if not failure:

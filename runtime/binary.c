@@ -20,12 +20,12 @@ void __adbg_register_test(const char *name, void (*fn)(void)) {
   tests[ntests++] = (struct test){name, fn};
 }
 
-// The emulator acts at the first instruction of these (binary/models.py).
+// The emulator acts at the first instruction of these (binary/tso_models.py).
 __attribute__((noinline)) void __adbg_assert_fail(const char *msg, const char *src) { __asm__ volatile("" ::"r"(msg), "r"(src)); }
 __attribute__((noinline)) void __adbg_reachable(const char *name, int hit, const char *src) { __asm__ volatile("" ::"r"(name), "r"(hit), "r"(src)); }
 __attribute__((noinline)) void __adbg_observe(const char *name, long long v) { __asm__ volatile("" ::"r"(name), "r"(v)); }
 
-// Glibc uses no atomic operations until the first thread starts. On x86, binary/models.py changes that.
+// Glibc uses no atomic operations until the first thread starts. On x86, binary/tso_models.py changes that.
 #ifndef __x86_64__
 static void *nothing(void *p) { return p; }
 static void start_a_thread(void) {

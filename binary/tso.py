@@ -11,11 +11,10 @@ A word is shared if one thread writes it, another uses it, and no thread start o
 with no shared words, and begins again whenever it finds a new one."""
 import collections, hashlib, itertools, marshal, struct, time
 
-from . import models
+from . import tso_models
 from .clocks import before, merged, passed
-from .emulator import DONE, R, Emulator, words
-from .layout import MAX_THREADS, STACK, STACKS, Failure, Step
-from .process import NoVerdict
+from .layout import MAX_THREADS, STACK, STACKS, Failure, NoVerdict, OutOfTime, Step
+from .x86 import DONE, R, Emulator, words
 
 # buffer: ((address, bytes, address of the instruction), ...), the oldest store first.
 # pending: the shared words that the next load reads, if they are several. Each is loaded on its own.
@@ -30,18 +29,20 @@ MAX_PRIVATE = 20_000_000  # instructions without a stop
 
 
 class NewSharedWord(Exception):
-    pass
-
-
-class OutOfTime(Exception):
-    pass
+    """An access shows that a word is shared. The search must start again, since it took earlier accesses to it for private ones."""
 
 
 class Search:
+    """The search for one test. run() does it. It goes depth first: enter() goes to a state, moves() lists the steps from there, and take()
+    makes one. Between two such steps, advance() runs a thread as far as nothing that it does matters to others.
+    threads, freed, log: as in State, for the current one. The emulator has its memory. created: threads that must run to their first step.
+    reached: {ADBG_REACHABLE: whether an execution got there}.
+    parents: {state: (the one before it, the Step)}, for the trace. sources: {state: all that lead to it}, for check_progress()."""
+
     def __init__(self, process, start_time, limit):
         self.process, self.emulator, self.deadline = process, Emulator(process), start_time + limit
         self.shared, self.accesses = set(), collections.defaultdict(set)  # {word: {(thread, its clock, whether it writes)}}
-        self.models = {a: m for n, m in models.FUNCTIONS.items() for a in process.symbols.get(n, [])}
+        self.models = {a: m for n, m in tso_models.FUNCTIONS.items() for a in process.symbols.get(n, [])}
         self.threads, self.freed, self.log, self.created, self.reached = [], {}, (), [], {}
         self.here = []  # (thread, address of its next instruction, of its stack) for the threads that a failure is about
 
@@ -116,17 +117,17 @@ class Search:
             rip = e.get_regs()[0]
             if rip == DONE: break
             model, self.here = self.models.get(rip), [(t, rip, e.get_regs()[R["rsp"]])]
-            kind, text, length, n = ("model", model.name, 0, 1) if model else e.instruction(rip)
+            kind, text, _, n = ("model", model.name, 0, 1) if model else e.instruction(rip)
             if kind == "unknown": raise NoVerdict(f"the test runs {text}")
             if kind == "trap": raise Failure("trap instruction")
             if kind == "local": e.run(rip, n, ())
             elif kind == "syscall" or kind == "model" and model.at_once:
                 if not first and not (model and not self.threads[t].buffer and model.at_once(self, self.settled(t))): break
-                if first: event = self.step = Step(t, model.name if model else models.syscall_name(e.get_regs()), rip, (), ())
+                if first: event = self.step = Step(t, model.name if model else tso_models.syscall_name(e.get_regs()), rip, (), ())
                 regs = e.get_regs()
                 self.threads[t] = self.threads[t]._replace(regs=regs)
                 if model: result = model.act(self, t, *(regs[R[r]] for r in ("rdi", "rsi", "rdx", "rcx")))
-                else: result = models.syscall(self, t, regs, woken)
+                else: result = tso_models.syscall(self, t, regs, woken)
                 if result is None: return event
                 e.set_regs(self.leave(t, regs, result) if model else returned(regs, result))
             elif kind == "model":
@@ -224,7 +225,7 @@ class Search:
             kind = "model" if model else self.emulator.instruction(th.regs[0])[0]
             if kind != "memory" and th.buffer: continue
             if model and not model.enabled(self, t): continue
-            waiters = models.futex_waiters(self, th.regs) if kind == "syscall" else None
+            waiters = tso_models.futex_waiters(self, th.regs) if kind == "syscall" else None
             if waiters:
                 for chosen in itertools.combinations(*waiters): yield t, "run", chosen
             elif len(th.pending) - len(th.latched) > 1:
@@ -250,7 +251,7 @@ class Search:
             self.threads[t] = th._replace(latched=th.latched + ((argument, value),))
         elif what in ("wake", "timeout"):
             self.step = Step(t, what, th.regs[0], (), ())
-            self.wake(t, 0 if what == "wake" else models.TIMED_OUT)
+            self.wake(t, 0 if what == "wake" else tso_models.TIMED_OUT)
         else: self.advance(t, True, argument)
         return self.step, self.state()
 
@@ -325,6 +326,10 @@ class Search:
         self.last = doomed[-1 if never else 0]
         self.step, self.here = None, [(t, rip, 0) for t, rip, _ in self.positions[self.last]]
         raise Failure("livelock: no execution ends" if never else "livelock: from here the test never ends")
+
+    def where_failed(self):
+        """{thread: its position in the code and those of its callers}, for the threads that the failure is about."""
+        return {t: [rip, *self.callers(stack)] for t, rip, stack in self.here}
 
     def callers(self, stack):
         """Addresses in the functions that called the code which now runs with the stack pointer `stack`, or 0. They are what

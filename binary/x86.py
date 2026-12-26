@@ -9,8 +9,7 @@ from unicorn import UC_ARCH_X86, UC_HOOK_MEM_INVALID, UC_HOOK_MEM_READ, UC_HOOK_
 from unicorn import unicorn_const as uc_const, x86_const as ux
 from unicorn.unicorn_py3.unicorn import uclib
 
-from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS, STUB, Failure
-from .process import NoVerdict
+from .layout import BLOCK, BLOCKS, HEAP, HEAPS, MAX_THREADS, STACK, STACKS, STUB, Failure, NoVerdict
 
 DONE = STUB + 15                         # a thread that gets here has ended
 
@@ -31,6 +30,9 @@ def words(address, n):
 
 
 class Emulator:
+    """Unicorn with the memory of a copied process. `mem` is what differs from it, so that a state is small. The search puts in the memory
+    and registers of a state, and runs instructions from there. run() leaves memory as it was, and write() changes it."""
+
     def __init__(self, process):
         self.uc = uc = Uc(UC_ARCH_X86, UC_MODE_64)
         uc.ctl_set_cpu_model(ux.UC_CPU_X86_EPYC_ROME)

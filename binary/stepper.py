@@ -3,8 +3,7 @@ import operator
 
 from unicorn import UC_HOOK_MEM_INVALID, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UcError
 
-from .layout import Failure
-from .process import NoVerdict
+from .layout import Failure, NoVerdict
 
 PLAIN, WEAK, STRONG = 0, 1, 2  # how an access orders: not, as LDAPR, as LDAR and STLR
 
@@ -80,7 +79,7 @@ class Emulator:
             self.decoded[pc] = i
         return i
 
-    def start(self, i, regs, seen=(), restore=False):
+    def execute(self, i, regs, seen=(), restore=False):
         """Runs instruction i once, with the bytes `seen` in memory: [(address, bytes)]. Fills self.reads and self.writes, and
         leaves memory as it was. restore: sets all registers, also those that it does not read."""
         uc = self.uc
@@ -101,7 +100,7 @@ class Emulator:
         key = i.base(regs)
         found = i.places.get(key)
         if found is None:
-            self.start(i, regs)
+            self.execute(i, regs)
             found = i.places[key] = tuple(parts(self.reads)), tuple(parts([(a, len(d)) for a, d in self.writes]))
         return found
 
@@ -113,7 +112,7 @@ class Emulator:
             if i.compute: found = tuple((r, i.compute(*(regs[x] for x in i.reads))) for r in i.writes), (), i.next
             else:
                 if not i.checked: self.check(i, regs, seen)
-                self.start(i, regs, seen)
+                self.execute(i, regs, seen)
                 found = tuple((r, self.uc.reg_read(self.ids[r])) for r in i.writes), tuple(self.writes), i.next if i.instead else self.uc.reg_read(self.pc)
             i.effects[key] = found
         return found
@@ -129,9 +128,9 @@ class Emulator:
         for registers, before in self.fillings:
             uc.context_restore(registers)
             for r in self.unsaved: uc.reg_write(self.ids[r], before[r])
-            try: self.start(i, regs, seen)
+            try: self.execute(i, regs, seen)
             except Failure:
-                self.start(i, regs, seen, restore=True)  # fails too, if the program is wrong
+                self.execute(i, regs, seen, restore=True)  # fails too, if the program is wrong
                 raise NoVerdict(f"the emulator does not know all registers that `{i.text}` reads")
             after = uc.reg_read_batch(self.ids)
             if any(before[r] != after[r] for r in range(len(self.ids)) if r not in i.reads and r not in i.writes):

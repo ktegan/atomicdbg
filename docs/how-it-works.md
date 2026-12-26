@@ -33,7 +33,8 @@ Stack slots whose address never escapes are skipped. Helper functions from
 Threads run one at a time. Before each visible operation, the scheduler
 chooses which thread runs next.
 
-The runtime is linked into the test, but it has its own heap and its own copies
+The runtime is linked into the test. It must not run the test's instrumented code
+itself. So it has its own names for `malloc` and `operator new`, and its own copies
 of the C++ library's inline functions. `runtime/hide.sh` renames them.
 
 ### Loads
@@ -422,12 +423,14 @@ The two processors differ in a few rules:
 | `binary/process.py` | copies the stopped process, and reads its symbols |
 | `binary/library.py` | the heap, the test's macros, and what ends a test |
 | `binary/layout.py` | the addresses of stacks and heaps, and the steps of a trace |
-| `binary/emulator.py` | x86: runs instructions in Unicorn, and reports their memory accesses |
-| `binary/models.py` | x86: threads and system calls |
-| `binary/search.py` | x86: the store buffers and the search |
+| `binary/x86.py` | x86: runs instructions in Unicorn, and reports their memory accesses |
+| `binary/tso_models.py` | x86: threads and system calls |
+| `binary/tso.py` | x86: the store buffers and the search |
 | `binary/stepper.py` | ARM64 and RISC-V: runs one instruction in Unicorn |
 | `binary/arm64.py`, `binary/riscv64.py` | which registers an instruction uses, and how it orders memory |
 | `binary/weak_models.py` | ARM64 and RISC-V: threads and system calls |
-| `binary/promising.py` | ARM64 and RISC-V: the memory model and the search |
+| `binary/weak_state.py` | ARM64 and RISC-V: the state of a thread |
+| `binary/weak_memory.py` | ARM64 and RISC-V: runs a thread by the rules of the memory model |
+| `binary/promising.py` | ARM64 and RISC-V: the search, and an overview of the model |
 | `binary/clocks.py` | vector clocks, and views as sets of writes |
 | `driver/binary.py` | builds the tests, and prints the results |

@@ -5,13 +5,13 @@ A model is called with the search and the number of the thread, whose registers 
 import dataclasses, struct, typing
 
 from . import library
-from .emulator import DONE, R
-from .layout import HEAP, HEAPS, MAX_THREADS, Failure
-from .process import NoVerdict
+from .layout import HEAP, HEAPS, MAX_THREADS, Failure, NoVerdict
+from .x86 import DONE, R
 
 
 @dataclasses.dataclass
 class Model:
+    """What replaces a function. act: runs it for a thread, with its arguments, and returns its result. enabled: whether it can run now."""
     name: str
     act: typing.Callable
     # Set for a model that needs an empty store buffer. It tells whether the model can run at once: other threads then see no

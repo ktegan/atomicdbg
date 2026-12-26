@@ -1,4 +1,4 @@
-"""Where the emulator puts what the threads of a test use. The failure of a test and the steps to it."""
+"""What all parts of adbg binary share: where the emulator puts what threads use, a step of a trace, and how a check can end."""
 import collections
 
 MAX_THREADS = 32
@@ -15,3 +15,11 @@ Step = collections.namedtuple("Step", "thread what rip reads writes over", defau
 
 class Failure(Exception):
     """The test fails."""
+
+
+class NoVerdict(Exception):
+    """The program does something that is not modelled."""
+
+
+class OutOfTime(Exception):
+    """The time limit is over."""

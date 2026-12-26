@@ -13,7 +13,7 @@ def run(plain):
                 self.racy.update(range(a,a+n)); raise promising.Restart
             return keep[0](self,th,a,n,w)
         S.share=share; S.needed=lambda *a: True; S.dead=lambda *a: False
-    s=promising.of(Process(sys.argv[1],sys.argv[2]),time.time(),float(sys.argv[3]))
+    s=promising.search_for(Process(sys.argv[1],sys.argv[2]),time.time(),float(sys.argv[3]))
     try: r=set(s.run())
     except Failure as f: r=str(f)
     return r,s.complete,s.orders
