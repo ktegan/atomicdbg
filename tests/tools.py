@@ -535,15 +535,24 @@ def strengthen_cases():
             "macro_orders": [fence % "release" + ";", fence % "acquire" + ";"],
             "exchanges": ["both([&] { x.exchange(1, memory_order_seq_cst); r = y.load(memory_order_seq_cst); },",
                           "[&] { y.exchange(1, memory_order_seq_cst); s = x.load(memory_order_seq_cst); });"],
-            "correct": None, "store_buffering": None}
-    bad = []
-    for test, lines in want.items():
+            "store_buffering": ["both([&] { x.store(1, memory_order_seq_cst); r = y.load(memory_order_seq_cst); },",
+                                "[&] { y.store(1, memory_order_seq_cst); s = x.load(memory_order_seq_cst); });"],
+            "store_buffering_macros": [f"both([&] {{ x.store(1, REL); {fence % 'seq_cst'}; r = y.load(ACQ); }},",
+                                       f"[&] {{ y.store(1, REL); {fence % 'seq_cst'}; s = x.load(ACQ); }});"],
+            "correct": None, "in_a_macro": None, "lost_update": None}
+    says = {"in_a_macro": "stronger orders can help, but in places that", "lost_update": "no memory order can fix this"}
+    costly = "store_buffering", "store_buffering_macros"
+    old = f.read_text().splitlines()
+
+    def wrong(test):
+        """What is wrong with the result for a test, or ""."""
         rc, out = adbg("strengthen", f, "--test", test)
         m = re.search(r"^strengthened sources: (.*)$", out, re.M)
-        old = f.read_text().splitlines()
         changed = [l.strip() for l in pathlib.Path(m[1], f.name).read_text().splitlines() if l not in old] if m else None
-        if changed != lines or rc != (test == "store_buffering"): bad.append(f"{test}: {changed}\n{out}")
-        elif m and adbg("check", pathlib.Path(m[1], f.name), "--test", test, "--model", "aarch64")[0]: bad.append(f"{test}: the result fails")
+        if changed != want[test] or rc != (test in says) or says.get(test, "") not in out or ("costs a barrier on x86" in out) != (test in costly): return f"{test}: {changed}\n{out}"
+        if m and adbg("check", pathlib.Path(m[1], f.name), "--test", test, "--model", "aarch64")[0]: return f"{test}: the result fails"
+        return ""
+    with concurrent.futures.ThreadPoolExecutor(4) as pool: bad = list(filter(None, pool.map(wrong, want)))
     return not bad, "\n".join(bad)
 
 

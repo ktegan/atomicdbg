@@ -1,9 +1,9 @@
-"""adbg strengthen: finds changes that cost nothing on x86 and make the tests pass on weaker hardware."""
+"""adbg strengthen: finds stronger orders and fences with which the tests pass, first those that are free on x86."""
 import contextlib, dataclasses, io, pathlib, platform, re, tempfile
 
 from driver import binary
 from driver.toolchain import Compiler, build_tool, is_c, is_source, usage
-from driver.variants import BARRIER, STRENGTH, Site, Sources, Tests, code_change, find_sites, listing, write
+from driver.variants import STRENGTH, Site, Sources, Tests, code_change, find_sites, listing, write
 
 # The orders that need no other instruction on x86 than relaxed does, weakest first.
 FREE = {"load": ["acquire", "seq_cst"], "store": ["release"], "rmw": ["acq_rel", "seq_cst"], "fence": ["acq_rel"]}
@@ -12,10 +12,17 @@ FREE = {"load": ["acquire", "seq_cst"], "store": ["release"], "rmw": ["acq_rel",
 PLACES = {"load": [("acquire", "before")], "store": [("release", "after")], "fence": [],
           "rmw": [("acquire", "before"), ("release", "after")]}
 
+# The same for the changes that cost a barrier on x86: a seq_cst store or fence.
+COSTLY = {"store": ["seq_cst"], "fence": ["seq_cst"]}
+COSTLY_PLACES = {"load": [("seq_cst", "before")], "store": [("seq_cst", "after")]}
+
+# The processor that a hardware model stands for.
+PROCESSOR = {"aarch64": "aarch64", "arm64": "aarch64", "riscv": "riscv64"}
+
 
 @dataclasses.dataclass(frozen=True)
 class Fence:
-    """A new acquire or release fence before or after an operation. x86 needs no instruction for it."""
+    """A new fence before or after an operation."""
     site: Site
     order: str
     place: str      # before or after
@@ -49,17 +56,32 @@ def fence(site, order, place, text):
     return Fence(site, order, place, ((at, 0, new),))
 
 
-def candidates(sites, sources):
-    """The changes to try, as (Site or Fence, order): first those to avoid."""
-    raises = [(s, o) for s in sites if s.editable for o in FREE[s.kind] if STRENGTH[o] > STRENGTH[s.order]]
-    fences = {}
+def raises(sites, orders):
+    """The stronger orders to try, as (Site, order)."""
+    return [(s, o) for s in sites if s.editable for o in orders.get(s.kind, ()) if STRENGTH[o] > STRENGTH[s.order]]
+
+
+def fences(sites, sources, places):
+    """The new fences to try, as (Fence, order)."""
+    found = {}
     for s in sites:
+        around = places.get(s.kind, [])
         # What a stronger order of the operation cannot do, and also what it can if its order cannot be changed.
-        places = PLACES[s.kind]
-        if not s.editable and not s.implicit: places = places + [(order, "before" if at == "after" else "after") for order, at in places]
-        for order, place in places:
-            if f := fence(s, order, place, sources.texts[s.file]): fences.setdefault((f.file, f.changes), (f, order))
-    return [r for r in raises if r[1] == "seq_cst"] + list(fences.values()) + [r for r in raises if r[1] != "seq_cst"]
+        if not s.editable and not s.implicit: around = around + [(order, "before" if at == "after" else "after") for order, at in around]
+        for order, place in around:
+            if f := fence(s, order, place, sources.texts[s.file]): found.setdefault((f.file, f.changes), (f, order))
+    return list(found.values())
+
+
+def free_changes(sites, sources):
+    """The changes that are free on x86: first those to avoid."""
+    stronger = raises(sites, FREE)
+    return [r for r in stronger if r[1] == "seq_cst"] + fences(sites, sources, PLACES) + [r for r in stronger if r[1] != "seq_cst"]
+
+
+def costly_changes(sites, sources):
+    """The changes that cost a barrier on x86: first those to avoid."""
+    return fences(sites, sources, COSTLY_PLACES) + raises(sites, COSTLY)
 
 
 def combined(changes):
@@ -87,18 +109,28 @@ def one_sided(changes, passes):
     return changes
 
 
-def on_x86(sources, compiler, args):
-    """Checks the compiled tests with adbg binary. Returns ("pass", "fail" or why they are not checked, the output)."""
+def check_compiled(sources, compiler, args, target=None):
+    """Checks the compiled tests with adbg binary, for x86 or another processor.
+    Returns ("pass", "fail" or why they are not checked, the output)."""
     if why := binary.unavailable(): return why, ""
     with tempfile.TemporaryDirectory(dir=sources.work) as tmp, contextlib.redirect_stdout(io.StringIO()) as out:
         try:
-            program = binary.build(sources.files, compiler, "-O2", tmp)
-        except SystemExit:
-            return "it does not build without atomicdbg; see the messages above", ""
-        results = binary.run_tests(program, args.test, 60)
+            results = binary.run_tests(binary.build(sources.files, compiler, "-O2", tmp, target), args.test, 60)
+        except SystemExit as e:
+            return str(e).removeprefix("adbg: "), ""
     if any(r["result"] == "fail" for r in results): return "fail", out.getvalue()
     missing = [f"{r['test']}: {r['message'] or 'not exhaustive'}" for r in results if not r["complete"]]
     return "; ".join(missing) or "pass", out.getvalue()
+
+
+def cost(sources, changes, target):
+    """How the changes alter the code for a processor, or None if it cannot be compiled for that one here."""
+    flags = binary.cross(target)[0] if target else []
+    try:
+        with contextlib.redirect_stderr(io.StringIO()): before, after = (sources.machine_code(c, *flags) for c in ({}, changes))
+    except SystemExit:
+        return None
+    return code_change(before, after) or "no change"
 
 
 def strengthen(args):
@@ -118,22 +150,23 @@ def strengthen_in(work, args):
     listing(sites, lambda s: not s.implicit and not s.editable, "take their order from a macro, constant or parameter; these orders stay as they are")
     sources = Sources(files, targets, compiler, work)
     tests = Tests(sources, args)
-    x86, out = on_x86(sources, compiler, args)
-    if x86 == "fail":
-        print("the compiled tests fail on x86; fix that first:\n" + out)
-        return 1
-    print("x86: " + ("the compiled tests pass, over every execution" if x86 == "pass" else f"not checked ({x86})"))
+    x86, x86_out = check_compiled(sources, compiler, args)
+    print("x86: " + {"pass": "the compiled tests pass, over every execution", "fail": "the compiled tests fail"}.get(x86, f"not checked ({x86})"))
     ok, out = tests.run({})
     if ok:
-        print(f"--model {args.model}: the tests pass already")
-        return 0
+        print(f"--model {args.model}: the tests pass already" + (f". Only the compiled tests fail:\n{x86_out}" if x86 == "fail" else ""))
+        return x86 == "fail"
     if not re.search(r"^FAIL", out, re.M):
         print(f"--model {args.model}: the tests do not fail, but the search did not finish:\n" + out)
         return 1
     print(f"--model {args.model}: the tests fail")
+    ok, out = tests.run({}, "--all-seq-cst")
+    if not ok and re.search(r"^FAIL", out, re.M):
+        print("They also fail when every atomic operation is seq_cst. So no memory order can fix this:\n" + out)
+        return 1
 
-    all_changes = candidates(sites, sources)
-    if not all_changes:
+    free, costly = free_changes(sites, sources), costly_changes(sites, sources)
+    if not free + costly:
         print("There is nothing to change in " + ", ".join(t.name for t in targets) + ". --target FILE names the file with the algorithm.")
         return 1
     runs = 0
@@ -143,35 +176,43 @@ def strengthen_in(work, args):
         runs += 1
         return tests.passes(combined(changes))
     tests.allowed = None
-    ok, out = tests.run(combined(all_changes))
-    if not ok:
-        print(f"With all {len(all_changes)} changes that are free on x86 they do not pass either:\n{out}\n"
-              "So the algorithm needs a seq_cst store or fence, a change in another file, or a stronger order in one of the operations "
-              "listed above, or it is wrong.")
-        return 1
+    all_changes = free
+    if not passes(free):
+        print("The changes that are free on x86 are not enough")
+        all_changes = costly + free
+        ok, out = tests.run(combined(all_changes))
+        if not ok:
+            print(f"With all {len(all_changes)} stronger orders and fences that are possible here the tests do not pass either:\n{out}\n"
+                  "They do not fail when every atomic operation is seq_cst. So stronger orders can help, but in places that this command "
+                  "cannot change: another file (--target), a macro, or an order that a constant or parameter chooses. Change those by hand.")
+            return 1
     changes = one_sided(needed(all_changes, [], passes), passes)
     chosen = combined(changes)
+    tests.limits.clear()
     if not tests.passes(chosen):  # a stronger order made a test fail
         print("no set of changes was found")
         return 1
 
-    print(f"\nThe tests pass with {'this change' if len(chosen) == 1 else f'these {len(chosen)} changes'} (found in {runs + 2} runs):")
+    print(f"\nThe tests pass with {'this change' if len(chosen) == 1 else f'these {len(chosen)} changes'} (found in {runs} runs):")
     for what, order in sorted(chosen.items(), key=lambda c: (str(c[0].file), position(c[0]))):
         site = what.site if isinstance(what, Fence) else what
         how = (f"new {order} fence {what.place} the {site.kind}" if isinstance(what, Fence)
                else f"{site.kind} {site.order} -> {order}")
-        print(f"  {site.place:<22} {how:<38}  {site.text[:60]}")
+        print(f"  {site.place:<22} {how:<38}  {site.text[:60]}" + ("  (costs a barrier on x86)" if (what, order) in costly else ""))
     if tests.limits: print("They pass within these limits: " + "; ".join(tests.limits.values()) + ".")
 
-    before, after = sources.machine_code({}), sources.machine_code(chosen)
-    cost = sum(bool(BARRIER.match(l)) for l in after) - sum(bool(BARRIER.match(l)) for l in before)
-    print(f"\nCompiled code on this machine (x86_64, clang -O2): {code_change(before, after) or 'no change'}"
-          + (f"; {cost} more instructions that order memory" if cost > 0 else ""))
-    x86, out = on_x86(sources, sources.with_changes(chosen), args)
-    if x86 == "fail":
-        print("the changed tests fail on x86; nothing is written:\n" + out)
-        return 1
-    print("x86: " + ("the changed tests pass, over every execution" if x86 == "pass" else f"the changed tests are not checked ({x86})"))
+    print("\nWhat they change in the compiled code (clang -O2):")
+    compiled = {None: "x86", "aarch64": "ARM64", "riscv64": "RISC-V"}
+    for target, name in list(compiled.items()):
+        if not (change := cost(sources, chosen, target)): del compiled[target]
+        print(f"  {name:<7} {change or 'not compiled: its C++ library is missing here, or the code is for another processor'}")
+    for target, name in compiled.items():
+        if target not in (None, PROCESSOR.get(args.model)): continue
+        result, out = check_compiled(sources, sources.with_changes(chosen), args, target)
+        if result == "fail":
+            print(f"the changed tests fail on {name}; nothing is written:\n{out}")
+            return 1
+        print(f"{name}: the changed tests " + ("pass, over every execution" if result == "pass" else f"are not checked ({result})"))
     print("\nNote: only behaviour exercised by the tests is checked. Other sets of changes may work too.")
     return write(sources, chosen, targets, args.write, "strengthened")
 

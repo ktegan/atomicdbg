@@ -167,9 +167,14 @@ void freeMemory(uintptr_t a, uint64_t n, const char *src) {
 // The end of the --granule unit that holds b, or `end` if that is before it.
 static uintptr_t granuleEnd(uintptr_t b, uintptr_t end) { return std::min<uintptr_t>((b | (O.racyGranule - 1)) + 1, end); }
 
+static void orderRacy(const char *src) {
+  if (O.allSeqCst) atomicFence(SeqCst, src);
+}
+
 void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
   hbPre(src);
   for (uintptr_t b = a, e; b < a + n; b = e) {
+    orderRacy(src);
     sched(NtStores::Stay);
     e = granuleEnd(b, a + n);
     Loc &L = racyUnit(b, e);
@@ -185,6 +190,7 @@ void racyRead(uintptr_t a, uint64_t n, uint8_t *out, const char *src) {
     fromVal(v.data(), readLoc(L, Relaxed, use, src), L.size);
     memcpy(out + (b - a), v.data() + use.span.lo, e - b);
   }
+  orderRacy(src);
   hbPost(src);
 }
 
@@ -199,6 +205,7 @@ void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src, bool
   string &= !O.ntPlain;
   Thread &t = *self;
   for (uintptr_t b = a, e; b < a + n; b = e) {
+    orderRacy(src);
     t.strOpen = string && b != a; // the first point ends an earlier operation's window
     sched(NtStores::Stay);
     e = granuleEnd(b, a + n);
@@ -215,6 +222,7 @@ void racyWrite(uintptr_t a, uint64_t n, const uint8_t *in, const char *src, bool
     opDone();
   }
   t.strOpen = false;
+  orderRacy(src);
   hbPost(src);
 }
 

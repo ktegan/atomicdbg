@@ -80,11 +80,43 @@ ADBG_TEST(correct) {
   ADBG_ASSERT(x == 2);
 }
 
-// Fails on x86 too.
+// Fails on x86 too: the stores need seq_cst, which costs a barrier there.
 ADBG_TEST(store_buffering) {
   atomic<int> x{0}, y{0};
   int r = 0, s = 0;
   both([&] { x.store(1, memory_order_release); r = y.load(memory_order_acquire); },
        [&] { y.store(1, memory_order_release); s = x.load(memory_order_acquire); });
   ADBG_ASSERT(r || s);
+}
+
+// The same with orders that cannot be changed: only fences can help.
+#define ACQ memory_order_acquire
+#define REL memory_order_release
+ADBG_TEST(store_buffering_macros) {
+  atomic<int> x{0}, y{0};
+  int r = 0, s = 0;
+  both([&] { x.store(1, REL); r = y.load(ACQ); },
+       [&] { y.store(1, REL); s = x.load(ACQ); });
+  ADBG_ASSERT(r || s);
+}
+
+// The order is in a macro with the operation, which is not changed.
+#define PUBLISH(flag) flag.store(1, memory_order_relaxed)
+ADBG_TEST(in_a_macro) {
+  int data = 0;
+  atomic<int> flag{0};
+  both([&] {
+    data = 1;
+    PUBLISH(flag);
+  }, [&] {
+    if (flag.load(memory_order_acquire)) ADBG_ASSERT(data == 1);
+  });
+}
+
+// No order helps: both threads may read 0.
+ADBG_TEST(lost_update) {
+  atomic<int> x{0};
+  auto add = [&] { x.store(x.load(memory_order_relaxed) + 1, memory_order_relaxed); };
+  both(add, add);
+  ADBG_ASSERT(x == 2);
 }

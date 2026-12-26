@@ -89,6 +89,7 @@ const std::map<std::string, Option> kOptions = {
     {"--model", {readModel}},
     {"--ignore", {readIgnore}},
     {"--hb", {[](Args &a) { O.hbA = a.str(), O.hbB = a.str(); }}},
+    {"--all-seq-cst", {[](Args &) { O.allSeqCst = true; }}}, // for adbg strengthen
     {"--granule", {[](Args &a) { O.racyGranule = a.num(1); }}},
     {"--no-promise-analysis", {[](Args &) { O.promiseAnalysis = false; }}},
     {"--fail-if-not-safe", {[](Args &) { O.failIfNotSafe = true; }}},

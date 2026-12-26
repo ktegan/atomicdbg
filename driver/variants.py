@@ -90,15 +90,15 @@ class Sources:
         self.written += 1
         return dataclasses.replace(self.compiler, overlay=Overlay(contents, self.work / f"overlay{self.written}"))
 
-    def machine_code(self, changes):
-        """This machine's assembly lines for the test sources at -O2."""
+    def machine_code(self, changes, *flags):
+        """The assembly lines for the test sources at -O2, on this machine unless the flags name another."""
         compiler = self.with_changes(changes)
         def compile(f):
             # Racy scopes are marks for the checker: here they do nothing.
             unit = self.work / f"cost{self.files.index(f)}{f.suffix}"
             unit.write_text(f'#include "{f}"\n' + ("" if is_c(f) else 'extern "C" ') + "void __adbg_racy(int enter) { (void)enter; }\n")
-            run([*compiler.command(unit, "-DATOMICDBG"), "-w", "-O2", "-S", "-o", f"{unit}.s"])
-            return [l for l in pathlib.Path(f"{unit}.s").read_text().splitlines() if not l.startswith("\t#")]
+            run([*compiler.command(unit, "-DATOMICDBG", *flags), "-w", "-O2", "-S", "-o", f"{unit}.s"])
+            return [l for l in pathlib.Path(f"{unit}.s").read_text().splitlines() if not l.startswith(("\t#", "\t//"))]
         return sum(parallel(compile, [f for f in self.files if is_source(f)]), [])
 
 
@@ -140,7 +140,11 @@ class Tests:
 def code_change(a, b):
     """How the instructions of b differ from those of a; "" if the code is the same."""
     if a == b: return ""
-    count = lambda code: collections.Counter(w[0] for l in code if l[:1] == "\t" and (w := l.split()) and w[0][0] not in ".#/@")
+
+    def name(words):
+        """The instruction, with what makes a barrier or a call of an atomic function stronger."""
+        return " ".join(words[:3]) if words[0] in ("dmb", "fence") or words[1:] and words[1].startswith("__aarch64_") else words[0]
+    count = lambda code: collections.Counter(name(w) for l in code if l[:1] == "\t" and (w := l.split()) and w[0][0] not in ".#/@")
     x, y = count(a), count(b)
     parts = [f"{n:+} {op}" for op in sorted(x | y) if (n := y[op] - x[op])]
     return ", ".join(parts[:6]) + (", ..." if len(parts) > 6 else "") if parts else "same instructions in another order"

@@ -17,6 +17,9 @@
 
 namespace adbg {
 
+// The order that an operation gets.
+static int effective(int order) { return O.allSeqCst ? SeqCst : order; }
+
 // What an access reads: write w, or if that is -1 a promised value.
 struct ReadChoice {
   int w;
@@ -66,6 +69,7 @@ uint64_t readLoc(Loc &L, int order, const ReadUse &use, const char *src) {
 }
 
 void atomicLoad(void *p, uint64_t n, int order, int verdict, void *out, const char *src, int atLeast) {
+  order = effective(order);
   uintptr_t a = (uintptr_t)p;
   ntBefore(a, n);
   sched(NtStores::Stay);
@@ -81,6 +85,7 @@ void atomicLoad(void *p, uint64_t n, int order, int verdict, void *out, const ch
 }
 
 void atomicStore(void *p, uint64_t n, int order, const void *in, const char *src) {
+  order = effective(order);
   uintptr_t a = (uintptr_t)p;
   if (order != SeqCst) ntBefore(a, n); // x86: seq_cst stores are XCHG
   sched(order == SeqCst ? NtStores::Land : NtStores::Stay);
@@ -120,6 +125,7 @@ uint64_t rmwApply(int op, uint64_t old, uint64_t v, int n) {
 }
 
 void atomicRmw(void *p, uint64_t n, int op, int order, int verdict, const void *in, void *out, const char *src) {
+  order = effective(order);
   uintptr_t a = (uintptr_t)p;
   uint64_t v = toVal(in, n);
   sched();
@@ -139,6 +145,7 @@ void atomicRmw(void *p, uint64_t n, int op, int order, int verdict, const void *
 
 bool atomicCas(void *p, uint64_t n, int succOrder, int failOrder, bool weak, int verdict, const void *expected, const void *desired,
                       void *out, const char *src) {
+  succOrder = effective(succOrder), failOrder = effective(failOrder);
   uintptr_t a = (uintptr_t)p;
   uint64_t e = toVal(expected, n), d = toVal(desired, n);
   sched();
@@ -164,6 +171,7 @@ bool atomicCas(void *p, uint64_t n, int succOrder, int failOrder, bool weak, int
 }
 
 void atomicFence(int order, const char *src) {
+  order = effective(order);
   if (order != SeqCst) ntBefore(0, 0);
   sched(order == SeqCst ? NtStores::Land : NtStores::Stay);
   hbPre(src);

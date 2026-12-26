@@ -51,8 +51,8 @@ PASS  publish  2 executions (exhaustive up to 2 preemptions)
 |---|---|
 | [`adbg check`](#adbg-check) | Explores the executions of a test. Reports assertion failures, data races, deadlocks and livelocks |
 | [`adbg explain`](#adbg-explain) | Explains a failure by the standard's rules, and lists changes that prevent it |
-| [`adbg weaken`](#adbg-weaken) | Finds weaker memory orders for which the tests still pass, and shows what each saves on this machine |
-| [`adbg strengthen`](#adbg-strengthen) | Finds stronger orders and fences that cost nothing on x86, and that code which works there needs on AArch64 |
+| [`adbg weaken`](#adbg-weaken) | Makes the code faster: finds weaker memory orders for which the tests still pass, and shows what each saves on this machine |
+| [`adbg strengthen`](#adbg-strengthen) | Makes the code work on more hardware: finds stronger orders and fences with which the tests pass, first those that are free on x86 |
 | [`adbg reorder`](#adbg-reorder) | Shows which memory operations of a function may be reordered, without running it |
 | [`adbg stress`](#adbg-stress) | Runs the tests natively many times. It can show a bug, but not that there is none |
 | [`adbg binary`](#adbg-binary) | Checks the machine code that your compiler made of the tests, on every execution that x86, ARM64 or RISC-V allows |
@@ -181,19 +181,25 @@ difference on this machine. They may still make one on another machine.
 ./adbg strengthen my_test.cpp --target my_queue.h
 ```
 
+It finds stronger orders and fences with which failing tests pass. It prefers
+those that are free on x86.
+
 Some code works on x86 only because x86 orders more than C++ promises. x86
 needs no instruction for acquire, release and most fences, so such code can
-often become portable for free. This command finds the changes:
+often become portable for free:
 
 ```
 x86: the compiled tests pass, over every execution
 --model aarch64: the tests fail
 
-The tests pass with these 2 changes (found in 13 runs):
+The tests pass with these 2 changes (found in 12 runs):
   my_queue.h:34          new release fence after the store       writeCounter.store(n, std::memory_order_release)
   my_queue.h:64          new acquire fence before the load       writeCounter.load(std::memory_order_acquire)
 
-Compiled code on this machine (x86_64, clang -O2): no change
+What they change in the compiled code (clang -O2):
+  x86     no change
+  ARM64   +3 dmb ish, +1 dmb ishld
+  RISC-V  +1 fence r, rw, +3 fence rw, w
 ```
 
 - It first checks the compiled tests on x86, if [`adbg binary`](#adbg-binary)
@@ -203,8 +209,14 @@ Compiled code on this machine (x86_64, clang -O2): no change
   `seq_cst`.
 - `--model` chooses the hardware to support: `aarch64` by default. `--model c++`
   covers all of it.
-- If the free changes are not enough, it says so. The algorithm then needs a
-  `seq_cst` store or fence, or it is wrong.
+- If the free changes are not enough, it also tries `seq_cst` stores and
+  fences. Each costs a barrier on x86, so it removes these first, and marks
+  those that stay. This also repairs code that fails on x86 itself.
+- It also runs the tests with every atomic operation as `seq_cst`. If they
+  still fail, no memory order can fix the code, and it says so.
+- It counts instructions, and does not measure time. One change counts several
+  times if the compiler copied its function to several places. The lines for
+  ARM64 and RISC-V need the [libraries](#adbg-binary) for that processor.
 - Only what the tests cover counts. `--write` changes the sources.
 
 ## `adbg reorder`

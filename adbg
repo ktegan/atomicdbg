@@ -3,11 +3,11 @@
 
   adbg check   FILE...   build an instrumented test binary and explore it
   adbg reorder FILE      show which operations may be reordered within each function
-  adbg weaken  FILE...   find the weakest memory orders for which the tests still pass
-  adbg strengthen FILE...  find changes that cost nothing on x86 and make the tests pass on weaker hardware
+  adbg weaken  FILE...   make the code faster: find the weakest memory orders for which the tests still pass
+  adbg strengthen FILE...  make the code work on more hardware: find stronger orders and fences with which the tests pass
   adbg explain FILE...   explain a failing execution by the C++ rules, and what would forbid it
   adbg stress  FILE...   run the tests natively, optimized, many times on this machine
-  adbg binary  FILE...   check the compiled machine code of the tests, on all executions of x86 or ARM64
+  adbg binary  FILE...   check the compiled machine code of the tests, on all executions of x86, ARM64 or RISC-V
   adbg build             build the tool itself (done automatically when needed)
 
 The core commands print text and can write JSON (--json). Graphical views are
@@ -155,7 +155,7 @@ def main():
     p.add_argument("--json", metavar="FILE", help="write a JSON report")
     add_compile_options(p)
 
-    p = command("weaken", weaken, "find the weakest memory orders that keep the tests passing")
+    p = command("weaken", weaken, "make the code faster: find the weakest memory orders for which the tests still pass")
     p.add_argument("files", nargs="+", help="test file(s)")
     p.add_argument("--target", action="append", help="file whose orders to weaken (default: the test files)")
     p.add_argument("--write", action="store_true",
@@ -163,7 +163,7 @@ def main():
     add_test_options(p)
     add_compile_options(p)
 
-    p = command("strengthen", strengthen, "find changes that cost nothing on x86 and make the tests pass on weaker hardware")
+    p = command("strengthen", strengthen, "make the code work on more hardware: find stronger orders and fences with which the tests pass, first those that are free on x86")
     p.add_argument("files", nargs="+", help="test file(s)")
     p.add_argument("--target", action="append", help="file to change (default: the test files)")
     p.add_argument("--write", action="store_true", help="apply the result to the sources")
