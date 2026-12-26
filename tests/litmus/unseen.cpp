@@ -11,9 +11,6 @@
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
-#ifdef __x86_64__
-#include <immintrin.h>
-#endif
 
 constexpr auto RLX = std::memory_order_relaxed;
 static char text[64];
@@ -92,17 +89,6 @@ ADBG_TEST(map_insert) {
   together([&] { m[3] = 3; }, [&] { sink = m.count(1); });
 }
 #ifdef __x86_64__
-// A gather whose addresses are all in the index vector.
-// expect gather_null: bounded
-// args gather_null: --bound -1
-[[gnu::target("avx2")]] static int gatherNull(int *p) {
-  __m256i at = _mm256_setr_epi64x((long)p, (long)(p + 1), (long)(p + 2), (long)(p + 3));
-  return _mm_cvtsi128_si32(_mm256_i64gather_epi32(nullptr, at, 1));
-}
-ADBG_TEST(gather_null) {
-  static int x[4];
-  together([] { x[3] = 1; }, [] { sink = gatherNull(x); });
-}
 // expect asm_store: bounded
 // args asm_store: --bound -1
 ADBG_TEST(asm_store) {

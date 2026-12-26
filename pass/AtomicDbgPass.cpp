@@ -1,8 +1,9 @@
-// The LLVM pass plugin: inlines the helpers of <atomic>, then instruments the
-// module (Instrumenter.h).
+// The LLVM pass plugin: inlines the helpers of <atomic>, expands vector
+// accesses (VectorAccess.h), then instruments the module (Instrumenter.h).
 
 #include "Instrumenter.h"
 #include "SourceNames.h"
+#include "VectorAccess.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -46,6 +47,7 @@ struct InlineAtomicHelpers : PassInfoMixin<InlineAtomicHelpers> {
 
 struct Instrument : PassInfoMixin<Instrument> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    adbg::expandVectorAccesses(M);
     adbg::instrument(M);
     return PreservedAnalyses::none();
   }

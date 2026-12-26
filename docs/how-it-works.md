@@ -15,6 +15,9 @@ a call into the runtime:
   similar functions
 - plain loads and stores that might reach shared memory, including
   `thread_local` variables whose address escapes
+- x86 gathers, scatters and masked vector loads and stores. Each element is an
+  access of its own, in the order of the elements. Elements that the mask
+  leaves out are not accessed.
 
 `pass/External.cpp` lists what the calls that are not instrumented do. The
 pass reports any other call that gets a pointer to memory other threads may
