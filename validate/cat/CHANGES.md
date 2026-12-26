@@ -3,9 +3,9 @@
 | model | contents | role |
 |---|---|---|
 | herd7's `rc11.cat` | RC11 (Lahav et al., PLDI 2017) | the starting point, unmodified |
-| `cpp20.cat` | `rc11.cat` with change 1, without its no-thin-air axiom (change 3) | upper bound for `--model c++` |
+| `cpp20.cat` | `rc11.cat` with changes 1 and 2, without its no-thin-air axiom (change 4) | upper bound for `--model c++` |
 | `rc11-cpp20.cat` | `cpp20.cat` plus RC11's no-thin-air axiom | must equal `--model rc11` |
-| `cpp20-promising.cat` | `cpp20.cat` plus change 4 | must equal `--model c++` on tests without dependencies |
+| `cpp20-promising.cat` | `cpp20.cat` plus change 5 | must equal `--model c++` on tests without dependencies |
 | `cpp20-promising-ctrl.cat` | `cpp20-promising.cat`, with control dependencies kept | must equal `--model c++` on `gen_corpus.py --deps` |
 | GenMC's `--imm` | IMM, a model of the hardware C++ compiles to (Podkopaev et al., POPL 2019) | lower bound for `--model c++` |
 
@@ -40,10 +40,24 @@ RC11, PS and the IMM paper use the old rule. GenMC uses the new one.
   `rs_store_other_thread`, `rs_release_fence`.
 - It changes no generated test.
 
-## 2. The seq_cst order: RC11's rule, not the wording of C++20
+## 2. The seq_cst order: "strongly happens before" of C++20
 
-    rc11.cat, cpp20.cat  let scb = sb | sbl; hb; sbl | hbl | mo | rb
-    [atomics.order]      let scb = sb | sbl; hb; sbl | hbl | (eco & (A * A))
+    rc11.cat   let scb = sb | sbl; hb; sbl | hbl | mo | rb
+    cpp20.cat  let scb = sb | sb; hb; sb | hbl | mo | rb
+
+**Source:** [intro.races] defines "strongly happens before": A is sequenced
+before B, B happens before C, and C is sequenced before D. The seq_cst order
+keeps it ([atomics.order] p4). In RC11, `sbl` leaves out pairs on one location:
+A and B must access different ones, and so must C and D.
+
+**Effect:** stronger than RC11.
+
+**Tests:** `sc_store_then_store`. No generated test differs.
+
+## 3. The seq_cst order: RC11's rule for coherence, not the wording of C++20
+
+    rc11.cat, cpp20.cat  let scb = ... | hbl | mo | rb
+    [atomics.order]      let scb = ... | hbl | (eco & (A * A))
 
 **Source:** [atomics.order] p3.4 makes coherence-ordered-before transitive.
 Suppose a relaxed store overwrites a seq_cst one, and a seq_cst load sees it.
@@ -66,7 +80,7 @@ forbids IRIW with seq_cst loads and relaxed stores, and RC11 allows it.
   `sc_iriw_fences`, `sc_sb_fences`, `mp_fences`.
 - `gen_corpus.py --early` writes more tests like the first two.
 
-## 3. No axiom against load buffering
+## 4. No axiom against load buffering
 
     rc11.cat   acyclic (sb | rf) as no-thin-air
     cpp20.cat  (none)
@@ -105,7 +119,7 @@ herd7 cannot compute a value that depends on itself, such as
 `y = r + 1 - r`. Its "Never" means nothing on such a test. The expected
 verdict is then `-`, which means not checked.
 
-## 4. Releases are not promised
+## 5. Releases are not promised
 
     let relord = [R]; po; [W & rel] | [R]; po; [F & rel]; po; [W]
     acyclic (relord | rf) as release-not-promised

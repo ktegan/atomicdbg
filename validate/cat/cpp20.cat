@@ -2,9 +2,10 @@ C cpp20
 
 (* The C++20 axioms: herd7's rc11.cat (Lahav et al., PLDI 2017) with a change
  * the standard makes, and without its no-thin-air axiom, which the standard
- * does not have. The seq_cst order is RC11's, as the standard's wording has a
- * mistake (LWG 3941). CHANGES.md explains each difference. The upper
- * bound for atomicdbg --model c++. *)
+ * does not have. The seq_cst order has the standard's "strongly happens
+ * before", but RC11's rule for coherence, as the standard's wording of that has
+ * a mistake (LWG 3941). CHANGES.md explains each difference. The upper bound
+ * for atomicdbg --model c++. *)
 
 include "cos.cat"
 
@@ -19,9 +20,8 @@ let rs = [W & (RLX | REL | ACQ_REL | ACQ | SC)]; (rf; myrmw)*
 let sw = [(REL | ACQ_REL | SC)]; ([F]; sb)?; rs; rf; [R & (RLX | REL | ACQ | ACQ_REL | SC)]; (sb; [F])?; [(ACQ | ACQ_REL | SC)]
 let hb = (sb | sw)+
 
-let sbl = sb \ loc
 let hbl = hb & loc
-let scb = sb | sbl; hb; sbl | hbl | mo | rb
+let scb = sb | sb; hb; sb | hbl | mo | rb
 let pscb = ([SC] | [F & SC]; hb?); scb; ([SC] | hb? ; [F & SC])
 let pscf = [F & SC]; (hb | hb; eco; hb); [F & SC]
 let psc = pscb | pscf
