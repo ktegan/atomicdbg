@@ -18,4 +18,7 @@ uint64_t heapBlockSize(uintptr_t a);
 // address itself depends on the order in which threads allocated.
 uint64_t heapKey(uintptr_t a);
 
+// Whether the runtime sees each malloc: the program does not replace it (alloc.cpp).
+bool ownMalloc();
+
 } // namespace adbg

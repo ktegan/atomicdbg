@@ -49,6 +49,7 @@ void __adbg_unseen(void *callee, void *p, int writes, const char *what, const ch
 // Objects.
 void __adbg_alloc(void *p, uint64_t n);
 void __adbg_free(void *p, const char *src);
+void __adbg_delete(void *p, const char *src); // operator delete, which the program may replace
 void __adbg_at(const char *src); // the place of the synchronisation call that follows
 void __adbg_name(void *p, uint64_t n, const char *name);
 void __adbg_clear();

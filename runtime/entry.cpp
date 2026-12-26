@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <dlfcn.h>
 #include <malloc.h>
 
 using namespace adbg;
@@ -159,7 +160,7 @@ void __adbg_at(const char *src) {
   if (active()) self->lastSrc = src;
 }
 
-void __adbg_free(void *p, const char *src) {
+static void freeBlock(void *p, bool gone, const char *src) {
   if (!instrumented() || !p) return;
   uintptr_t a = (uintptr_t)p;
   size_t n = heapBlockSize(a);
@@ -168,8 +169,19 @@ void __adbg_free(void *p, const char *src) {
   // --graphs: the storage ends here, and a later allocation of it is a new
   // object ([new.delete.dataraces]).
   if (!O.graphs.empty()) logEv({.kind = EvFree, .addr = a, .size = n, .src = src});
-  freeMemory(a, n, src);
+  freeMemory(a, n, gone, src);
   heapFreed(a);
+}
+
+// The memory is gone, unless the program has its own malloc.
+void __adbg_free(void *p, const char *src) { freeBlock(p, ownMalloc(), src); }
+
+// A replaced operator delete may still use the block, or call free.
+void __adbg_delete(void *p, const char *src) {
+  auto replaced = [](const char *f) { return dlsym(RTLD_DEFAULT, f) != dlsym(RTLD_NEXT, f); };
+  static int gone = -1; // not initialized here by a call, which would run __cxa_guard_acquire
+  if (gone < 0) gone = !replaced("_ZdlPv") && !replaced("_ZdaPv");
+  freeBlock(p, gone && ownMalloc(), src);
 }
 
 void __adbg_name(void *p, uint64_t n, const char *name) { nameObject((uintptr_t)p, n, name); }

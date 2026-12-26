@@ -34,6 +34,7 @@ struct Shadow {
     uint32_t clk = 0;
     int32_t ev = 0; // S->nevents then
     const char *src = nullptr;
+    bool gone = false; // a free: no use may follow
   };
   uint32_t threads = 0; // mask of those that accessed it
   // The thread whose Thread::written includes this byte (-1: none), and the
@@ -116,10 +117,17 @@ bool access(uintptr_t a, uint64_t n, AccessKind kind, const char *src) {
   bool write = kind != PlainRead && kind != AtomicRead;
   const Shadow::Access now{(int8_t)t.id, kind, t.clock(), (int32_t)S->nevents, src};
   int ev = -1; // of the first race
+  static const char *const verbs[] = {"plain read", "atomic write", "atomic read", "plain write", "free"};
   auto check = [&](const Shadow::Access &x) {
-    if (x.tid < 0 || x.tid == t.id || !conflict(x.kind, kind) || x.clk <= t.vc.c[x.tid]) return;
+    if (x.tid < 0) return;
+    bool ordered = x.tid == t.id || x.clk <= t.vc.c[x.tid];
+    if (ordered && x.gone) {
+      S->failEvent = logEv({.kind = write ? EvWrite : EvRead, .addr = a, .size = n, .src = src});
+      fail(StFreed, src, "use of freed memory: T%d %s at %s; T%d freed %s at %s", t.id, verbs[kind], shortSrc(src).c_str(),
+           x.tid, symbolize(a).c_str(), shortSrc(x.src).c_str());
+    }
+    if (ordered || !conflict(x.kind, kind)) return;
     if (raceIgnored(src, x.src)) return t.tell(mix(x.tid, x.clk)); // the order may decide what the memory holds
-    static const char *const verbs[] = {"plain read", "atomic write", "atomic read", "plain write", "free"};
     static const char *const names[] = {"a plain read", "an atomic write", "an atomic read", "a plain write", "a free"};
     if (ev < 0) ev = logEv({.kind = write ? EvWrite : EvRead, .addr = a, .size = n, .src = src});
     char msg[512];
@@ -153,12 +161,13 @@ void newMemory(uintptr_t a, uint64_t n) {
   forgetLocks(a, n);
 }
 
-void freeMemory(uintptr_t a, uint64_t n, const char *src) {
+void freeMemory(uintptr_t a, uint64_t n, bool gone, const char *src) {
   access(a, n, Free, src);
   for (uintptr_t b = a; b < a + n; ++b) {
     Shadow &s = shadows[b];
     s.setWriter(-1, 0);
     s.others.clear();
+    s.write.gone = gone;
   }
   eraseLocs(a, n);
 }

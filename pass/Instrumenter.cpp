@@ -278,7 +278,7 @@ private:
     if (!Known) return;
     const External &X = *Known;
     if (auto *CI = dyn_cast<CallInst>(CB); CI && CI->isMustTailCall()) CI->setTailCallKind(CallInst::TCK_None);
-    if (X.frees) B.CreateCall(Runtime.Free, {CB->getArgOperand(0), src(CB)});
+    if (X.frees) B.CreateCall(X.deletes ? Runtime.Delete : Runtime.Free, {CB->getArgOperand(0), src(CB)});
     if (reportsPlace(*CB, X)) B.CreateCall(Runtime.At, {src(CB)});
     if (!X.sizeArgs.empty()) {
       Value *Size = B.getInt64(1);

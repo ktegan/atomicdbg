@@ -84,6 +84,7 @@ struct External {
   std::vector<Access> accesses;
   std::vector<unsigned> sizeArgs; // of the block it allocates: the product of these arguments
   bool frees = false;             // its first argument
+  bool deletes = false;           // the same, as operator delete
   enum Sync { NoSync, Fence, StoreFence } sync = NoSync; // Fence: seq_cst
 
   std::string what; // names the function

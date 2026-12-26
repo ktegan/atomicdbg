@@ -89,8 +89,8 @@ samples all choices.
     threads share. Calls that lock or wait do not count.
 - `--ignore SPEC`: does not report failures that match SPEC, written
   `KIND[:PLACE]`. The result line counts the executions that each spec matched.
-  - KIND is a failure as printed (`assertion`, `data_race`, `deadlock`,
-    `livelock`, ...) or `*`.
+  - KIND is a failure as printed (`assertion`, `data_race`,
+    `use_after_free`, `deadlock`, `livelock`, ...) or `*`.
   - PLACE is a file or `file:line`. It matches the failing operation, the
     other access of a data race, or a stuck thread.
   - After a matching data race, the thread goes on. Any other matching failure

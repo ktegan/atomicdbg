@@ -15,7 +15,7 @@ same fields except `locations`, `events`, `edges` and `output`.
 | field | meaning |
 |---|---|
 | `tests` | number of tests in the run; the report is on the last one checked |
-| `test`, `result` (`pass`/`fail`/`incomplete`), `status`, `message` | outcome. `incomplete` means every execution was cut off (status `bound`), so nothing was checked. `message` says what failed or what cut the executions off, and is empty on a pass. `status` is one of `ok assertion data_race deadlock livelock happens_before signal hang bound error` |
+| `test`, `result` (`pass`/`fail`/`incomplete`), `status`, `message` | outcome. `incomplete` means every execution was cut off (status `bound`), so nothing was checked. `message` says what failed or what cut the executions off, and is empty on a pass. `status` is one of `ok assertion data_race use_after_free deadlock livelock happens_before signal hang bound error` |
 | `model` | `--model` as given: `rc11`, `c++`, `mca` or a hardware name (`x86`, `aarch64`, `arm64`, `riscv`, `power`, `armv7`) |
 | `base_model` | the model it means: `rc11`, `c++` or `mca` |
 | `ignored[]` | `{spec, executions}` per `--ignore` spec: how many executions it matched |

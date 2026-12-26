@@ -49,7 +49,7 @@ PASS  publish  2 executions (exhaustive up to 2 preemptions)
 
 | command | what it does |
 |---|---|
-| [`adbg check`](#adbg-check) | Explores the executions of a test. Reports assertion failures, data races, deadlocks and livelocks |
+| [`adbg check`](#adbg-check) | Explores the executions of a test. Reports assertion failures, data races, uses of freed memory, deadlocks and livelocks |
 | [`adbg explain`](#adbg-explain) | Explains a failure by the standard's rules, and lists changes that prevent it |
 | [`adbg weaken`](#adbg-weaken) | Makes the code faster: finds weaker memory orders for which the tests still pass, and shows what each saves on this machine |
 | [`adbg strengthen`](#adbg-strengthen) | Makes the code work on more hardware: finds stronger orders and fences with which the tests pass, first those that are free on x86 |

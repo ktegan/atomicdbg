@@ -33,7 +33,7 @@ public:
   llvm::FunctionCallee Read = ADBG_ENTRY(read), Write = ADBG_ENTRY(write), WriteNt = ADBG_ENTRY(write_nt),
                        Memcpy = ADBG_ENTRY(memcpy), Memset = ADBG_ENTRY(memset), Access = ADBG_ENTRY(access),
                        Unseen = ADBG_ENTRY(unseen);
-  llvm::FunctionCallee Alloc = ADBG_ENTRY(alloc), Free = ADBG_ENTRY(free), At = ADBG_ENTRY(at), Name = ADBG_ENTRY(name), Clear = ADBG_ENTRY(clear);
+  llvm::FunctionCallee Alloc = ADBG_ENTRY(alloc), Free = ADBG_ENTRY(free), Delete = ADBG_ENTRY(delete), At = ADBG_ENTRY(at), Name = ADBG_ENTRY(name), Clear = ADBG_ENTRY(clear);
   llvm::FunctionCallee Analysis = ADBG_ENTRY(analysis), Functions = ADBG_ENTRY(functions);
 #undef ADBG_ENTRY
 };

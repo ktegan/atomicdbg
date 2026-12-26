@@ -81,9 +81,9 @@ static std::string jsonStr(const std::string &s) {
 }
 
 const char *statusName(int s) {
-  static const char *n[] = {"ok", "assertion", "data_race", "deadlock", "livelock",
+  static const char *n[] = {"ok", "assertion", "data_race", "use_after_free", "deadlock", "livelock",
                             "happens_before", "signal", "hang", "bound", "error", "redundant", "certify"};
-  return s >= 0 && s < 12 ? n[s] : "?";
+  return s >= 0 && s < 13 ? n[s] : "?";
 }
 
 std::string eventText(const Event &e) {

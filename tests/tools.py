@@ -569,6 +569,15 @@ def uninstrumented_warning():
         shutil.rmtree(tmp)
 
 
+def freed_with_own_operators():
+    # An allocator that the runtime does not see into: it may use a deleted block, but not one that was passed to free.
+    d = FIX / "freed"
+    with tempfile.TemporaryDirectory(dir=TMP.name) as tmp:
+        subprocess.run([CXX, "-std=c++20", "-c", d / "pool_lib.cpp", "-o", f"{tmp}/lib.o"], check=True)
+        rc, out = adbg("check", d / "pool.cpp", f"{tmp}/lib.o", "--quiet")
+    return all(s in out for s in ("PASS  pool_reused ", "PASS  pool_reused_by_library ", "FAIL  malloc_still_checked  (use_after_free")), out
+
+
 def stuck_child_killed():
     # the child blocks SIGALRM, so the parent must end it
     rc, out = adbg("check", FIX / "timeout" / "stuck.cpp", "--timeout", "1", "--quiet")
@@ -1325,7 +1334,7 @@ CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_riscv64_test
          analysis_load_buffering, analysis_fail_if_not_safe, analysis_checked_at_run_time, analysis_several_units,
          analysis_thread_exit, analysis_unmodelled_code, analysis_caught_pointer, analysis_keep_before_unknown_code,
          analysis_containers_and_exit, analysis_library_and_integer_pointers, analysis_library_effects, cutoff_warning,
-         stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, stuck_child_killed,
+         stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, freed_with_own_operators, stuck_child_killed,
          jobs_same_result, racy_units_same_with_jobs, full_certification_table, checkpoint_resume, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
          analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,

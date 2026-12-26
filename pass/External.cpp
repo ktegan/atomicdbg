@@ -20,7 +20,8 @@ bool holdsPointer(const Type *T) {
   return T->isPointerTy() || any_of(T->subtypes(), [](const Type *S) { return holdsPointer(S); });
 }
 
-static bool isFree(StringRef N) { return N == "free" || N.starts_with("_ZdlPv") || N.starts_with("_ZdaPv"); }
+static bool isDelete(StringRef N) { return N.starts_with("_ZdlPv") || N.starts_with("_ZdaPv"); }
+static bool isFree(StringRef N) { return N == "free" || isDelete(N); }
 
 // Functions with a kind of their own in Externals::library are not listed.
 // __cxa_atexit is: what it registers runs at process exit, after the tests.
@@ -305,7 +306,7 @@ void Externals::library(External &X, const CallBase &CB, const Function &F) {
   X.accesses = stringAccesses(N);
   X.replaced = locks(N) || synchronizes(N) || futexCall(CB, N) || startsThread(N) || joinsThread(N);
   X.visible = !X.accesses.empty() || noEffect(N) || X.replaced || exceptionPtr(N) || category(N);
-  X.frees = isFree(N) || N == "realloc";
+  X.frees = isFree(N) || N == "realloc", X.deletes = isDelete(N);
 
   if (exceptionPtr(N)) X.exception = true, X.reads = X.writes = all;
 

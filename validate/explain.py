@@ -128,7 +128,7 @@ def claim(g, out=print):
         lim = g["limits"]
         out(f"  Claim: in every execution allowed by {MODEL_TEXT.get(model, model)}"
             + (", within these limits: " + "; ".join(lim) if lim else "") + ",")
-        out("  no assertion fails, no data race on non-atomic data occurs, no thread deadlocks or livelocks.")
+        out("  no assertion fails, no data race on non-atomic data occurs, no freed memory is used, no thread deadlocks or livelocks.")
     out("  Not covered:")
     if model == "rc11": out("    load buffering (a read seeing a later write of a thread it depends on): --model c++")
     if model == "mca": out("    Power and Armv7, which are not multi-copy atomic: --model c++")

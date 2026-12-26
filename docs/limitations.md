@@ -99,9 +99,18 @@ read or write is one made in such a scope.
   the main compilers.
 
 ### Freed memory
-- Using freed memory is reported only as a race: if no synchronisation orders
-  the free and the use. For other uses, run the test under AddressSanitizer
-  without atomicdbg.
+- A use of freed memory is reported as `use_after_free`, or as a `data_race` if
+  no synchronisation orders the free and the use. These uses are missed:
+  - by code that atomicdbg does not compile, except the library calls it knows
+  - of a block that no other thread can reach
+  - of a block that has been allocated again, which counts as the new one
+  - after `delete`, if the program replaces `operator new` or `delete`, and at
+    all if it replaces `malloc`.
+
+  AddressSanitizer finds more of them, in a build without atomicdbg.
+- A program that defines `operator new` or `delete` in a file that atomicdbg
+  compiles does not run: the runtime would use them too. Compile that file
+  without atomicdbg and add the object file.
 - An allocation may return memory that was freed before, as in the ABA
   problem. The search only sees the block that glibc's `malloc` picks. Other
   allocators pick others. If an atomic has held a pointer to a freed block that

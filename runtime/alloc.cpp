@@ -4,6 +4,7 @@
 #include "abi.h"
 #include "access.h"
 #include "execution.h"
+#include "heap.h"
 #include "interpose.h"
 
 #include <cstdarg>
@@ -74,17 +75,44 @@ void *mmap(void *at, size_t n, int prot, int flags, int fd, off_t off) noexcept 
 
 } // extern "C"
 
-// operator new, for its calls in shared libraries such as libstdc++ (the
-// buffer of a string stream). The pass handles the program's own.
-[[gnu::weak]] void *operator new(size_t n) { // weak: the program may replace it
-  extern char __executable_start, etext;
+// ---------------------------------------------------------------- memory for shared libraries
+// They may get blocks that the test freed. The pass handles the program's own
+// calls, and the runtime's leave a freed block as it is.
+extern char __executable_start, etext;
+static bool inProgram(const void *caller) { return caller >= &__executable_start && caller < &etext; }
+static bool quiet = false; // the program's own operator new runs, or newMemory
+
+static void *forLibrary(void *p, size_t n, const void *caller) {
+  if (!p || !active() || quiet || inProgram(caller)) return p;
+  quiet = true;
+  newMemory((uintptr_t)p, n);
+  quiet = false;
+  return p;
+}
+
+extern "C" {
+void *adbgMalloc(size_t n) noexcept { return forLibrary(REAL(malloc)(n), n, __builtin_return_address(0)); }
+// weak: the program may replace them
+[[gnu::weak, gnu::alias("adbgMalloc")]] void *malloc(size_t n) noexcept;
+[[gnu::weak]] void *calloc(size_t k, size_t n) noexcept { return forLibrary(REAL(calloc)(k, n), k * n, __builtin_return_address(0)); }
+[[gnu::weak]] void *realloc(void *p, size_t n) noexcept {
+  size_t old = p ? malloc_usable_size(p) : 0;
+  void *r = REAL(realloc)(p, n);
+  if (!r && n && old && active()) newMemory((uintptr_t)p, old); // it failed: __adbg_free was too early
+  return forLibrary(r, n, __builtin_return_address(0));
+}
+}
+
+bool adbg::ownMalloc() {
+  static int own = -1; // as in __adbg_delete
+  if (own < 0) own = dlsym(RTLD_DEFAULT, "malloc") == (void *)adbgMalloc;
+  return own;
+}
+
+[[gnu::weak]] void *operator new(size_t n) {
+  bool was = quiet;
+  quiet |= inProgram(__builtin_return_address(0));
   void *p = realFn<(void *(*)(size_t))&operator new>("_Znwm")(n);
-  auto caller = (char *)__builtin_return_address(0);
-  static bool nested = false; // newMemory may allocate
-  if (active() && !nested && (caller < &__executable_start || caller >= &etext)) {
-    nested = true;
-    newMemory((uintptr_t)p, n);
-    nested = false;
-  }
+  quiet = was;
   return p;
 }

@@ -34,7 +34,7 @@ enum Cap : uint16_t {
 // How an execution ended. StAssert to StHang are failures of the test, which
 // --ignore can match. report.cpp names them in this order.
 enum Status : int32_t {
-  StOk, StAssert, StRace, StDeadlock, StLivelock, StHb, StSignal, StHang,
+  StOk, StAssert, StRace, StFreed, StDeadlock, StLivelock, StHb, StSignal, StHang,
   StCutOff,    // stopped by a limit: --max-steps, or the room for events or choices
   StError,     // misuse, something not supported, or a bug in atomicdbg
   StDiscarded, // does not count: found before, not allowed by the model, or ignored

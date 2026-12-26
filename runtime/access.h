@@ -15,8 +15,8 @@ void newMemory(uintptr_t a, uint64_t n);
 // Forgets the locks, semaphores and once flags there (sync.cpp).
 void forgetLocks(uintptr_t a, uint64_t n);
 // The current thread frees [a, a+n). An access races with that until the
-// memory is allocated again.
-void freeMemory(uintptr_t a, uint64_t n, const char *src);
+// memory is allocated again. If the block is `gone`, any later use is an error.
+void freeMemory(uintptr_t a, uint64_t n, bool gone, const char *src);
 
 void plainRead(uintptr_t a, uint64_t n, void *out, const char *src);
 void plainWrite(uintptr_t a, uint64_t n, const void *in, const char *src);
