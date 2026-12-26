@@ -22,7 +22,7 @@ answers a different question:
 | `analysis_probes.py` | does the promise analysis ever clear a read that a later write depends on? | generated programs with a known dependency |
 | `sampled.py` | does the search skip an outcome or a failure of locks, semaphores, condition variables, futexes, timeouts, clocks, loops or accesses of two sizes? | random runs, which do not use what the search has seen |
 | `locks_diff.py` | does a mutex give other outcomes than a lock made of atomics, on random programs? | atomicdbg's atomics, which herd7 checks |
-| `sleep_sets_fuzz.py` | does the unbounded search lose results on random programs? | atomicdbg without sleep sets (`--jobs 2`), and with a large `--bound` |
+| `sleep_sets_fuzz.py` | does the unbounded search lose results on random programs? | atomicdbg without sleep sets (`--jobs 2`), with a large `--bound`, and without merging equal states |
 | `test_axioms.py` | does `axioms.py` reject executions that break each axiom? | hand-written executions |
 | `test_checks.py` | do the checks above recognize each kind of difference? | hand-written results |
 
