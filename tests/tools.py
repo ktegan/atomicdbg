@@ -828,6 +828,12 @@ def random_finds_nothing_new():
     return rc == 0, out
 
 
+def sleep_sets_on_random_programs():
+    with tempfile.TemporaryDirectory() as d:
+        rc, out = py("validate/sleep_sets_fuzz.py", d, "--files", 4)  # one for each model
+    return rc == 0, out
+
+
 def generated(source, *args):
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / "t.cpp"
@@ -1442,7 +1448,7 @@ CASES = [strengthen_cases, binary_tests, binary_arm64_tests, binary_riscv64_test
          analysis_containers_and_exit, analysis_library_and_integer_pointers, analysis_library_effects, cutoff_warning,
          stats_counts, rounds_only_if_useful, kernel_threads_same_search, hang_names_the_running_thread, heap_identity, freed_with_own_operators, freed_by_own_operator, own_malloc, stuck_child_killed,
          jobs_same_result, racy_units_same_with_jobs, full_certification_table, checkpoint_resume, checkpoint_with_sleep_sets, sleep_sets_keep_executions, checkpoint_of_changed_program, hb_racy_scope, jobs_workers_end, nothing_left_running, mixed_size_counted_once, model_bounds,
-         analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, random_all_cut_off, too_many_names,
+         analysis_pointers_from_outside, analysis_join_and_asm, random_mode, random_finds_nothing_new, sleep_sets_on_random_programs, random_all_cut_off, too_many_names,
          explain_names_limits, weaken_other_headers, weaken_macro_orders, weaken_c_and_names, compiler_flags_everywhere,
          cache_tracks_headers, cache_tracks_libraries, unwritable_output, options_that_do_nothing, explain_json, results_per_test, reorder_input, stress_thread_exit,
          stress_counts_per_test, atomics_named_after_variables, refused_thread, names_of_adjacent_objects,
