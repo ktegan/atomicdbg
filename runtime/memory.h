@@ -68,7 +68,7 @@ struct AOp {
 };
 
 // A thread's start, end or join, or an operation on a lock or semaphore: an
-// acquire or a release.
+// acquire, a release, or a look at it (EvPoll).
 struct SyncOp {
   int ev, tid;
   bool acquire;

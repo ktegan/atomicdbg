@@ -207,6 +207,11 @@ of the thread too. C++ allows a `try_lock` to fail spuriously; here it never
 does. Unlocking a mutex, or waiting on a condition variable with it, without
 holding it is a failure.
 
+The operations on one object have one order in each execution. A relaxed store
+after an unlock, post or notify may take effect before it, except with
+`--model rc11`. Another thread can then see the store and still find the lock
+taken.
+
 ### Time
 
 During a test, clocks show the time the run started plus a virtual offset, the

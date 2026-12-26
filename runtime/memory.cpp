@@ -27,9 +27,14 @@ std::vector<Loc *> AllLocs;
 
 constexpr uint64_t kMaxAtomic = 256;
 
-// Whether the event may bring in other threads' values. Plain reads do not
-// count: one that saw another thread's write without happens-before is a race.
-static bool isInput(int k) { return k == EvLoad || k == EvRmw || k == EvCasFail || k == EvLock || k == EvPoll || k == EvJoin || k == EvWait; }
+// Operations on locks, semaphores, condition variables and futexes have one
+// order in each execution. An unlock may come after another thread saw the lock taken.
+static bool isOrdered(int k) { return k == EvLock || k == EvUnlock || k == EvPoll || k == EvWait || k == EvNotify; }
+
+// Whether the event may bring in other threads' values, or follow their
+// operations. Plain reads do not count: one that saw another thread's write
+// without happens-before is a race.
+static bool isInput(int k) { return k == EvLoad || k == EvRmw || k == EvCasFail || k == EvJoin || isOrdered(k); }
 
 static bool isSyncAcquire(int k) { return k == EvStart || k == EvJoin || k == EvLock; }
 static bool isSyncRelease(int k) { return k == EvSpawn || k == EvEnd || k == EvUnlock; }
@@ -44,10 +49,10 @@ int logEv(Event e) {
   if (e.src) t.lastSrc = e.src;
   if (isInput(e.kind)) t.lastInput = id;
   if (e.kind >= EvLock && e.kind != EvAssert && e.kind != EvFree) stepIsOther();
-  if (e.kind == EvLock || e.kind == EvPoll || e.kind == EvWait) // counts as depending on everything before it
+  if (isOrdered(e.kind)) // counts as depending on everything before it
     for (uint32_t &c : t.dep.c) c = id;
   if (e.kind == EvWrite || e.kind == EvUnlock || e.kind == EvNotify) markSpread();
-  if (O.mca && (isSyncAcquire(e.kind) || isSyncRelease(e.kind))) SyncOps.push_back({id, t.id, isSyncAcquire(e.kind), t.vc});
+  if (O.mca && (isSyncAcquire(e.kind) || isSyncRelease(e.kind) || e.kind == EvPoll)) SyncOps.push_back({id, t.id, isSyncAcquire(e.kind), t.vc});
   if (isAtomic(e.kind)) {
     if (e.src) noteCovered(e.src);
     Loc *L = e.loc < 0 ? nullptr : AllLocs[e.loc];

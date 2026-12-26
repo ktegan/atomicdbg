@@ -164,7 +164,10 @@ static bool scCyclic() {
 //  * two seq_cst operations;
 //  * two operations on one location.
 // Locks, semaphores, and the start, end and join of threads count as acquire
-// and release operations here.
+// and release operations here. A look at a lock or semaphore that does not take
+// it (EvPoll) counts as a relaxed load. The operations on one object keep the
+// order they had in the execution, except looks between two changes, and a
+// change that the same thread then reads.
 // Some RMWs run as a load-exclusive/store-exclusive pair: LDAXR/STLXR on
 // AArch64 without LSE atomics, and LR/SC for compare-exchange on RISC-V. The
 // read and the write of a pair are placed separately. Acquire orders what
@@ -177,6 +180,7 @@ struct McaGraph {
   std::vector<int> byThread[kMaxThreads]; // operations
   std::vector<int> syncs[kMaxThreads];    // indices into SyncOps
   std::vector<int> syncNode;              // by index
+  std::vector<int> syncWrite;             // by index: the node of its write
   std::vector<int> writeNode = std::vector<int>(n); // by operation: the node of its write
 
   McaGraph() {
@@ -189,6 +193,9 @@ struct McaGraph {
     for (const SyncOp &o : SyncOps) {
       syncs[o.tid].push_back(syncNode.size());
       syncNode.push_back(node());
+      bool pair = S->events[o.ev].kind == EvLock && O.rmwPairs != RmwPairsNone; // taking it is a compare-exchange
+      syncWrite.push_back(pair ? node() : syncNode.back());
+      if (pair) adj[syncNode.back()].push_back(syncWrite.back());
     }
   }
   int node() {
@@ -209,6 +216,7 @@ struct McaGraph {
   void addProgramOrder();
   void addHappensBefore();
   void addCommunication();
+  void addObjectOrder();
 };
 
 // What the compiler must keep.
@@ -220,9 +228,12 @@ void McaGraph::addProgramOrder() {
     auto sync = syncs[t].begin();
     auto addSyncs = [&](int until) { // events
       for (; sync != syncs[t].end() && SyncOps[*sync].ev < until; ++sync) {
-        take(afterAcq, syncNode[*sync]);
-        if (SyncOps[*sync].acquire) feed(afterAcq, syncNode[*sync]);
-        else take(beforeRel, syncNode[*sync]);
+        const int s = syncNode[*sync];
+        take(afterAcq, s);
+        if (S->events[SyncOps[*sync].ev].kind == EvPoll) feed(reads, s);
+        else if (SyncOps[*sync].acquire) feed(afterAcq, s);
+        else take(beforeRel, s);
+        feed(beforeRel, syncWrite[*sync]);
       }
     };
     for (int i : byThread[t]) {
@@ -278,7 +289,7 @@ void McaGraph::addHappensBefore() {
     }
     for (int i : byThread[u])
       if (!Ops[i].fence) adj[writeNode[i]].push_back(h[Ops[i].pre.c[u]]);
-    for (int i : syncs[u]) adj[syncNode[i]].push_back(h[SyncOps[i].vc.c[u]]);
+    for (int i : syncs[u]) adj[syncWrite[i]].push_back(h[SyncOps[i].vc.c[u]]);
     auto takeKnown = [&](uint32_t clock, int dst) {
       auto it = h.upper_bound(clock);
       if (it != h.begin()) adj[std::prev(it)->second].push_back(dst);
@@ -286,7 +297,7 @@ void McaGraph::addHappensBefore() {
     for (int i = 0; i < n; ++i)
       if (Ops[i].tid != u && !Ops[i].fence) takeKnown(Ops[i].post.c[u], i);
     for (size_t i = 0; i < SyncOps.size(); ++i)
-      if (SyncOps[i].tid != u && SyncOps[i].acquire) takeKnown(SyncOps[i].vc.c[u], syncNode[i]);
+      if (SyncOps[i].tid != u && (SyncOps[i].acquire || S->events[SyncOps[i].ev].kind == EvPoll)) takeKnown(SyncOps[i].vc.c[u], syncNode[i]);
   }
 }
 
@@ -315,11 +326,31 @@ void McaGraph::addCommunication() {
   }
 }
 
+// The operations on each lock or semaphore.
+void McaGraph::addObjectOrder() {
+  struct Object { int write = -1, tid = -1; std::vector<int> looks; }; // the last change, its thread, and the looks since
+  std::unordered_map<uintptr_t, Object> objects;
+  for (size_t i = 0; i < SyncOps.size(); ++i) {
+    const Event &e = S->events[SyncOps[i].ev];
+    if (e.kind != EvLock && e.kind != EvUnlock && e.kind != EvPoll) continue;
+    Object &o = objects[e.addr];
+    const bool look = e.kind == EvPoll;
+    if (o.write >= 0) {
+      if (o.tid != SyncOps[i].tid) adj[o.write].push_back(syncNode[i]);
+      else if (!look) adj[o.write].push_back(syncWrite[i]);
+    }
+    if (look) { o.looks.push_back(syncNode[i]); continue; }
+    for (int l : o.looks) adj[l].push_back(syncWrite[i]);
+    o = {syncWrite[i], SyncOps[i].tid, {}};
+  }
+}
+
 static bool mcaCyclic() {
   McaGraph g;
   g.addProgramOrder();
   g.addHappensBefore();
   g.addCommunication();
+  g.addObjectOrder();
   return cyclic(g.adj);
 }
 
