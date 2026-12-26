@@ -8,18 +8,20 @@ The last run of each check:
 
 | check | commit | date | result |
 |---|---|---|---|
-| herd7: `rc11`, `c++` and x86 on both corpora, aarch64 on the RMW corpus | e281cf0 | 2026-12-25 | 22,436 tests, as in the table below |
+| herd7: `rc11`, `c++`, x86 and aarch64 on both corpora | 89f6d71 | 2026-12-26 | 27,204 tests, as in the table below |
 | the same tests with racy scopes for the relaxed locations: `rc11`, `c++` and x86 | e281cf0 | 2026-12-25 | all 1,456 tests that have such locations give the results of the atomic versions |
-| herd7: aarch64 on the main corpus | 63767f7 | 2026-12-22 | as below |
-| herd7: riscv on both corpora | | 2026-12-16 | as below |
+| herd7: riscv on both corpora | 5356015 | 2026-12-26 | as below |
 | `axioms.py` on every execution of these tests | e281cf0 | 2026-12-25 | none breaks an axiom |
-| `test_axioms.py` | 39a4d9c | 2026-12-23 | all 35 pass |
+| `test_axioms.py` | 5356015 | 2026-12-26 | all 37 pass |
+| herd7 on the own-store corpus, all models | 5356015 | 2026-12-26 | as below |
+| `locks_diff.py`, `c++`, `rc11` and `mca` | b814527 | 2026-12-26 | 309 programs compared, no difference |
 | `analysis_fuzz.py`, generated programs | e281cf0 | 2026-12-25 | 412 of 422 tests compared, no difference; 10 reached the limit on executions. 1,359 more at 1f6183f |
 | `analysis_fuzz.py`, planted bugs | e281cf0 | 2026-12-25 | all 9 caught |
-| `reorder_rules.py` | e281cf0 | 2026-12-24 | 9,728 pairs, none wrong: 5,522 ordered, 3,211 seen out of order, 323 not ordered but never seen out of order |
+| `reorder_rules.py`, `c++` and `aarch64` | b21c0c1 | 2026-12-26 | 9,728 pairs, none wrong. `c++`: 5,522 ordered, 3,223 seen out of order, 311 not ordered but never seen out of order |
 | `sampled.py`, four models | 623b1d7 | 2026-12-25 | 250 of 320 programs compared, `--random` finds nothing that the search misses; 70 searches were not exhaustive. 496 of 600 more at af294cb |
-| `bounds.py` | 63767f7 | 2026-12-22 | no problem |
+| `bounds.py` | 5356015 | 2026-12-26 | no problem |
 | `hw_run.py`, generated part of the main corpus | 0205558 | 2026-12-21 | no state outside atomicdbg's |
+| `hw_run.py`, 60 tests of the own-store corpus | 5356015 | 2026-12-26 | no state outside atomicdbg's |
 | `compiler_diff.py` | | 2026-12-16 | no state outside atomicdbg's |
 
 Without RMWs the aarch64 model is the same as x86. So its main corpus is run
@@ -31,12 +33,13 @@ The main corpus is diyone7's classic shapes, plus herdtools7's own C tests.
 Each shape has every combination of memory orders. It also has each kind of
 fence, one kind per test, between relaxed accesses. The RMW corpus
 (`gen_corpus.py --rmw`) adds exchanges placed before other accesses, as in a
-seqlock writer.
+seqlock writer. The own-store corpus (`gen_corpus.py --early`) has threads that
+read their own stores.
 
 | report | reference | tests | result | passing searches exhaustive | not translated |
 |---|---|---|---|---|---|
 | `rc11.json` | herd7 `rc11-cpp20.cat` vs `--model rc11` | 4768 | match 4765, herd_error 3 | 4750/4750 | 3 |
-| `c++.json` | herd7 `cpp20-promising.cat` vs `--model c++` | 4768 | match 4765, herd_error 3 | 4750/4750 | 3 |
+| `c++.json` | herd7 `cpp20-promising.cat` vs `--model c++` | 4768 | match 4764, herd_error 4 | 4750/4750 | 3 |
 | `x86.json` | herd7 x86 model, standard mappings vs `--model x86` | 4768 | match 2731, allows_more_than_hardware 2012, race_extra 13, not_translated 12 | 4750/4750 | 3 |
 | `aarch64.json` | herd7 aarch64 model, standard mappings vs `--model aarch64` | 4768 | match 4516, allows_more_than_hardware 227, race_extra 13, not_translated 12 | 4750/4750 | 3 |
 | `riscv.json` | herd7 riscv model, standard mappings vs `--model riscv` | 4768 | match 4407, allows_more_than_hardware 336, race_extra 13, not_translated 12 | 4750/4750 | 3 |
@@ -45,12 +48,17 @@ seqlock writer.
 | `rmw-x86.json` | herd7 x86 model, standard mappings vs `--model x86` | 2033 | match 1433, allows_more_than_hardware 600 | 2033/2033 | 0 |
 | `rmw-aarch64.json` | herd7 aarch64 model, standard mappings vs `--model aarch64` | 2033 | match 1855, allows_more_than_hardware 178 | 2033/2033 | 0 |
 | `rmw-riscv.json` | herd7 riscv model, standard mappings vs `--model riscv` | 2033 | match 1918, allows_more_than_hardware 115 | 2033/2033 | 0 |
+| `early-rc11.json` | herd7 `rc11-cpp20.cat` vs `--model rc11` | 2298 | match 2298 | 2298/2298 | 0 |
+| `early-c++.json` | herd7 `cpp20-promising.cat` vs `--model c++` | 2298 | match 2298 | 2298/2298 | 0 |
+| `early-x86.json` | herd7 x86 model, standard mappings vs `--model x86` | 2298 | match 1404, allows_more_than_hardware 894 | 2298/2298 | 0 |
+| `early-aarch64.json` | herd7 aarch64 model, standard mappings vs `--model aarch64` | 2298 | match 1880, allows_more_than_hardware 418 | 2298/2298 | 0 |
+| `early-riscv.json` | herd7 riscv model, standard mappings vs `--model riscv` | 2298 | match 2094, allows_more_than_hardware 204 | 2298/2298 | 0 |
 
 - `match`: the same set of final states, or both report the data race.
   Against the C++ models (`rc11`, `c++`), each test also has the same number
   of distinct executions as in herd7.
-- `herd_error`: herd7 cannot run the test (128-bit values); listed in
-  `expected-rc11.txt`.
+- `herd_error`: herd7 cannot run the test (128-bit values, or a value out of
+  thin air under `c++`). `expected-rc11.txt` and `expected-c++.txt` list them.
 - `race_extra` (hardware models): atomicdbg reports a data race. The C++ test
   has undefined behaviour whatever the hardware does.
 - `not_translated` (hardware models): `mappings.py` cannot translate the test to
@@ -72,22 +80,18 @@ dependency tests, which differ in the same way with plain atomics.
 
 `bounds.py` checks `--model c++` against two models. Every state it finds must
 be one the C++20 axioms allow (herd7, `cpp20.cat`). It must find every state
-the IMM hardware model allows (GenMC `--imm`). Both held on every test. The
-exception is a few states that GenMC allows only through RC11's weaker seq_cst
-rule.
+the IMM hardware model allows (GenMC `--imm`). Both held on every test.
 
-| tests | count | beyond RC11, IMM allows | beyond RC11, IMM forbids | only RC11's seq_cst rule allows | only the axioms allow |
-|---|---|---|---|---|---|
-| main corpus, generated part | 4699 | 394 | 145 | 12 | 113 |
-| RMW corpus | 2033 | 40 | 32 | 0 | 24 |
-| dependency tests (`gen_corpus.py --deps`) | 119 | 18 | 24 | 0 | 15 |
+| tests | count | beyond RC11, IMM allows | beyond RC11, IMM forbids | only the axioms allow |
+|---|---|---|---|---|
+| main corpus, generated part | 4699 | 394 | 145 | 113 |
+| RMW corpus | 2033 | 40 | 32 | 24 |
+| dependency tests (`gen_corpus.py --deps`) | 119 | 18 | 24 | 15 |
 
 - The columns count states. The first two are the states that `--model c++`
   finds and RC11 forbids.
 - `validate/models` has a test for each kind of difference.
   `cat/CHANGES.md` explains them.
-- The atomicdbg results for the two corpora are from commit 63767f7. They are
-  the same at 8c8bc70 and 69d6c44.
 - On the dependency tests, `--model c++` also has the same states as
   `cpp20-promising-ctrl.cat` in all 119.
 
